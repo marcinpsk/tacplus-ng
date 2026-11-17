@@ -44,7 +44,26 @@ static void spawnd_resume_listeners(void)
     }
 }
 
-// resume = 0 for a worker that sent SCM_DYING: it still serves its users
+// The server gets no new connection and no new client; its users no longer count.
+static void server_remove(struct spawnd_context *ctx)
+{
+    int i;
+    for (i = 0; i < common_data.servers_cur && ctx != spawnd_data.server_arr[i]; i++);
+    if (i < common_data.servers_cur) {
+	common_data.users_cur -= ctx->use;
+	ctx->use = 0;
+	spawnd_adjust_tracking(i, -1);
+	common_data.servers_cur--;
+	spawnd_data.server_arr[i] = spawnd_data.server_arr[common_data.servers_cur];
+	spawnd_adjust_tracking(common_data.servers_cur, i);
+	spawnd_data.server_arr[common_data.servers_cur] = NULL;
+    }
+    for (i = 0; i < spawnd_data.retired_cur && ctx != spawnd_data.retired_arr[i]; i++);
+    if (i < spawnd_data.retired_cur)
+	spawnd_data.retired_arr[i] = spawnd_data.retired_arr[--spawnd_data.retired_cur];
+}
+
+// A retiring worker still serves its TCP clients.
 static void spawnd_cleanup(struct spawnd_context *ctx, int resume)
 {
     DebugIn(DEBUG_PROC);
@@ -56,17 +75,7 @@ static void spawnd_cleanup(struct spawnd_context *ctx, int resume)
     if (ctx->is_listener)
 	spawnd_data.listeners_max--;
     else {
-	int i;
-	for (i = 0; i < common_data.servers_cur && ctx != spawnd_data.server_arr[i]; i++);
-	if (i < common_data.servers_cur) {
-	    common_data.users_cur -= ctx->use;
-	    ctx->use = 0;
-	    spawnd_adjust_tracking(i, -1);
-	    common_data.servers_cur--;
-	    spawnd_data.server_arr[i] = spawnd_data.server_arr[common_data.servers_cur];
-	    spawnd_adjust_tracking(common_data.servers_cur, i);
-	    spawnd_data.server_arr[common_data.servers_cur] = NULL;
-	}
+	server_remove(ctx);
 	spawnd_udp_forget(ctx);
 	if (resume)		// a worker that ends gives back its user slots too
 	    spawnd_resume_listeners();
@@ -81,6 +90,23 @@ static void spawnd_cleanup(struct spawnd_context *ctx, int resume)
 void spawnd_cleanup_internal(struct spawnd_context *ctx, int fd __attribute__((unused)))
 {
     spawnd_cleanup(ctx, 1);
+}
+
+// A server that retires (SCM_DYING) keeps its DTLS clients, as it keeps its TCP connections, until their contexts end.
+void spawnd_retire(struct spawnd_context *ctx)
+{
+    if (ctx->retired)
+	return;
+    spawnd_udp_forget_plain(ctx);
+    if (!ctx->udp_clients) {
+	spawnd_cleanup(ctx, 0);
+	return;
+    }
+    server_remove(ctx);
+    ctx->retired = 1;
+    spawnd_data.retired_arr = Xrealloc(spawnd_data.retired_arr, (spawnd_data.retired_cur + 1) * sizeof(struct spawnd_context *));
+    spawnd_data.retired_arr[spawnd_data.retired_cur++] = ctx;
+    set_proctitle(ACCEPT);
 }
 
 int spawnd_spawn_child(pid_t * pidp)
@@ -201,7 +227,9 @@ static void recv_childmsg(struct spawnd_context *ctx, int cur)
     else
 	switch (u.sd.type) {
 	case SCM_DONE:
-	    spawnd_users_done(ctx, ((struct scm_data *) &u.sd)->count);
+	    // the users of a retired server no longer count
+	    if (!ctx->retired)
+		spawnd_users_done(ctx, ((struct scm_data *) &u.sd)->count);
 	    break;
 	case SCM_UDPDONE:
 	    spawnd_udp_done(ctx, &u.udpdone);
@@ -214,7 +242,7 @@ static void recv_childmsg(struct spawnd_context *ctx, int cur)
 	    logmsg("Child reported fatal configuration problem.");	// as for its exit with EX_CONFIG
 	    break;
 	case SCM_DYING:
-	    spawnd_cleanup(ctx, 0);
+	    spawnd_retire(ctx);
 	    break;
 	case SCM_MAX:		// a worker sends it after it read the configuration
 	    spawnd_data.config_read = 1;
