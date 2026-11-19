@@ -103,7 +103,7 @@ include $nis
 include $tacacs
 include $memberof
 $modules
-sizelimit unlimited
+sizelimit $sizelimit
 $tls
 pidfile $pidfile
 argsfile $argsfile
@@ -358,11 +358,11 @@ def libldap_tls_package():
 class Slapd:
     """slapd on 127.0.0.1, configuration and database in directory/"slapd data" (the blank tests the quoting)."""
 
-    def __init__(self, directory, entries="", tls="", starttls=False, root_dse="by * read", access=ACCESS):
+    def __init__(self, directory, entries="", tls="", starttls=False, root_dse="by * read", access=ACCESS, *, sizelimit="unlimited"):
         """entries: more LDIF entries; tls: TLS lines for slapd.conf, with them slapd listens on ldaps:// only, or on
         ldap:// for StartTLS; root_dse: the "by" clauses of the root DSE.
 
-        access: the access lines, and other global lines, of slapd.conf.
+        access: the global access lines of slapd.conf; sizelimit: see slapd.conf.
         """
         self.scheme = "ldaps" if tls and not starttls else "ldap"
         directory = os.path.join(directory, "slapd data")
@@ -381,7 +381,7 @@ class Slapd:
                      db=os.path.join(directory, "db"), memberof=os.path.join(directory, "memberof.schema"))
         with open(self.conf, "w") as f:
             f.write(SLAPD_CONF.substitute({k: slapd_arg(v) for k, v in paths.items()}, modules=modules(), tls=tls,
-                                          root_dse=root_dse, access=access, base=BASE))
+                                          root_dse=root_dse, access=access, base=BASE, sizelimit=sizelimit))
         with open(paths["memberof"], "w") as f:
             f.write(MEMBEROF_SCHEMA)
         os.mkdir(os.path.join(directory, "db"))
@@ -797,9 +797,13 @@ $module
 	group staff { }
 	group ops { }
 	group people { }
+	group dev { }
 	ruleset {
 		rule ou {
 			script { if (member == ops && member == people) { motd banner = "ops in people\\n" permit } }
+		}
+		rule posix {
+			script { if (member == ops && member == dev) { motd banner = "ops and dev\\n" permit } }
 		}
 		rule wide {
 			script { if (memberof == "cn=wide-$last,ou=groups,$base") { motd banner = "wide\\n" permit } }
@@ -920,24 +924,24 @@ class LdapTests:
             self.assert_login(d, "FAIL")
             self.assertEqual(slapd.binds(), [])
 
-    def slapd(self, ldif="", tls="", starttls=False, root_dse="by * read", access=ACCESS):
-        """A running slapd; ldif: more entries, tls, starttls, root_dse, access: see Slapd."""
+    def slapd(self, ldif="", tls="", starttls=False, root_dse="by * read", access=ACCESS, *, sizelimit="unlimited"):
+        """A running slapd; ldif: more entries, tls, starttls, root_dse, access, sizelimit: see Slapd."""
         # a directory of its own for every slapd: a test may start more than one
         slapd = Slapd(tempfile.mkdtemp(prefix="slapd-", dir=os.path.dirname(self.scratch_file("slapd", ""))), ldif,
-                      tls, starttls, root_dse, access)
+                      tls, starttls, root_dse, access, sizelimit=sizelimit)
         self.addCleanup(slapd.stop)
         slapd.start()
         return slapd
 
     def start(self, ldif="", policy="", tls="", starttls=False, root_dse="by * read", access=ACCESS, settings="",
-              check=True, *, module_config="", **env):
-        """Start slapd (ldif, tls, starttls, root_dse, access: see slapd()) and the daemon; settings, policy:
+              check=True, *, sizelimit="unlimited", module_config="", **env):
+        """Start slapd (ldif, tls, starttls, root_dse, access, sizelimit: see slapd()) and the daemon; settings, policy:
         tac_plus-ng lines before and after the policy.
 
         env: of the back-end; None unsets a variable (LDAP_USER=None: no bind as LDAP_USER). module_config adds
         module lines after env.
         """
-        slapd = self.slapd(ldif, tls, starttls, root_dse, access)
+        slapd = self.slapd(ldif, tls, starttls, root_dse, access, sizelimit=sizelimit)
         env = {"LDAP_USER": READER, "LDAP_PASSWD": "readerpw", **env}
         extra = setenv(env) + module_config
         body = settings + POLICY.substitute(module=self.module(slapd.url, extra), staff=STAFF,
@@ -1169,6 +1173,31 @@ member: cn=xylophone,ou=groups,$base
         with d.connect(timeout=30.0) as c:
             r = c.ascii_login("wide", "widepw")
         self.assertEqual((r.status_name, r.server_msg), ("PASS", "wide\n"), r)
+
+    def test_posix_groups(self):
+        """kim: primary gid 1000, memberUid in ops (1002) and dev (1001); GIDS: 1000, then the server order."""
+        ldif = person("kim", "objectClass: posixAccount\nuidNumber: 2000\ngidNumber: 1000\nhomeDirectory: /home/kim\n")
+        for name, gid in (("ops", 1002), ("dev", 1001)):
+            ldif += (f"\ndn: cn={name},ou=groups,{BASE}\nobjectClass: posixGroup\ncn: {name}\ngidNumber: {gid}\n"
+                     "memberUid: kim\n")
+        log = 'log gids { destination = "$tmp/gids.log" authentication format = "$${user} gids=$${gids}" }\n'
+        _, d = self.start(ldif=ldif, policy="\t" + log + "\tauthentication log = gids\n")
+        with d.connect() as c:
+            r = c.ascii_login("kim", "kimpw")
+        self.assertIn("kim gids=1000,1002,1001\n", d.wait_log("gids", "kim gids="))
+        self.assertEqual((r.status_name, r.server_msg), ("PASS", "ops and dev\n"), r)
+
+    def test_posix_primary_group_of_a_truncated_search(self):
+        """lee: two groups ops have the primary gid 1003, slapd returns one with sizeLimitExceeded: no group ops."""
+        ldif = person("lee", "objectClass: posixAccount\nuidNumber: 2001\ngidNumber: 1003\nhomeDirectory: /home/lee\n")
+        ldif += f"\ndn: ou=other,{BASE}\nobjectClass: organizationalUnit\nou: other\n"
+        for ou in ("groups", "other"):
+            ldif += f"\ndn: cn=ops,ou={ou},{BASE}\nobjectClass: posixGroup\ncn: ops\ngidNumber: 1003\n"
+        ldif += f"\ndn: cn=dev,ou=groups,{BASE}\nobjectClass: posixGroup\ncn: dev\ngidNumber: 1001\nmemberUid: lee\n"
+        _, d = self.start(ldif=ldif, sizelimit=1)
+        with d.connect() as c:
+            r = c.ascii_login("lee", "leepw")
+        self.assertEqual((r.status_name, r.server_msg), ("PASS", ""), r)
 
     def test_password_change(self):
         """An empty password at an ASCII login starts the password change dialog ("login backend = mavis chpass")."""
