@@ -97,9 +97,11 @@ void spawnd_retire(struct spawnd_context *ctx)
 {
     if (ctx->retired)
 	return;
+    int udp_before = ctx->udp_clients;
     spawnd_udp_forget_plain(ctx);
     if (!ctx->udp_clients) {
-	spawnd_cleanup(ctx, 0);
+	// Reopen only when retirement dropped every remaining client.
+	spawnd_cleanup(ctx, ctx->use > 0 && ctx->use == udp_before);
 	return;
     }
     server_remove(ctx);
