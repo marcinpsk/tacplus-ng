@@ -1057,6 +1057,26 @@ member: cn=xylophone,ou=groups,$base
         self.assertIn("kim gids=1000,1002,1001\n", d.wait_log("gids", "kim gids="))
         self.assertEqual((r.status_name, r.server_msg), ("PASS", "ops and dev\n"), r)
 
+    def test_posix_unique_primary_group(self):
+        """The unique primary group contributes its name without a memberUid attribute."""
+        ldif = person("pat", "objectClass: posixAccount\nuidNumber: 2002\ngidNumber: 1004\nhomeDirectory: /home/pat\n")
+        ldif += f"""
+dn: cn=ops,ou=groups,{BASE}
+objectClass: posixGroup
+cn: ops
+gidNumber: 1004
+
+dn: cn=dev,ou=groups,{BASE}
+objectClass: posixGroup
+cn: dev
+gidNumber: 1001
+memberUid: pat
+"""
+        _, d = self.start(ldif=ldif)
+        with d.connect() as c:
+            r = c.ascii_login("pat", "patpw")
+        self.assertEqual((r.status_name, r.server_msg), ("PASS", "ops and dev\n"), r)
+
     def test_posix_primary_group_of_a_truncated_search(self):
         """lee: two groups ops have the primary gid 1003, slapd returns one with sizeLimitExceeded: no group ops."""
         ldif = person("lee", "objectClass: posixAccount\nuidNumber: 2001\ngidNumber: 1003\nhomeDirectory: /home/lee\n")
