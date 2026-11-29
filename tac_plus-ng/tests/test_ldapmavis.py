@@ -1796,7 +1796,8 @@ class PerlTlsOptionsValue(unittest.TestCase):
     def test_valid_value(self):
         """verify in any case of letters, as Net::LDAP takes it: the back-ends start (and stop at the end of input)."""
         for script in (LDAP_PERL, LDAP_PERL_OLD, LDAP_PERL_AUTHONLY):
-            for value in ("verify => 'none'", "verify => 'Optional'", "verify => 'REQUIRE', cafile => '/x'", ""):
+            for value in ("verify => 'none'", "'-verify' => 'none'", "verify => 'Optional'",
+                          "verify => 'REQUIRE', cafile => '/x'", "verify => undef, '--verify' => 'require'", ""):
                 with self.subTest(script=os.path.basename(script), value=value):
                     env = {**os.environ, "LDAP_HOSTS": "ldap://127.0.0.1:1", "TLS_OPTIONS": value}
                     p = subprocess.run([PERL, script], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
