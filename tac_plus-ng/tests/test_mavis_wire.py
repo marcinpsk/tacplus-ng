@@ -845,7 +845,8 @@ print([(i, lib.av_get(ac, i)) for i in range(int(sys.argv[2])) if lib.av_get(ac,
 
 # argv[2] "pop": three timers that are due, in the order 1, 2, 3; the callback of timer 1 removes timer 2.
 # "again": timers 1 and 2; the callback of timer 1 sets timer 2 again to now, then adds timer 5 10 ms later.
-# Each callback removes its own timer. Prints the timers that ran and the poll timeout of two io_sched_exec() calls.
+# "far": no due timer. Then timer 4 follows, in 100 s ("far": in 30 days). Each callback removes its own timer.
+# Prints the timers that ran and the poll timeout of two io_sched_exec() calls.
 NEXT_TIMER = r"""
 import ctypes, sys, time
 lib = ctypes.CDLL(sys.argv[1])
@@ -869,11 +870,11 @@ def timer(data, cur):
         time.sleep(0.01)
         lib.io_sched_add(io, 5, timer, 100, 0)
 
-for data, usec in ((1, 0), (2, 1000), (3, 2000))[:3 if sys.argv[2] == "pop" else 2]:
+for data, usec in {"pop": ((1, 0), (2, 1000), (3, 2000)), "again": ((1, 0), (2, 1000)), "far": ()}[sys.argv[2]]:
     lib.io_sched_add(io, data, timer, 0, usec)
 time.sleep(0.05)
 # io_sched_add() sets io_now, which io_sched_exec() compares the timers with
-lib.io_sched_add(io, 4, timer, 100, 0)
+lib.io_sched_add(io, 4, timer, 30 * 86400 if sys.argv[2] == "far" else 100, 0)
 first = lib.io_sched_exec(io)
 print(ran, first, lib.io_sched_exec(io))
 """
@@ -900,12 +901,18 @@ class TimerCallbacks(unittest.TestCase):
         self.assertGreater(first, 90000)
 
     def test_callback_sets_the_next_timer_again(self):
-        """A due timer that a callback sets again and the pass leaves behind gives a poll timeout of 0, not a
-        negative one, which makes poll() wait without end."""
+        """A due timer that a callback sets again and the pass leaves behind gives a poll timeout of at least 0,
+        not a negative one, which makes poll() wait without end."""
         ran, first, second = self.next_timer("again")
         self.assertGreaterEqual(first, 0)
         self.assertEqual(ran, "[1, 2]")
         self.assertGreater(second, 90000)
+
+    def test_far_timer(self):
+        """A timer more than INT_MAX ms ahead gives the longest poll timeout, not 0 (a poll without wait)."""
+        ran, first, _ = self.next_timer("far")
+        self.assertEqual(ran, "[]")
+        self.assertEqual(first, 2**31 - 1)
 
 
 @unittest.skipUnless(os.path.exists(LIBMAVIS), "no installed libmavis.so")
