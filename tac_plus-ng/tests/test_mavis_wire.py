@@ -502,9 +502,9 @@ class ExternalRequests(DaemonTestCase):
 
     def wait_read(self, c):
         """Wait until the daemon read all that was sent on connection c: the request of a packet that the tee
-        module cannot record is then in the module (Linux, IPv4)."""
+        module cannot record is then in the module (Linux, IPv4; /proc/net/tcp prints the address in host order)."""
         def end(addr):
-            return "%08X:%04X" % (struct.unpack("<I", socket.inet_aton(addr[0]))[0], addr[1])
+            return "%08X:%04X" % (struct.unpack("=I", socket.inet_aton(addr[0]))[0], addr[1])
 
         mine, peer = end(c.sock.getsockname()), end(c.sock.getpeername())
         deadline = time.monotonic() + 10
@@ -771,7 +771,7 @@ class ExternalWithoutEventLoop(unittest.TestCase):
     """mavistest calls the external module without an event loop."""
 
     def mavistest(self, password, env=None):
-        """The standard error of mavistest, and the memory map that the child copied."""
+        """The exit code and the standard error of mavistest, and the memory map that the child copied."""
         with tempfile.TemporaryDirectory() as tmp:
             backend = os.path.join(tmp, "held.py")
             with open(backend, "w") as f:
@@ -790,21 +790,28 @@ class ExternalWithoutEventLoop(unittest.TestCase):
                                env=sanitizer_env() if env is None else env)
             maps = os.path.join(tmp, "maps")
             with open(maps) if os.path.exists(maps) else open(os.devnull) as f:
-                return p.stderr.decode(), f.read()
+                return p.returncode, p.stderr.decode(), f.read()
+
+    def assert_result(self, password, result):
+        code, out, _ = self.mavistest(password)
+        self.assertRegex(out, r"\nOutput attribute-value-pairs:\n(.*\n)*RESULT +%s\n" % result)
+        self.assertEqual(code, 0, out)
 
     def test_answer(self):
-        self.assertRegex(self.mavistest("pw")[0], r"\nOutput attribute-value-pairs:\n(.*\n)*RESULT +ACK\n")
+        self.assert_result("pw", "ACK")
 
     def test_too_long_request(self):
         """A request too long for the buffer of the child is a backend error, not a wait without end."""
-        self.assertRegex(self.mavistest("p" * 70000)[0], r"\nOutput attribute-value-pairs:\n(.*\n)*RESULT +ERR\n")
+        self.assert_result("p" * 70000, "ERR")
 
     @unittest.skipUnless(LINUX and "address" in sanitizers(), "LeakSanitizer needs an AddressSanitizer build on Linux")
     def test_answer_frees_its_query(self):
         env = sanitizer_env()
         env["ASAN_OPTIONS"] += ":detect_leaks=1:fast_unwind_on_malloc=0"
-        report, maps = self.mavistest("pw", env=env)
-        self.assertIn("ERROR: LeakSanitizer", report)
+        _, report, maps = self.mavistest("pw", env=env)
+        # a complete, symbolized report has the leaks of the configuration
+        for text in ("ERROR: LeakSanitizer", " in main ", "SUMMARY: AddressSanitizer"):
+            self.assertIn(text, report)
         self.assertEqual(leaked_xcallocs(re.split(r"\n(?=(?:Direct|Indirect) leak)", report), maps), [])
 
 
