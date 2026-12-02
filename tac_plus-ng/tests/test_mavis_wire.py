@@ -936,11 +936,17 @@ class TimerCallbacks(unittest.TestCase):
 
     def test_far_timer(self):
         """A timer more than INT_MAX ms ahead gives the longest poll timeout, not 0 (a poll without wait)."""
-        for seconds in (30 * 86400, 10**16):
+        # 10^16 s needs the 64-bit time_t that a 64-bit long goes with
+        for seconds in (30 * 86400, 10**16)[:2 if ctypes.sizeof(ctypes.c_long) == 8 else 1]:
             with self.subTest(seconds=seconds):
                 ran, first, _ = self.next_timer("far", seconds)
                 self.assertEqual(ran, "[]")
                 self.assertEqual(first, 2**31 - 1)
+
+    def test_timer_below_int_max(self):
+        """A timer whose timeout fits in an int gets it in full."""
+        seconds = (2**31 - 1) // 1000 - 1
+        self.assertEqual(self.next_timer("far", seconds)[1], 1 + seconds * 1000)
 
 
 @unittest.skipUnless(os.path.exists(LIBMAVIS), "no installed libmavis.so")
