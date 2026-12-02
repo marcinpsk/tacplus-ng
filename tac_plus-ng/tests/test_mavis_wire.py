@@ -491,6 +491,24 @@ class ExternalRequests(DaemonTestCase):
             self.assertLess(time.monotonic(), deadline, f"requests of {seen}, expected {users}")
             time.sleep(0.01)
 
+    def wait_read(self, c):
+        """Wait until the daemon read all that was sent on connection c: the request of a packet that the tee
+        module cannot record is then in the module (Linux, IPv4)."""
+        def end(addr):
+            return "%08X:%04X" % (struct.unpack("<I", socket.inet_aton(addr[0]))[0], addr[1])
+
+        mine, peer = end(c.sock.getsockname()), end(c.sock.getpeername())
+        deadline = time.monotonic() + 10
+        while True:
+            with open("/proc/net/tcp") as f:
+                queues = {tuple(fields[1:3]): fields[4] for fields in (line.split() for line in f.readlines()[1:])}
+            # tx_queue:rx_queue; the client: nothing to acknowledge; the daemon: nothing to read
+            sent, unread = queues.get((mine, peer), ""), queues.get((peer, mine), "")
+            if sent.startswith("00000000:") and unread.endswith(":00000000"):
+                return
+            self.assertLess(time.monotonic(), deadline, "the daemon did not read the packet")
+            time.sleep(0.01)
+
     def leave(self, user, *seen):
         """Send a login of user, close the connection when its request reached the module (after the requests of
         seen), and wait until the worker closed its end, which cancels the request."""
@@ -700,6 +718,42 @@ class ExternalHeld(ExternalRequests):
             self.assertEqual(queued.result(), self.PASS)
         self.assertEqual(leaked_xcallocs(worker_leaks(self, self.d, worker), self.read("maps")), [])
 
+    LONG_USER = "u" * 65000
+
+    def long_login(self):
+        """A login with a request too long for the buffer of a child: the user of the GETUSER answer and the
+        password of the GETPASS answer each fill a packet."""
+        with self.d.connect(timeout=20) as c:
+            r = c.ascii_login(self.LONG_USER, "p" * 65000, user_in_start=False)
+            return r.status_name, r.server_msg
+
+    def test_too_long_request(self):
+        """A request too long for the buffer of a child gets a backend error, and the child stays free."""
+        self.start(1)
+        self.assertEqual(self.long_login(), ("ERROR", "Authentication backend failure."))
+        self.release("after")
+        self.assertEqual(self.login("after"), self.PASS)
+
+    @unittest.skipUnless(LINUX, "TCP queues from /proc")
+    def test_too_long_queued_request(self):
+        """The child takes the request after a too long one from the backlog."""
+        self.start(1)
+        with ThreadPoolExecutor(2) as pool:
+            first = pool.submit(self.login, "first")
+            self.wait_requests("first")
+            with self.d.connect(timeout=20) as c:
+                s = c.session()
+                self.assertEqual(s.start(user="", authen_type=tacacs.AUTHEN_TYPE_ASCII).status_name, "GETUSER")
+                self.assertEqual(s.cont(self.LONG_USER).status_name, "GETPASS")
+                s.send(tacacs.Packet.authen_continue("p" * 65000))
+                self.wait_read(c)
+                queued = pool.submit(self.login, "queued")
+                self.wait_requests("first", "queued")
+                self.release("first", "queued")
+                r = tacacs.AuthenReply(s.recv())
+            self.assertEqual((r.status_name, r.server_msg), ("ERROR", "Authentication backend failure."))
+            self.assertEqual(first.result(), self.PASS)
+            self.assertEqual(queued.result(), self.PASS)
 
 
 @unittest.skipUnless(os.path.exists(os.path.join(prefix(), "bin", "mavistest")), "no installed mavistest")
@@ -730,6 +784,10 @@ class ExternalWithoutEventLoop(unittest.TestCase):
 
     def test_answer(self):
         self.assertRegex(self.mavistest("pw")[0], r"\nOutput attribute-value-pairs:\n(.*\n)*RESULT +ACK\n")
+
+    def test_too_long_request(self):
+        """A request too long for the buffer of the child is a backend error, not a wait without end."""
+        self.assertRegex(self.mavistest("p" * 70000)[0], r"\nOutput attribute-value-pairs:\n(.*\n)*RESULT +ERR\n")
 
     @unittest.skipUnless(LINUX and "address" in sanitizers(), "LeakSanitizer needs an AddressSanitizer build on Linux")
     def test_answer_frees_its_query(self):
