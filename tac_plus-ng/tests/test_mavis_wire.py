@@ -480,6 +480,15 @@ class ExternalRequests(DaemonTestCase):
             r = c.pap(name, "pw")
             return r.status_name, r.server_msg
 
+    LONG_USER = "u" * 65000
+
+    def long_login(self):
+        """A login with a request too long for the buffer of a child: the user of the GETUSER answer and the
+        password of the GETPASS answer each fill a packet."""
+        with self.d.connect(timeout=20) as c:
+            r = c.ascii_login(self.LONG_USER, "p" * 65000, user_in_start=False)
+            return r.status_name, r.server_msg
+
     def wait_requests(self, *users):
         """Wait until the requests of these users reached the module."""
         deadline = time.monotonic() + 10
@@ -571,6 +580,16 @@ class ExternalThrottled(ExternalRequests):
         self.assertEqual(self.started(), self.RESPAWN_LIMIT)
         self.assertEqual(self.login("after"), self.ERROR)
         self.assertEqual(self.started(), self.RESPAWN_LIMIT, "the module started a child while it throttles")
+        self.forget_children()
+
+    def test_too_long_request(self):
+        """A too long request that the child did not get does not count as a request of the child: when the child
+        exits at its next request, the respawn throttle counts that exit."""
+        self.start()
+        self.release_children()
+        self.assertEqual(self.long_login(), self.ERROR)
+        self.assertEqual(self.login("first"), self.ERROR)
+        self.assertEqual(self.started(), self.RESPAWN_LIMIT)
         self.forget_children()
 
     def test_queued_request(self):
@@ -717,15 +736,6 @@ class ExternalHeld(ExternalRequests):
             self.assertEqual(first.result(), self.PASS)
             self.assertEqual(queued.result(), self.PASS)
         self.assertEqual(leaked_xcallocs(worker_leaks(self, self.d, worker), self.read("maps")), [])
-
-    LONG_USER = "u" * 65000
-
-    def long_login(self):
-        """A login with a request too long for the buffer of a child: the user of the GETUSER answer and the
-        password of the GETPASS answer each fill a packet."""
-        with self.d.connect(timeout=20) as c:
-            r = c.ascii_login(self.LONG_USER, "p" * 65000, user_in_start=False)
-            return r.status_name, r.server_msg
 
     def test_too_long_request(self):
         """A request too long for the buffer of a child gets a backend error, and the child stays free."""

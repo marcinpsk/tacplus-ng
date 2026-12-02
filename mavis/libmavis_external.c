@@ -957,7 +957,9 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
 	mcx->cx[i]->counter++;
 	mcx->cx_stat[i].counter++;
 	mcx->cx_stat[i].counter_p++;
-	start_query(mcx->cx[i]);
+	// child_died() takes a child with a counter below 2 as one that exited at its first request
+	if (start_query(mcx->cx[i]))
+	    mcx->cx[i]->counter--;
 
 	if (!mcx->io_context_parent) {
 	    rb_node_t *r;
