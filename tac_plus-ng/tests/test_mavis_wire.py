@@ -467,14 +467,51 @@ time.sleep(0.1)
 """
 
 
-class ExternalThrottled(DaemonTestCase):
+class ExternalRequests(DaemonTestCase):
+    """Logins through a tee module, which records each request in self.requests, ahead of external."""
+
+    CONFIG = None
+
+    def login(self, name):
+        with self.d.connect(timeout=20) as c:
+            r = c.pap(name, "pw")
+            return r.status_name, r.server_msg
+
+    def wait_requests(self, *users):
+        """Wait until the requests of these users reached the module."""
+        deadline = time.monotonic() + 10
+        while True:
+            with open(self.requests, "rb") as f:
+                seen = [line[2:].decode() for line in f.read().splitlines() if line.startswith(b"4 ")]
+            if seen == list(users):
+                return
+            self.assertLess(time.monotonic(), deadline, f"requests of {seen}, expected {users}")
+            time.sleep(0.01)
+
+    def leave(self, user, *seen):
+        """Send a login of user, close the connection when its request reached the module (after the requests of
+        seen), and wait until the worker closed its end, which cancels the request."""
+        def sockets():
+            return sum(detect.tcp_sockets(pid) for pid in self.d.workers())
+
+        before = sockets()
+        with self.d.connect(timeout=20) as c:
+            c.session().send(tacacs.Packet.authen_start(user=user, data="pw", authen_type=tacacs.AUTHEN_TYPE_PAP,
+                                                        version=tacacs.VERSION_ONE))
+            self.wait_requests(*seen, user)
+        deadline = time.monotonic() + 10
+        while sockets() > before:
+            self.assertLess(time.monotonic(), deadline, "the worker did not close the connection")
+            time.sleep(0.01)
+
+
+class ExternalThrottled(ExternalRequests):
     """external answers a request with a backend error while it cannot start a child; it does not keep it.
 
     One child at most, and each child exits at the first byte of a request, so the module starts new children
     until 30 early exits in 30 seconds throttle the respawn.
     """
 
-    CONFIG = None
     ERROR = ("ERROR", "Authentication backend failure.")
     RESPAWN_LIMIT = 30
 
@@ -500,26 +537,10 @@ class ExternalThrottled(DaemonTestCase):
         """The children of the backend exit on purpose: take the process set anew, keep the rest of the checks."""
         self.d.baseline = detect.Baseline(self.d, since=self.d.baseline)
 
-    def login(self, name):
-        with self.d.connect(timeout=20) as c:
-            r = c.pap(name, "pw")
-            return r.status_name, r.server_msg
-
     def started(self):
         """The number of children the module started."""
         with open(self.starts) as f:
             return len(f.read())
-
-    def wait_requests(self, *users):
-        """Wait until the requests of these users reached the module."""
-        deadline = time.monotonic() + 10
-        while True:
-            with open(self.requests, "rb") as f:
-                seen = [line[2:].decode() for line in f.read().splitlines() if line.startswith(b"4 ")]
-            if seen == list(users):
-                return
-            self.assertLess(time.monotonic(), deadline, f"requests of {seen}, expected {users}")
-            time.sleep(0.01)
 
     def test_throttled_respawn(self):
         self.start()
@@ -550,20 +571,7 @@ class ExternalThrottled(DaemonTestCase):
     def test_canceled_request(self):
         """The request of a client that left gets no answer, also after a respawn moved it to a new child."""
         self.start()
-
-        def sockets():
-            return sum(detect.tcp_sockets(pid) for pid in self.d.workers())
-
-        before = sockets()
-        with self.d.connect(timeout=20) as c:
-            c.session().send(tacacs.Packet.authen_start(user="gone", data="pw", authen_type=tacacs.AUTHEN_TYPE_PAP,
-                                                        version=tacacs.VERSION_ONE))
-            self.wait_requests("gone")
-        # the worker cancels the request when it closes the connection
-        deadline = time.monotonic() + 10
-        while sockets() > before:
-            self.assertLess(time.monotonic(), deadline, "the worker did not close the connection")
-            time.sleep(0.01)
+        self.leave("gone")
         self.release_children()
         deadline = time.monotonic() + 20
         while self.started() < self.RESPAWN_LIMIT:
@@ -571,6 +579,69 @@ class ExternalThrottled(DaemonTestCase):
             time.sleep(0.05)
         self.assertEqual(self.login("after"), self.ERROR)
         self.forget_children()
+
+
+# a child of the external module that answers ACK to the request of user U when the file release-U or
+# release-all is in the directory argv[1]
+HELD_BACKEND = r"""
+import os, sys, time
+parent = os.getppid()
+lines = []
+for line in sys.stdin.buffer:
+    if line != b"=\n":
+        lines.append(line.rstrip(b"\n"))
+        continue
+    av = dict(l.split(b" ", 1) for l in lines)
+    lines = []
+    release = [os.path.join(sys.argv[1], "release-" + n) for n in (av[b"4"].decode(), "all")]
+    while not any(map(os.path.exists, release)):
+        if os.getppid() != parent:
+            sys.exit(0)
+        time.sleep(0.01)
+    av[b"6"] = b"ACK"
+    sys.stdout.buffer.write(b"".join(b"%s %s\n" % kv for kv in av.items()) + b"=0\n")
+    sys.stdout.buffer.flush()
+"""
+
+
+class ExternalHeld(ExternalRequests):
+    """external with children that hold each request until the test releases it."""
+
+    PASS = ("PASS", "")
+
+    def start(self, childs, **kw):
+        backend = self.scratch_file("held.py", HELD_BACKEND)
+        self.dir = os.path.dirname(backend)
+        self.requests = self.scratch_file("requests.log", "")
+        self.d = self.start_daemon(f"""
+	mavis module = tee {{ path in = "{self.requests}" }}
+	mavis module = external {{
+		childs min = {childs}
+		childs max = {childs}
+		exec = "{sys.executable}" "{sys.executable}" "-u" "{backend}" "{self.dir}"
+	}}
+""" + BACKEND + PERMIT, **kw)
+        self.addCleanup(self.release, "all")
+
+    def release(self, *users):
+        for user in users:
+            open(os.path.join(self.dir, "release-" + user), "w").close()
+
+    @unittest.skipUnless(LINUX, "TCP sockets of the worker from /proc")
+    def test_canceled_queued_request(self):
+        """A client leaves while its request waits in the backlog: the requests before and after it get answers."""
+        self.start(1)
+        with ThreadPoolExecutor(2) as pool:
+            first = pool.submit(self.login, "first")
+            self.wait_requests("first")
+            # the only child holds the first request: this one goes to the backlog
+            self.leave("gone", "first")
+            queued = pool.submit(self.login, "queued")
+            self.wait_requests("first", "gone", "queued")
+            self.release("first", "queued")
+            self.assertEqual(first.result(), self.PASS)
+            self.assertEqual(queued.result(), self.PASS)
+
 
 
 LIBMAVIS = os.path.join(prefix(), "lib", "libmavis.so")

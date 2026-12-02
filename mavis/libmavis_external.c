@@ -986,17 +986,12 @@ static int mavis_cancel_in(mavis_ctx *mcx, void *app_ctx)
 
     if ((r = RB_search(mcx->backlog_app_ctx, &q))) {
 	struct query *qp = RB_payload(r, struct query *);
-	io_sched_pop(mcx->io, qp);
 	mcx->backlog_cur--;
-	RB_search_and_delete(mcx->backlog_app_ctx, qp);
+	RB_delete(mcx->backlog_app_ctx, r);
+	RB_search_and_delete(mcx->backlog_serial, qp);
+	// backlog_fifo frees the query, so it goes last
 	RB_search_and_delete(mcx->backlog_fifo, qp);
-	RB_delete(mcx->backlog_serial, r);
-#ifdef DEBUG_RB
-	fprintf(stderr, "EXT delete backlog_serial %p\n", r);
-#endif
     } else if ((r = RB_search(mcx->outgoing, &q))) {
-	struct query *qp = RB_payload(r, struct query *);
-	io_sched_pop(mcx->io, qp);
 	RB_delete(mcx->outgoing, r);
 #ifdef DEBUG_RB
 	fprintf(stderr, "EXT delete outgoing %p\n", r);
