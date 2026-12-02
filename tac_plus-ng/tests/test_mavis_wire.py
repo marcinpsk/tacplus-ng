@@ -12,6 +12,7 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from unittest import mock
 
 from tactest import LINUX, DaemonTestCase, detect, needs_loopback_net, prefix, tacacs
 from tactest.daemon import sanitizer_env, sanitizers
@@ -641,6 +642,21 @@ class ExternalHeld(ExternalRequests):
             self.release("first", "queued")
             self.assertEqual(first.result(), self.PASS)
             self.assertEqual(queued.result(), self.PASS)
+
+    @unittest.skipUnless(LINUX, "TCP sockets of the worker from /proc")
+    def test_canceled_twice_at_one_address(self):
+        """Two clients leave one after the other while a child holds the request of each.
+
+        The second session can take the address of the first, so the module finds two children for one address
+        (quarantine_size_mb=0 lets AddressSanitizer reuse it, as the C library does). The answer of the second
+        child must go to no session.
+        """
+        with mock.patch.dict(os.environ, {"ASAN_OPTIONS": "quarantine_size_mb=0"}):
+            self.start(2)
+        self.leave("first")
+        self.leave("second", "first")
+        self.release("second", "after")
+        self.assertEqual(self.login("after"), self.PASS)
 
 
 

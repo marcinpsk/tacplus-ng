@@ -1000,7 +1000,8 @@ static int mavis_cancel_in(mavis_ctx *mcx, void *app_ctx)
     }
 
     for (i = 0; i < mcx->child_max; i++)
-	if (mcx->cx[i] && mcx->cx[i]->ac && mcx->cx[i]->ac->app_ctx == app_ctx) {
+	// a child with the canceled flag works for an older session at the same address
+	if (mcx->cx[i] && mcx->cx[i]->ac && !mcx->cx[i]->canceled && mcx->cx[i]->ac->app_ctx == app_ctx) {
 	    mcx->cx[i]->canceled = 1;
 	    break;
 	}
