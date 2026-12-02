@@ -1875,8 +1875,12 @@ int io_sched_exec(struct io_context *io)
     rb_node_t *rbn = RB_first(io->events_by_time);
     if (rbn) {
 	ios = RB_payload(rbn, struct io_sched *);
-	if (ios)
+	if (ios) {
 	    poll_timeout = 1 + (int) ((ios->time_when.tv_sec - io_now.tv_sec) * 1000) + (int) ((ios->time_when.tv_usec - io_now.tv_usec) / 1000);
+	    // a callback can add a due timer that this pass does not reach: a negative timeout would wait without end
+	    if (poll_timeout < 0)
+		poll_timeout = 0;
+	}
 
 	Debug((DEBUG_PROC, "poll_timeout = %dms\n", poll_timeout));
     }
