@@ -871,7 +871,7 @@ print([(i, lib.av_get(ac, i)) for i in range(int(sys.argv[2])) if lib.av_get(ac,
 
 # argv[2] "pop": three timers that are due, in the order 1, 2, 3; the callback of timer 1 removes timer 2.
 # "again": timers 1 and 2; the callback of timer 1 sets timer 2 again to now, then adds timer 5 10 ms later.
-# "far": no due timer. Then timer 4 follows, in 100 s ("far": in 30 days). Each callback removes its own timer.
+# "far": no due timer. Then timer 4 follows, in 100 s ("far": in argv[3] s). Each callback removes its own timer.
 # Prints the timers that ran and the poll timeout of two io_sched_exec() calls.
 NEXT_TIMER = r"""
 import ctypes, sys, time
@@ -900,7 +900,7 @@ for data, usec in {"pop": ((1, 0), (2, 1000), (3, 2000)), "again": ((1, 0), (2, 
     lib.io_sched_add(io, data, timer, 0, usec)
 time.sleep(0.05)
 # io_sched_add() sets io_now, which io_sched_exec() compares the timers with
-lib.io_sched_add(io, 4, timer, 30 * 86400 if sys.argv[2] == "far" else 100, 0)
+lib.io_sched_add(io, 4, timer, int(sys.argv[3]) if sys.argv[2] == "far" else 100, 0)
 first = lib.io_sched_exec(io)
 print(ran, first, lib.io_sched_exec(io))
 """
@@ -912,10 +912,10 @@ print(ran, first, lib.io_sched_exec(io))
 class TimerCallbacks(unittest.TestCase):
     """io_sched_exec() of the installed libmavis.so, which runs the timers of the daemon and of its MAVIS modules."""
 
-    def next_timer(self, mode):
+    def next_timer(self, mode, *args):
         """The timers that ran, and the poll timeouts of the two passes."""
-        p = subprocess.run([sys.executable, "-c", NEXT_TIMER, LIBMAVIS, mode], stdout=subprocess.PIPE, timeout=30,
-                           check=True)
+        p = subprocess.run([sys.executable, "-c", NEXT_TIMER, LIBMAVIS, mode, *map(str, args)], stdout=subprocess.PIPE,
+                           timeout=30, check=True)
         ran, first, second = p.stdout.decode().rsplit(" ", 2)
         return ran, int(first), int(second)
 
@@ -936,9 +936,11 @@ class TimerCallbacks(unittest.TestCase):
 
     def test_far_timer(self):
         """A timer more than INT_MAX ms ahead gives the longest poll timeout, not 0 (a poll without wait)."""
-        ran, first, _ = self.next_timer("far")
-        self.assertEqual(ran, "[]")
-        self.assertEqual(first, 2**31 - 1)
+        for seconds in (30 * 86400, 10**16):
+            with self.subTest(seconds=seconds):
+                ran, first, _ = self.next_timer("far", seconds)
+                self.assertEqual(ran, "[]")
+                self.assertEqual(first, 2**31 - 1)
 
 
 @unittest.skipUnless(os.path.exists(LIBMAVIS), "no installed libmavis.so")
