@@ -865,6 +865,8 @@ static int start_query(struct context *ctx)
 	    answer_error(ctx->mcx, q);
 	    return -1;
 	}
+	// child_died() takes a child with a counter below 2 as one that exited at its first request
+	ctx->counter++;
 	ctx->in_use = 1;
 	ctx->b_out[l++] = '=';
 	ctx->b_out[l++] = '\n';
@@ -954,12 +956,9 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
 	*ac = NULL;
 
 	mcx->usage++;
-	mcx->cx[i]->counter++;
 	mcx->cx_stat[i].counter++;
 	mcx->cx_stat[i].counter_p++;
-	// child_died() takes a child with a counter below 2 as one that exited at its first request
-	if (start_query(mcx->cx[i]))
-	    mcx->cx[i]->counter--;
+	start_query(mcx->cx[i]);
 
 	if (!mcx->io_context_parent) {
 	    rb_node_t *r;

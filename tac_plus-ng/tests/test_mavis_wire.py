@@ -482,6 +482,10 @@ class ExternalRequests(DaemonTestCase):
 
     LONG_USER = "u" * 65000
 
+    def forget_children(self):
+        """The children of the backend exit on purpose: take the process set anew, keep the rest of the checks."""
+        self.d.baseline = detect.Baseline(self.d, since=self.d.baseline)
+
     def long_login(self):
         """A login with a request too long for the buffer of a child: the user of the GETUSER answer and the
         password of the GETPASS answer each fill a packet."""
@@ -563,10 +567,6 @@ class ExternalThrottled(ExternalRequests):
     def release_children(self):
         open(self.release, "w").close()
 
-    def forget_children(self):
-        """The children of the backend exit on purpose: take the process set anew, keep the rest of the checks."""
-        self.d.baseline = detect.Baseline(self.d, since=self.d.baseline)
-
     def started(self):
         """The number of children the module started."""
         with open(self.starts) as f:
@@ -622,7 +622,8 @@ class ExternalThrottled(ExternalRequests):
 
 
 # a child of the external module that answers ACK to the request of user U when the file release-U or
-# release-all is in the directory argv[1]; it copies the memory map of the module's process to argv[1]/maps
+# release-all is in the directory argv[1]; it copies the memory map of the module's process to argv[1]/maps.
+# The first child that reads a request of a user "exit..." exits without an answer.
 HELD_BACKEND = r"""
 import os, sys, time
 parent = os.getppid()
@@ -636,7 +637,11 @@ for line in sys.stdin.buffer:
             dst.write(src.read())
     av = dict(l.split(b" ", 1) for l in lines)
     lines = []
-    release = [os.path.join(sys.argv[1], "release-" + n) for n in (av[b"4"].decode(), "all")]
+    user = av[b"4"].decode()
+    if user.startswith("exit") and not os.path.exists(os.path.join(sys.argv[1], "exited-" + user)):
+        open(os.path.join(sys.argv[1], "exited-" + user), "w").close()
+        sys.exit(0)
+    release = [os.path.join(sys.argv[1], "release-" + n) for n in (user, "all")]
     while not any(map(os.path.exists, release)):
         if os.getppid() != parent:
             sys.exit(0)
@@ -720,6 +725,27 @@ class ExternalHeld(ExternalRequests):
         self.leave("second", "first")
         self.release("second", "after")
         self.assertEqual(self.login("after"), self.PASS)
+
+    def test_exit_at_a_request_from_the_backlog(self):
+        """A child that exits at a request it took from the backlog after it answered one does not count as a child
+        that exited at its first request: 30 such exits in 30 seconds do not throttle the respawn."""
+        self.start(1)
+        seen = []
+        with ThreadPoolExecutor(2) as pool:
+            for k in range(30):
+                self.release(f"exit{k}")
+                first = pool.submit(self.login, f"first{k}")
+                seen.append(f"first{k}")
+                self.wait_requests(*seen)
+                # the child holds the first request: this one goes to the backlog, and the child exits at it
+                queued = pool.submit(self.login, f"exit{k}")
+                seen.append(f"exit{k}")
+                self.wait_requests(*seen)
+                self.release(f"first{k}")
+                self.assertEqual(first.result(), self.PASS)
+                # a new child answers it
+                self.assertEqual(queued.result(), self.PASS, f"exit {k + 1}")
+        self.forget_children()
 
     @unittest.skipUnless(LINUX and "address" in sanitizers(), "LeakSanitizer needs an AddressSanitizer build on Linux")
     def test_answers_free_their_query(self):
