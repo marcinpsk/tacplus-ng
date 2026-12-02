@@ -826,6 +826,51 @@ print([(i, lib.av_get(ac, i)) for i in range(int(sys.argv[2])) if lib.av_get(ac,
 """
 
 
+# three timers that are due, in the order 1, 2, 3: each callback removes its own timer, and the callback of
+# timer 1 also removes timer 2; prints the timers that ran and the poll timeout that io_sched_exec() returns
+POP_NEXT_TIMER = r"""
+import ctypes, sys, time
+lib = ctypes.CDLL(sys.argv[1])
+lib.io_init.restype = ctypes.c_void_p
+lib.io_sched_add.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long, ctypes.c_long)
+lib.io_sched_pop.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
+lib.io_sched_pop.restype = ctypes.c_void_p
+lib.io_sched_exec.argtypes = (ctypes.c_void_p,)
+io = lib.io_init()
+ran = []
+
+@ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_int)
+def timer(data, cur):
+    ran.append(data)
+    lib.io_sched_pop(io, data)
+    if data == 1:
+        lib.io_sched_pop(io, 2)
+
+for data, usec in ((1, 0), (2, 1000), (3, 2000)):
+    lib.io_sched_add(io, data, timer, 0, usec)
+time.sleep(0.05)
+# io_sched_add() sets io_now, which io_sched_exec() compares the timers with
+lib.io_sched_add(io, 4, timer, 100, 0)
+print(ran, lib.io_sched_exec(io))
+"""
+
+
+@unittest.skipUnless(os.path.exists(LIBMAVIS), "no installed libmavis.so")
+@unittest.skipIf(os.path.exists(LIBMAVIS) and sanitizers(),
+                 "a sanitizer build of libmavis.so needs the sanitizer runtime of the daemon; the daemon tests use it")
+class TimerCallbacks(unittest.TestCase):
+    """io_sched_exec() of the installed libmavis.so, which runs the timers of the daemon and of its MAVIS modules."""
+
+    def test_callback_removes_the_next_timer(self):
+        """A timer callback that removes the next timer does not stop the timers after it."""
+        p = subprocess.run([sys.executable, "-c", POP_NEXT_TIMER, LIBMAVIS], stdout=subprocess.PIPE, timeout=30,
+                           check=True)
+        ran, timeout = p.stdout.decode().rsplit(" ", 1)
+        self.assertEqual(ran, "[1, 3]")
+        # no timer that is due is left: the next one is timer 4, in 100 s
+        self.assertGreater(int(timeout), 90000)
+
+
 @unittest.skipUnless(os.path.exists(LIBMAVIS), "no installed libmavis.so")
 @unittest.skipIf(os.path.exists(LIBMAVIS) and sanitizers(),
                  "a sanitizer build of libmavis.so needs the sanitizer runtime of the daemon; the daemon tests use it")
