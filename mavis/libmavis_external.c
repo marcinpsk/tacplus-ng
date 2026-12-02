@@ -641,8 +641,9 @@ static void read_from_child(struct context *ctx, int cur)
 			    ctx->ac = qp->ac;
 			    RB_delete_but_keep_data(ctx->mcx->backlog_fifo, rbn);
 #ifdef DEBUG_RB
-			    fprintf(stderr, "EXT remove backlog_fifo %p\n", RB_payload(rbn, void *));
+			    fprintf(stderr, "EXT remove backlog_fifo %p\n", qp);
 #endif
+			    free(qp);
 			    ctx->mcx->backlog_cur--;
 			    ctx->mcx->usage++;
 			    ctx->mcx->cx_stat[ctx->index].counter++;
@@ -964,6 +965,7 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
 		q->ac = NULL;
 		res = q->result;
 		RB_delete_but_keep_data(mcx->outgoing, r);
+		free(q);
 #ifdef DEBUG_RB
 		fprintf(stderr, "EXT delete outgoing %p\n", r);
 #endif
@@ -1033,6 +1035,7 @@ static int mavis_recv_in(mavis_ctx *mcx, av_ctx **ac, void *app_ctx)
 	fprintf(stderr, "EXT delete outgoing %p\n", r);
 #endif
 	RB_delete_but_keep_data(mcx->outgoing, r);
+	free(qp);
 	res = mavis_send(mcx->top, ac);
 	if (res == MAVIS_FINAL)
 	    res = MAVIS_FINAL_DEFERRED;
