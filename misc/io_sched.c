@@ -1880,7 +1880,7 @@ int io_sched_exec(struct io_context *io)
 	    // a callback can add a due timer that this pass does not reach: a negative timeout would wait without end
 	    if (sec < 0)
 		poll_timeout = 0;
-	    else if (sec > INT_MAX / 1000)
+	    else if (sec > INT_MAX)	// keeps the multiplication in range of long long
 		poll_timeout = INT_MAX;
 	    else {
 		long long ms = 1 + (long long) sec * 1000 + (ios->time_when.tv_usec - io_now.tv_usec) / 1000;

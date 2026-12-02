@@ -731,6 +731,7 @@ class ExternalHeld(ExternalRequests):
         that exited at its first request: 30 such exits in 30 seconds do not throttle the respawn."""
         self.start(1)
         seen = []
+        start = time.monotonic()
         with ThreadPoolExecutor(2) as pool:
             for k in range(30):
                 self.release(f"exit{k}")
@@ -746,6 +747,8 @@ class ExternalHeld(ExternalRequests):
                 # a new child answers it
                 self.assertEqual(queued.result(), self.PASS, f"exit {k + 1}")
         self.forget_children()
+        if time.monotonic() - start >= 30:
+            self.skipTest("the 30 exits took longer than the 30 seconds of the throttle")
 
     @unittest.skipUnless(LINUX and "address" in sanitizers(), "LeakSanitizer needs an AddressSanitizer build on Linux")
     def test_answers_free_their_query(self):
@@ -871,7 +874,8 @@ print([(i, lib.av_get(ac, i)) for i in range(int(sys.argv[2])) if lib.av_get(ac,
 
 # argv[2] "pop": three timers that are due, in the order 1, 2, 3; the callback of timer 1 removes timer 2.
 # "again": timers 1 and 2; the callback of timer 1 sets timer 2 again to now, then adds timer 5 10 ms later.
-# "far": no due timer. Then timer 4 follows, in 100 s ("far": in argv[3] s). Each callback removes its own timer.
+# "far": no due timer. Then timer 4 follows, in 100 s ("far": in argv[3] s and argv[4] us, added in the second half
+# of a second, so that a sum of the microseconds above 1 s moves to the seconds). Each callback removes its own timer.
 # Prints the timers that ran and the poll timeout of two io_sched_exec() calls.
 NEXT_TIMER = r"""
 import ctypes, sys, time
@@ -899,8 +903,11 @@ def timer(data, cur):
 for data, usec in {"pop": ((1, 0), (2, 1000), (3, 2000)), "again": ((1, 0), (2, 1000)), "far": ()}[sys.argv[2]]:
     lib.io_sched_add(io, data, timer, 0, usec)
 time.sleep(0.05)
+if sys.argv[2] == "far":
+    while not 0.6 < time.time() % 1 < 0.9:
+        time.sleep(0.01)
 # io_sched_add() sets io_now, which io_sched_exec() compares the timers with
-lib.io_sched_add(io, 4, timer, int(sys.argv[3]) if sys.argv[2] == "far" else 100, 0)
+lib.io_sched_add(io, 4, timer, *(map(int, sys.argv[3:5]) if sys.argv[2] == "far" else (100, 0)))
 first = lib.io_sched_exec(io)
 print(ran, first, lib.io_sched_exec(io))
 """
@@ -909,6 +916,7 @@ print(ran, first, lib.io_sched_exec(io))
 @unittest.skipUnless(os.path.exists(LIBMAVIS), "no installed libmavis.so")
 @unittest.skipIf(os.path.exists(LIBMAVIS) and sanitizers(),
                  "a sanitizer build of libmavis.so needs the sanitizer runtime of the daemon; the daemon tests use it")
+@unittest.skipUnless(ctypes.sizeof(ctypes.c_long) == 8, "io_sched_add() takes a time_t, which is a long only on LP64")
 class TimerCallbacks(unittest.TestCase):
     """io_sched_exec() of the installed libmavis.so, which runs the timers of the daemon and of its MAVIS modules."""
 
@@ -936,17 +944,18 @@ class TimerCallbacks(unittest.TestCase):
 
     def test_far_timer(self):
         """A timer more than INT_MAX ms ahead gives the longest poll timeout, not 0 (a poll without wait)."""
-        # 10^16 s needs the 64-bit time_t that a 64-bit long goes with
-        for seconds in (30 * 86400, 10**16)[:2 if ctypes.sizeof(ctypes.c_long) == 8 else 1]:
+        for seconds in (30 * 86400, 10**16):
             with self.subTest(seconds=seconds):
-                ran, first, _ = self.next_timer("far", seconds)
+                ran, first, _ = self.next_timer("far", seconds, 0)
                 self.assertEqual(ran, "[]")
                 self.assertEqual(first, 2**31 - 1)
 
     def test_timer_below_int_max(self):
-        """A timer whose timeout fits in an int gets it in full."""
-        seconds = (2**31 - 1) // 1000 - 1
-        self.assertEqual(self.next_timer("far", seconds)[1], 1 + seconds * 1000)
+        """A timer whose timeout fits in an int gets it in full, also with more than INT_MAX / 1000 seconds and a
+        negative difference of the microseconds."""
+        for seconds, usec in ((2147482, 0), (2147483, 500000)):
+            with self.subTest(seconds=seconds, usec=usec):
+                self.assertEqual(self.next_timer("far", seconds, usec)[1], 1 + seconds * 1000 + usec // 1000)
 
 
 @unittest.skipUnless(os.path.exists(LIBMAVIS), "no installed libmavis.so")
