@@ -7,7 +7,7 @@ search. alice is a member of netadmins, and netadmins is a member of
 staff; dave is a direct member of staff; bob is in no group. erin and
 frank have the tacacs schema of mavis/perl; the password of frank expired.
 The password of grace does not expire (shadowExpire -1), that of heidi expired.
-mike, nina, oscar and ivan have directory values with the characters of
+mike, nina, oscar and pete have directory values with the characters of
 the list format of TACMEMBER, MEMBEROF and SSHKEY.
 """
 
@@ -79,7 +79,7 @@ def ssh_ed25519_key(comment):
 
 # values that contain the quote, the separator or a line break of the list format
 NINA_KEY = ssh_ed25519_key('nina "laptop", 2026')
-IVAN_KEY = ssh_ed25519_key("ivan") + "\nmore"
+PETE_KEY = ssh_ed25519_key("pete") + "\nmore"
 
 SLAPD_CONF = string.Template("""\
 include $core
@@ -272,17 +272,17 @@ userPassword: leepw
 memberOf: $staff
 memberOf: $blocked_group
 
-dn: uid=ivan,ou=people,$base
+dn: uid=pete,ou=people,$base
 objectClass: inetOrgPerson
 objectClass: extensibleObject
-uid: ivan
-cn: Ivan
-sn: Ivan
-userPassword: ivanpw
-sshPublicKey:: $ivan_key
+uid: pete
+cn: Pete
+sn: Pete
+userPassword: petepw
+sshPublicKey:: $pete_key
 """).substitute(base=BASE, reader=READER, staff=STAFF, quote_group=QUOTE_GROUP, comma_group=COMMA_GROUP,
                blocked_group=BLOCKED_GROUP, nina_key=NINA_KEY,
-               ivan_key=base64.b64encode(IVAN_KEY.encode()).decode())
+               pete_key=base64.b64encode(PETE_KEY.encode()).decode())
 
 
 def slapd_arg(value):
@@ -1008,12 +1008,12 @@ class LdapTests:
         """A quote, a comma or a line break in a directory value stays in that one value of TACMEMBER or SSHKEY.
 
         mike is in the posixGroup x","admins, nina has a quote in the
-        comment of her SSH key, ivan has a line break in his. None of them
+        comment of her SSH key, pete has a line break in his. None of them
         is a member of admins, and all can log in.
         """
         _, d = self.start()
         # without OpenSSL the daemon has no ssh-key, so the SSH keys fail the profile
-        for user in ("mike", "nina", "ivan") if "openssl" in features() else ("mike",):
+        for user in ("mike", "nina", "pete") if "openssl" in features() else ("mike",):
             with self.subTest(user=user), d.connect() as c:
                 r = c.ascii_login(user, user + "pw")
                 self.assertEqual((r.status_name, r.server_msg), ("PASS", ""), r)
