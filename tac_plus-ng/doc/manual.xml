@@ -4923,6 +4923,16 @@ int async 1
           </tbody>
         </tgroup>
       </informaltable>
+      <para>posixGroup groups: if <literal>LDAP_SKIP_POSIXGROUP</literal> is not <literal>1</literal> (with Active Directory, the default is <literal>1</literal>; set <literal>0</literal> to search), the back-end adds the names (each <literal>cn</literal> value) of these posixGroup entries to the groups of the user:</para>
+      <itemizedlist>
+        <listitem>
+          <para>Each posixGroup that has the <literal>gidNumber</literal> of the user (the primary group). Two or more posixGroup entries with that <literal>gidNumber</literal> all count.</para>
+        </listitem>
+        <listitem>
+          <para>Each posixGroup that has the uid of the login in <literal>memberUid</literal>, also for a user without a <literal>gidNumber</literal>. The uid of the login is the <literal>uid</literal> value of the user entry that is equal to the user name of the request (upper and lower case are the same), else the <literal>uid</literal> value of the RDN. A user entry without <literal>uid</literal> gets no <literal>memberUid</literal> search: the user name of the request can be the <literal>uid</literal> of another entry. If no <literal>uid</literal> value fits, the back-end does no <literal>memberUid</literal> search and writes a message to stderr: another <literal>uid</literal> value can be the name of another user, also the only value that <literal>LDAP_USER</literal> can read.</para>
+        </listitem>
+      </itemizedlist>
+      <para>A posixGroup search that stops at a size limit gives FAIL and a message on stderr. Each other error of a posixGroup search is a backend error.</para>
       <section>
         <title>Multi-threaded LDAP Backend</title>
         <para><literal>ldapmavis-mt</literal> (<emphasis>mt</emphasis> stands for <emphasis>multi-threaded</emphasis>) basically evaluates the same envrionment variables as <literal>mavis_tacplus-ng_ldap.pl</literal>. It needs to be be invoked via the <literal>external-mt</literal> module and is suited for long-lasting authentication session, e.g. due to multi-factor authentication.</para>

@@ -195,7 +195,7 @@ $LDAP_SKIP_POSIXGROUP	= $ENV{'LDAP_SKIP_POSIXGROUP'} if exists $ENV{'LDAP_SKIP_P
 $LDAP_SKIP_GROUPOFNAMES	= $ENV{'LDAP_SKIP_GROUPOFNAMES'} if exists $ENV{'LDAP_SKIP_GROUPOFNAMES'};
 $LDAP_DEBUG_TIME	= $ENV{'LDAP_DEBUG_TIME'} if exists $ENV{'LDAP_DEBUG_TIME'};
 
-use Net::LDAP qw(LDAP_INVALID_CREDENTIALS LDAP_CONSTRAINT_VIOLATION);
+use Net::LDAP qw(LDAP_INVALID_CREDENTIALS LDAP_CONSTRAINT_VIOLATION LDAP_SIZELIMIT_EXCEEDED);
 use Net::LDAP::Constant qw(LDAP_EXTENSION_PASSWORD_MODIFY LDAP_CAP_ACTIVE_DIRECTORY);
 use Net::LDAP::Extension::SetPassword;
 use Net::LDAP::Extra qw(AD);
@@ -304,7 +304,50 @@ sub debug_timer_stop()
 use Time::Local;
 my @now = localtime(time);
 
-my %gidHash; # cache gidNumber-to-cn mapping
+# The memberUid value of the login: the uid value that equals the user name of the request (ignoring case), else the uid
+# of the RDN. undef: none fits. No other fallback: an ACL can hide uid values from LDAP_USER, so the only visible value
+# can be the name of another user. The user name of the request is no
+# fallback: the login filter can match another attribute, and the name can be the uid of another entry.
+sub login_uid($$$) {
+	my ($uids, $user, $dn) = @_;
+	return undef unless @$uids;
+	foreach my $u (@$uids) {
+		return $u if lc($u) eq lc($user);
+	}
+	# the uid value in the RDN (also in a multi-valued RDN), without the escapes of RFC 4514
+	my ($rdn) = $dn =~ /^((?:\\.|[^\\,])*)/s;
+	while ($rdn =~ /\G((?:\\.|[^\\+])*)(\+|\z)/gcs) {
+		my ($ava, $separator) = ($1, $2);
+		if ($ava =~ /^uid=(.*)\z/is) {
+			my $value = $1;
+			$value =~ s/\\([0-9A-Fa-f]{2}|.)/length($1) == 2 ? chr(hex($1)) : $1/ges;
+			# uid is caseIgnoreMatch (RFC 4519)
+			foreach my $u (@$uids) {
+				return $u if lc($u) eq lc($value);
+			}
+			last;
+		}
+		last if $separator eq '';
+	}
+	return undef;
+}
+
+# A posixGroup search without a complete result. A size limit comes from the data of one user and fails the answer:
+# a backend error lets the fallback users of the realm log in.
+sub check_posixgroup_search($) {
+	my $mesg = $_[0];
+	my $code = $mesg->code;
+	# a continuation reference: entries of another server, which the back-end does not follow
+	if (!$code && $mesg->references) {
+		$V[AV_A_USER_RESPONSE] = "posixGroup search: continuation reference (" . (caller)[2] . ")";
+		goto fatal;
+	}
+	return unless $code;
+	$V[AV_A_USER_RESPONSE] = $mesg->error . " (" . (caller)[2] . ")";
+	goto fatal unless $code == LDAP_SIZELIMIT_EXCEEDED;
+	print STDERR "user $V[AV_A_USER]: the group list is not complete, the answer fails\n";
+	goto fail;
+}
 
 while ($in = <>) {
 	my ($a, $result);
@@ -441,7 +484,7 @@ retry_once:
 	debug_timer_start("ldap search");
 	$mesg = $ldap->search(base => $LDAP_BASE, filter => sprintf($LDAP_FILTER, escape_filter_value($V[AV_A_USER])), scope => $LDAP_SCOPE,
 		attrs => ['shadowExpire','memberOf','dn', 'uidNumber', 'gidNumber', 'loginShell', 'homeDirectory', 'sshPublicKey',
-			  'krbPasswordExpiration', $LDAP_TACMEMBER]);
+			  'krbPasswordExpiration', 'uid', $LDAP_TACMEMBER]);
 	debug_timer_stop;
 	if ($mesg->count() == 1) {
 		my $entry = $mesg->entry(0);
@@ -486,26 +529,41 @@ retry_once:
 
 		my $gidNumber = $entry->get_value('gidNumber');
 		$V[AV_A_GID] = $gidNumber if defined $gidNumber;
-		if (defined $gidNumber && (!defined $LDAP_SKIP_POSIXGROUP || $LDAP_SKIP_POSIXGROUP ne "1")) {
-			my @G = ($gidNumber);
-			unless (exists $gidHash{$gidNumber}) {
+		# also without a gidNumber: memberUid makes a user a member of a posixGroup
+		if (!defined $LDAP_SKIP_POSIXGROUP || $LDAP_SKIP_POSIXGROUP ne "1") {
+			my @G;
+			if (defined $gidNumber) {
+				@G = ($gidNumber);
+				# no cache: a later change of the posixGroup entries counts at once, as in ldapmavis-mt
 				debug_timer_start("ldap gidNumber");
 				$mesg = $ldap->search(base => $LDAP_BASE_POSIXGROUP, scope => $LDAP_SCOPE_POSIXGROUP, attrs => ['cn'],
 					filter => sprintf('(&(objectclass=posixGroup)(gidNumber=%s))', escape_filter_value($gidNumber)));
-				$gidHash{$gidNumber} = $mesg->entry(0)->get_value('cn') if !$mesg->code && $mesg->count() == 1;
 				debug_timer_stop;
+				check_posixgroup_search($mesg);
+				# each posixGroup with the primary gid, with each name
+				push @M, map { $_->get_value('cn') } $mesg->entries;
 			}
-			push @M, $gidHash{$gidNumber} if exists $gidHash{$gidNumber};
 
-			debug_timer_start("ldap gidNumber");
-			$mesg = $ldap->search(base => $LDAP_BASE_POSIXGROUP, scope => $LDAP_SCOPE_POSIXGROUP, attrs => ['cn', 'gidNumber'],
-				filter => sprintf('(&(objectclass=posixGroup)(memberUid=%s))', escape_filter_value($V[AV_A_USER])));
-			debug_timer_stop;
-			for (my $i = 0; $i < $mesg->count(); $i++) {
-				push @M, $mesg->entry($i)->get_value('cn');
-				push @G, $mesg->entry($i)->get_value('gidNumber');
+			# memberUid holds the uid of the entry (caseExactIA5Match), not the user name of the request
+			# only the uid of the login: another uid value of the entry can be the name of another user
+			my @uids = $entry->get_value('uid');
+			my $uid = login_uid(\@uids, $V[AV_A_USER], $authdn);
+			$mesg = undef;
+			if (defined $uid) {
+				debug_timer_start("ldap memberUid");
+				$mesg = $ldap->search(base => $LDAP_BASE_POSIXGROUP, scope => $LDAP_SCOPE_POSIXGROUP, attrs => ['cn', 'gidNumber'],
+					filter => sprintf('(&(objectclass=posixGroup)(memberUid=%s))', escape_filter_value($uid)));
+				debug_timer_stop;
+				check_posixgroup_search($mesg);
+			} elsif (@uids) {
+				print STDERR "user $V[AV_A_USER]: no uid value of the entry is the login or the uid of the RDN: no memberUid search\n";
 			}
-			$V[AV_A_GIDS] = join(',', @G);
+			foreach my $group ($mesg ? $mesg->entries : ()) {
+				push @M, $group->get_value('cn');
+				push @G, $group->get_value('gidNumber');
+			}
+			# GIDS comes from this lookup only, as in ldapmavis-mt
+			$V[AV_A_GIDS] = @G ? join(',', @G) : undef;
 		}
 
 		$V[AV_A_TACMEMBER] = '"' . join('","', @M) . '"' if $#M > -1;
