@@ -1545,12 +1545,13 @@ class MavisAnswerFreed(DaemonTestCase):
         d = self.start("\talias badcond { nonsense more }\n")
         stub = Stub(d)
         worker = self.worker(d)
-        for condition in ("nonsense", 'include = "/nonexistent"', "badcond"):
+        # the long string fails before the condition parser exists
+        for condition in ("nonsense", 'include = "/nonexistent"', "badcond", 'user == "%s"' % ("x" * 41000)):
             stub.set(users={"bob": {"password": "pw", "profile": "{ profile { script { if (%s) { permit } permit } } }" % condition}})
-            with self.subTest(condition=condition), d.connect() as c:
+            with self.subTest(condition=condition[:20]), d.connect() as c:
                 self.assertEqual(c.author("bob", ["service=shell", "cmd="]).status_name, "FAIL")
         blocks = self.leaks(d, worker)
-        self.assertEqual([b for b in blocks if " in sym_child_new " in b], [])
+        self.assertEqual([b for b in blocks if " in sym_normalize_cond_start " in b], [])
         self.assertEqual([b for b in blocks if " in sym_get " in b and " in tac_script_cond_parse_r " in b], [])
 
 
