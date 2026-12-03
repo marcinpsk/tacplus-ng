@@ -954,21 +954,25 @@ static void *run_thread(void *arg)
 
 				int rc = ldap_result(ldap, LDAP_RES_ANY, 1, &tv, &res);
 
-				if (rc == LDAP_RES_SEARCH_RESULT && ldap_count_entries(ldap, res) > 0) {
-				    LDAPMessage *entry = ldap_first_entry(ldap, res);
+				// each group: the user can have more than one with its memberUid
+				for (LDAPMessage *entry = rc == LDAP_RES_SEARCH_RESULT ? ldap_first_entry(ldap, res) : NULL; entry;
+				     entry = ldap_next_entry(ldap, entry)) {
 				    BerElement *ber = NULL;
 				    for (char *attribute = ldap_first_attribute(ldap, entry, &ber); attribute;
 					 attribute = ldap_next_attribute(ldap, entry, ber)) {
 					struct berval **v = ldap_get_values_len(ldap, entry, attribute);
 					if (v && *v) {
 					    if (!strcasecmp(attribute, "cn")) {
-						add_list_value(ac, AV_A_TACMEMBER, v[0]->bv_val, v[0]->bv_len);
+						// each name of the group
+						for (int j = 0; v[j]; j++)
+						    add_list_value(ac, AV_A_TACMEMBER, v[j]->bv_val, v[j]->bv_len);
 					    } else if (!strcasecmp(attribute, "gidNumber")) {
 						av_add(ac, AV_A_GIDS, ",", "%s", v[0]->bv_val);
 					    }
 					}
 					if (v)
 					    ldap_value_free_len(v);
+					ldap_memfree(attribute);
 				    }
 				    if (ber)
 					ber_free(ber, 0);
@@ -998,6 +1002,7 @@ static void *run_thread(void *arg)
 		}
 		ldap_value_free_len(v);
 	    }
+	    ldap_memfree(attribute);
 	}
 	if (be)
 	    ber_free(be, 0);
