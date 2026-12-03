@@ -315,9 +315,10 @@ ad_error_codes = {
 	"775": "User account locked.",
 }
 
-# as libmavis: a group that the list cannot carry makes the answer a FAIL, the group is not dropped
-def list_refused(D, error):
+# as av_list_set_malformed() of libmavis: a malformed list (a LF) and a FAIL; the daemon then permits nothing
+def list_refused(D, set_list, error):
 	print(error, file=sys.stderr)
+	set_list("\n")
 	D.write(MAVIS_FINAL, AV_V_RESULT_FAIL, None)
 
 def translate_ldap_error(conn):
@@ -490,7 +491,7 @@ Please set the LDAP_USER and LDAP_PASSWD environment variables.', file=sys.stder
 			try:
 				value = quote_list(D.user, "MEMBEROF", L)
 			except ValueError as e:
-				list_refused(D, e)
+				list_refused(D, D.set_memberof, e)
 				continue
 			if value:
 				D.set_memberof(value)
@@ -519,7 +520,7 @@ Please set the LDAP_USER and LDAP_PASSWD environment variables.', file=sys.stder
 		try:
 			value = quote_list(D.user, "TACMEMBER", TACMEMBER)
 		except ValueError as e:
-			list_refused(D, e)
+			list_refused(D, D.set_tacmember, e)
 			continue
 		if value:
 			D.set_tacmember(value)
