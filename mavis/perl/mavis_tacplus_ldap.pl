@@ -642,6 +642,8 @@ while ($in = <>) {
 				goto fail;
 			}
 		}
+		# a group that the list cannot carry: the answer fails, also with FLAG_AUTHORIZE_ONLY
+		goto fail if grep { defined && $_ eq "\n" } @V[AV_A_TACMEMBER, AV_A_MEMBEROF];
 
 		if (defined($flag_authorize_only) && $V[AV_A_TACTYPE] ne AV_V_TACTYPE_INFO){
 			# Attributes are set, continue with next module for authentication.

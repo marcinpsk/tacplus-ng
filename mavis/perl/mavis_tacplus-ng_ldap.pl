@@ -510,6 +510,8 @@ retry_once:
 
 		$V[AV_A_TACMEMBER] = quote_list('TACMEMBER', $V[AV_A_USER], @M) if $#M > -1;
 		$V[AV_A_MEMBEROF] = quote_list('MEMBEROF', $V[AV_A_USER], @MO) if $#MO > -1;
+		# a group that the list cannot carry: the answer fails before a password change
+		goto fail if grep { defined && $_ eq "\n" } @V[AV_A_TACMEMBER, AV_A_MEMBEROF];
 
 		if ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_AUTH) {
 			my $caller_cap_chpw = exists($V[AV_A_CALLER_CAP]) && $V[AV_A_CALLER_CAP] =~ /:chpw:/;

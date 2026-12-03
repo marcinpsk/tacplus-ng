@@ -1030,25 +1030,38 @@ class LdapTests:
 
         The default LDAP_MEMBEROF_REGEX gives the TACMEMBER value a\\ (up
         to the escaped comma), which the list cannot carry: the back-end
-        skips it. The other one gives a.
+        makes the list malformed, and the daemon refuses the answer. The
+        other one gives a.
         """
         for regex in (None, "^cn=([a-z]+)"):
             with self.subTest(regex=regex):
                 _, d = self.start(**({"LDAP_MEMBEROF_REGEX": regex} if regex else {}))
                 with d.connect() as c:
                     r = c.ascii_login("kim", "kimpw")
-                self.assertEqual((r.status_name, r.server_msg), ("PASS", "comma\n"), r)
+                if regex:
+                    self.assertEqual((r.status_name, r.server_msg), ("PASS", "comma\n"), r)
+                else:
+                    self.assertEqual(r.status_name, "FAIL", r)
+                    d.wait_log("authentication", "\tkim\ttty0\t127.0.0.1\tshell login failed [An]")
 
     def test_memberof_deny_rule_with_an_escaped_comma(self):
-        """A memberof deny rule matches a group DN with an escaped comma; lee is also in staff."""
+        """A memberof deny rule matches a group DN with an escaped comma; lee is also in staff.
+
+        With the default LDAP_MEMBEROF_REGEX, the TACMEMBER value c\\ makes
+        the list malformed, and the daemon refuses the answer before the rule.
+        """
         for regex in (None, "^cn=([a-z]+)"):
             with self.subTest(regex=regex):
                 _, d = self.start(**({"LDAP_MEMBEROF_REGEX": regex} if regex else {}))
                 with d.connect() as c:
                     r = c.ascii_login("lee", "leepw")
                 self.assertEqual(r.status_name, "FAIL", r)
-                # the rule denies it, not a profile parse error
-                d.wait_log("authentication", "\tlee\ttty0\t127.0.0.1\tshell login denied by ACL")
+                if regex:
+                    # the rule denies it, not a profile parse error
+                    d.wait_log("authentication", "\tlee\ttty0\t127.0.0.1\tshell login denied by ACL")
+                else:
+                    # "An error occurred while parsing your user profile", not the rule
+                    d.wait_log("authentication", "\tlee\ttty0\t127.0.0.1\tshell login failed [An]")
 
     def test_scope(self):
         """LDAP_SCOPE takes the documented values; the users are two levels below LDAP_BASE."""
@@ -1207,6 +1220,15 @@ member: cn=xylophone,ou=groups,$base
         with d.connect(timeout=30.0) as c:
             r = c.ascii_login("wide", "widepw")
         self.assertEqual((r.status_name, r.server_msg), ("PASS", "wide\n"), r)
+
+    def test_password_change_with_a_refused_group(self):
+        """A group that the list cannot carry fails a password change before the server changes the password."""
+        slapd, d = self.start()
+        with d.connect() as c:
+            r = c.ascii_login("kim", "", data=["kimpw", "newpw", "newpw"])
+        self.assertEqual(r.statuses[-1], "FAIL", r)
+        with open(slapd.log, errors="replace") as f:
+            self.assertNotIn("PASSMOD", f.read())
 
     def test_password_change(self):
         """An empty password at an ASCII login starts the password change dialog ("login backend = mavis chpass")."""
