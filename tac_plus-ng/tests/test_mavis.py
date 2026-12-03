@@ -1188,6 +1188,55 @@ class ProfileParseError(DaemonTestCase):
                          r"        Date:   \d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4}\n\Z")
 
 
+class ScriptConditionParser(DaemonTestCase):
+    """The parser of a script condition has the restrictions and the parse error handling of the profile parser."""
+
+    CONFIG = Stub.module(childs=(1, 1)) + BACKEND + PERMIT
+
+    def author(self, user):
+        return self.connect().author(user, ["service=shell", "cmd="])
+
+    def test_no_include_in_a_backend_condition(self):
+        """The condition does not read the file: "include" is not a condition, the profile is invalid."""
+        path = self.scratch_file("condition", "user == bob\n")
+        script = 'if (include = "%s") { set priv-lvl = 15 permit } set priv-lvl = 1 permit' % path
+        Stub(self.daemon).set(users={"bob": {"password": "pw", "profile": "{ profile { script { %s } } }" % script}})
+        r = self.author("bob")
+        self.assertEqual((r.status_name, r.args), ("FAIL", []), r)
+
+    def test_parse_error_in_a_backend_condition(self):
+        """The profile is invalid; the worker keeps its connections and answers the next request."""
+        workers = self.daemon.workers()
+        for condition in ("nonsense", "acl == missing", 'include = "/nonexistent"', 'user == "%s"' % ("x" * 41000)):
+            with self.subTest(condition=condition[:30]):
+                script = "if (%s) { permit } permit" % condition
+                Stub(self.daemon).set(users={"bob": {"password": "pw", "profile": "{ profile { script { %s } } }" % script},
+                                             "alice": {"password": "pw"}})
+                with self.connect() as other:
+                    self.assertEqual(self.author("bob").status_name, "FAIL")
+                    self.assertEqual(other.pap("alice", "pw").status_name, "PASS")
+                self.assertEqual(self.daemon.workers(), workers)
+
+    def test_configuration_condition(self):
+        """In the configuration file, a condition can include a file and replaces ${VAR}."""
+        path = self.scratch_file("condition", "user == carol\n")
+        script = 'if (include = "%s") { profile = p15 permit } if (user == "$${TACTEST_COND_USER}") { profile = p7 permit }' % path
+        with mock.patch.dict(os.environ, {"TACTEST_COND_USER": "dave"}):
+            d = self.start_daemon(Stub.module(childs=(1, 1)) + BACKEND + """
+	profile p15 { script { set priv-lvl = 15 permit } }
+	profile p7 { script { set priv-lvl = 7 permit } }
+	profile p1 { script { set priv-lvl = 1 permit } }
+	ruleset {
+		rule { script { %s profile = p1 permit } }
+	}
+""" % script)
+        Stub(d).set(users={user: {"password": "pw"} for user in ("carol", "dave", "erin")})
+        for user, level in (("carol", 15), ("dave", 7), ("erin", 1)):
+            with self.subTest(user=user):
+                r = self.connect(daemon=d).author(user, ["service=shell", "cmd="])
+                self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["priv-lvl=%d" % level]), r)
+
+
 class ChallengeResponse(DaemonTestCase):
     """"login backend = mavis chalresp": the backend sends a challenge, the user answers it."""
 
@@ -1401,12 +1450,12 @@ class MavisAnswerFreed(DaemonTestCase):
             return self.start_daemon(Stub.module(childs=(1, 1)) + BACKEND + policy + PERMIT, check=False, **kw)
 
     def worker(self, d):
-        """The one worker, as (pid, starttime): leaked_answers() checks that the same process ends."""
+        """The one worker, as (pid, starttime): leaks() checks that the same process ends."""
         (worker,) = d.workers().items()
         return worker
 
-    def leaked_answers(self, d, worker):
-        """The LeakSanitizer reports of av_new() of the worker, after it exits."""
+    def leaks(self, d, worker, function):
+        """The LeakSanitizer reports of the worker with function in the stack, after the worker exits."""
         self.assertEqual(self.worker(d), worker)
         pid, start = worker
         os.kill(pid, signal.SIGTERM)
@@ -1421,7 +1470,7 @@ class MavisAnswerFreed(DaemonTestCase):
         # the configuration pools always leak: a complete, symbolized report has them
         for text in ("ERROR: LeakSanitizer", " in main ", "SUMMARY: AddressSanitizer"):
             self.assertIn(text, report)
-        return [b for b in re.split(r"\n(?=(?:Direct|Indirect) leak)", report) if " in av_new " in b]
+        return [b for b in re.split(r"\n(?=(?:Direct|Indirect) leak)", report) if " in %s " % function in b]
 
     def test_refused_logins_free_the_answer(self):
         d = self.start("")
@@ -1432,7 +1481,7 @@ class MavisAnswerFreed(DaemonTestCase):
             with self.subTest(user=user), d.connect() as c:
                 self.assertEqual(c.pap(user, password).status_name, "FAIL")
         self.assertEqual([e["result"] for e in stub.requests(type="AUTH")], ["ACK", "NAK", "NOTFOUND"])
-        self.assertEqual(self.leaked_answers(d, worker), [])
+        self.assertEqual(self.leaks(d, worker, "av_new"), [])
 
     def test_host_lookups_free_the_answer(self):
         d = self.start("""
@@ -1451,7 +1500,7 @@ class MavisAnswerFreed(DaemonTestCase):
             with d.connect(source="127.0.0.6", key="hostkey") as c:
                 self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
         self.assertEqual([e["result"] for e in stub.requests(type="HOST")], ["ACK", "ACK", "ACK"])
-        self.assertEqual(self.leaked_answers(d, worker), [])
+        self.assertEqual(self.leaks(d, worker, "av_new"), [])
 
     def test_dacl_downloads_free_the_answer(self):
         d = self.start("""
@@ -1474,7 +1523,18 @@ class MavisAnswerFreed(DaemonTestCase):
                 self.assertEqual(r.code_name, "Access-Accept" if name == "demoacl" else "Access-Reject", r)
         c.close()
         self.assertEqual([e["result"] for e in stub.requests(type="DACL")], ["ACK", "ACK", "NOTFOUND"])
-        self.assertEqual(self.leaked_answers(d, worker), [])
+        self.assertEqual(self.leaks(d, worker, "av_new"), [])
+
+    def test_invalid_script_conditions_free_their_parser(self):
+        """A parse error in a backend condition frees the condition parser before the profile is refused."""
+        d = self.start("")
+        stub = Stub(d)
+        worker = self.worker(d)
+        for condition in ("nonsense", 'include = "/nonexistent"'):
+            stub.set(users={"bob": {"password": "pw", "profile": "{ profile { script { if (%s) { permit } permit } } }" % condition}})
+            with self.subTest(condition=condition), d.connect() as c:
+                self.assertEqual(c.author("bob", ["service=shell", "cmd="]).status_name, "FAIL")
+        self.assertEqual(self.leaks(d, worker, "sym_child_new"), [])
 
 
 def crypt_md5(password):
