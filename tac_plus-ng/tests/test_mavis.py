@@ -1217,6 +1217,20 @@ class ScriptConditionParser(DaemonTestCase):
                     self.assertEqual(other.pap("alice", "pw").status_name, "PASS")
                 self.assertEqual(self.daemon.workers(), workers)
 
+    def test_deep_backend_condition(self):
+        """Up to 1024 levels of brackets and negations work; a deeper condition makes the profile invalid."""
+        workers = self.daemon.workers()
+        for condition, expected in (("(" * 1000 + "user == bob" + ")" * 1000, ("PASS_ADD", ["priv-lvl=15"])),
+                                    ("!" * 1000 + "(user == bob)", ("PASS_ADD", ["priv-lvl=15"])),
+                                    ("(" * 9000 + "user == bob" + ")" * 9000, ("FAIL", [])),
+                                    ("!" * 10000 + "(user == bob)", ("FAIL", []))):
+            with self.subTest(condition=condition[:12], length=len(condition)):
+                script = "if (%s) { set priv-lvl = 15 permit } permit" % condition
+                Stub(self.daemon).set(users={"bob": {"password": "pw", "profile": "{ profile { script { %s } } }" % script}})
+                r = self.author("bob")
+                self.assertEqual((r.status_name, r.args), expected, r)
+                self.assertEqual(self.daemon.workers(), workers)
+
     def test_configuration_condition(self):
         """In the configuration file, a condition can include a file and replaces ${VAR}."""
         path = self.scratch_file("condition", "user == carol\n")
@@ -1454,8 +1468,8 @@ class MavisAnswerFreed(DaemonTestCase):
         (worker,) = d.workers().items()
         return worker
 
-    def leaks(self, d, worker, function):
-        """The LeakSanitizer reports of the worker with function in the stack, after the worker exits."""
+    def leaks(self, d, worker, *functions):
+        """The LeakSanitizer reports of the worker with all functions in the stack, after the worker exits."""
         self.assertEqual(self.worker(d), worker)
         pid, start = worker
         os.kill(pid, signal.SIGTERM)
@@ -1470,7 +1484,7 @@ class MavisAnswerFreed(DaemonTestCase):
         # the configuration pools always leak: a complete, symbolized report has them
         for text in ("ERROR: LeakSanitizer", " in main ", "SUMMARY: AddressSanitizer"):
             self.assertIn(text, report)
-        return [b for b in re.split(r"\n(?=(?:Direct|Indirect) leak)", report) if " in %s " % function in b]
+        return [b for b in re.split(r"\n(?=(?:Direct|Indirect) leak)", report) if all(" in %s " % f in b for f in functions)]
 
     def test_refused_logins_free_the_answer(self):
         d = self.start("")
@@ -1527,14 +1541,17 @@ class MavisAnswerFreed(DaemonTestCase):
 
     def test_invalid_script_conditions_free_their_parser(self):
         """A parse error in a backend condition frees the condition parser before the profile is refused."""
-        d = self.start("")
+        # at the parse error, the expansion of the alias in the condition parser has a token left
+        d = self.start("\talias badcond { nonsense more }\n")
         stub = Stub(d)
         worker = self.worker(d)
-        for condition in ("nonsense", 'include = "/nonexistent"'):
+        for condition in ("nonsense", 'include = "/nonexistent"', "badcond"):
             stub.set(users={"bob": {"password": "pw", "profile": "{ profile { script { if (%s) { permit } permit } } }" % condition}})
             with self.subTest(condition=condition), d.connect() as c:
                 self.assertEqual(c.author("bob", ["service=shell", "cmd="]).status_name, "FAIL")
-        self.assertEqual(self.leaks(d, worker, "sym_child_new"), [])
+        blocks = self.leaks(d, worker)
+        self.assertEqual([b for b in blocks if " in sym_child_new " in b], [])
+        self.assertEqual([b for b in blocks if " in sym_get " in b and " in tac_script_cond_parse_r " in b], [])
 
 
 def crypt_md5(password):
