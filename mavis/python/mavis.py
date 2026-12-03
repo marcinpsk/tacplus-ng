@@ -105,11 +105,13 @@ import sys, os, re
 def quote_list(user, attribute, values):
 	quoted = []
 	for v in values:
-		if not re.search('[\r\n\0]', v) and not v.endswith('\\'):
+		# ldap3 gives bytes for a value that is not UTF-8: the list cannot carry it
+		text = isinstance(v, str)
+		if text and not re.search('[\r\n\0]', v) and not v.endswith('\\'):
 			quoted.append('"' + v.replace('"', '\\"') + '"')
 		elif attribute == "SSHKEY":
 			print("user {}: {} value skipped: the list cannot carry it".format(user, attribute), file=sys.stderr)
-		elif attribute == "TACMEMBER" and re.fullmatch('[^"\' \t,\r\n\0]([^,\r\n\0]*[^ \t,\r\n\0])?', v):
+		elif attribute == "TACMEMBER" and text and re.fullmatch('[^"\' \t,\r\n\0]([^,\r\n\0]*[^ \t,\r\n\0])?', v):
 			quoted.append(v)
 		else:
 			raise ValueError("user {}: {} value refused: the list cannot carry it".format(user, attribute))
