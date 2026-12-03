@@ -723,6 +723,7 @@ $module
 	group ops { }
 	group people { }
 	group admins { }
+	group a { }
 	ruleset {
 		rule ou {
 			script { if (member == ops && member == people) { motd banner = "ops in people\\n" permit } }
@@ -763,6 +764,9 @@ $module
 		}
 		rule netadmins {
 			script { if (member == netadmins) { motd banner = "netadmins only\\n" permit } }
+		}
+		rule comma_a {
+			script { if (memberof == $comma_group && member == a) { motd banner = "comma, member a\\n" permit } }
 		}
 		rule comma {
 			script { if (memberof == $comma_group) { motd banner = "comma\\n" permit } }
@@ -1998,16 +2002,16 @@ class LdapPython(LdapTests, DaemonTestCase):
         The default LDAP_MEMBEROF_REGEX gives the TACMEMBER value a\\ (up
         to the escaped comma); the list cannot carry a value that ends with
         a backslash, so the back-end skips it with a message. The other
-        regex gives a.
+        regex gives a: the motd shows the TACMEMBER value a.
         """
         message = "user kim: TACMEMBER value skipped: the list cannot carry it"
-        for i, regex in enumerate((None, "^cn=([a-z]+)")):
+        for i, (regex, motd) in enumerate(((None, "comma\n"), ("^cn=([a-z]+).*", "comma, member a\n"))):
             with self.subTest(regex=regex):
                 log = self.capture_stderr(f"comma-{i}")
                 _, d = self.start(**({"LDAP_MEMBEROF_REGEX": regex} if regex else {}))
                 with d.connect() as c:
                     r = c.ascii_login("kim", "kimpw")
-                self.assertEqual((r.status_name, r.server_msg), ("PASS", "comma\n"), r)
+                self.assertEqual((r.status_name, r.server_msg), ("PASS", motd), r)
                 if regex is None:
                     self.assertIn(message, self.stderr(log, message))
                 else:
