@@ -2063,6 +2063,7 @@ int sym_normalize_cond_start(struct sym *sym, mem_t *mem, struct sym **mysym)
 	(*mysym)->line = sym->line;
 	(*mysym)->tlen = (*mysym)->len = (int) (b - buf);
 	(*mysym)->tin = (*mysym)->in = buf;
+	(*mysym)->flag_prohibit_envvar = sym->flag_prohibit_envvar;
 	sym_init(*mysym);
 	return -1;
     }

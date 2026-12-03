@@ -1114,9 +1114,11 @@ class MavisTextLiteral(DaemonTestCase):
     CONFIG = Stub.module(childs=(1, 1)) + BACKEND + r"""
 	group admins { }
 	group "$${TACTEST_ENV_LITERAL}" { }
+	profile configuration { script { set "y$${TACTEST_ENV_GROUP}" = "v" permit } }
 	ruleset {
 		rule admins { script { if (member == admins) { motd banner = "admins\n" permit } } }
 		rule literal { script { if (member == "$${TACTEST_ENV_LITERAL}") { motd banner = "literal\n" permit } } }
+		rule configuration { script { if (user == carol) { profile = configuration permit } } }
 		rule everyone { script { permit } }
 	}
 """
@@ -1136,6 +1138,26 @@ class MavisTextLiteral(DaemonTestCase):
                 stub.set(users={"bob": dict(password="pw", **attributes)})
                 r = self.connect().ascii_login("bob", "pw")
                 self.assertEqual((r.status_name, r.server_msg), ("PASS", "literal\n"), r)
+
+    def test_profile_script_condition(self):
+        """The parser reads a condition again from its text: ${VAR} stays literal there too."""
+        script = 'if (member == "${TACTEST_ENV_GROUP}") { set priv-lvl = 15 permit } set priv-lvl = 1 permit'
+        Stub(self.daemon).set(users={"bob": {"password": "pw", "profile": "{ member = admins profile { script { %s } } }" % script}})
+        r = self.connect().author("bob", ["service=shell", "cmd="])
+        self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["priv-lvl=1"]), r)
+
+    def test_profile_script_attribute_name(self):
+        """In the name of a "set" attribute, ${VAR} is a log variable: an unknown one makes the profile invalid."""
+        script = 'set "x${TACTEST_ENV_GROUP}" = "v" permit'
+        Stub(self.daemon).set(users={"bob": {"password": "pw", "profile": "{ profile { script { %s } } }" % script}})
+        r = self.connect().author("bob", ["service=shell", "cmd="])
+        self.assertEqual((r.status_name, r.args), ("FAIL", []), r)
+
+    def test_configuration_attribute_name(self):
+        """The configuration file replaces ${VAR} in the name of a "set" attribute."""
+        Stub(self.daemon).set(users={"carol": {"password": "pw"}})
+        r = self.connect().author("carol", ["service=shell", "cmd="])
+        self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["yadmins=v"]), r)
 
 
 class ChallengeResponse(DaemonTestCase):

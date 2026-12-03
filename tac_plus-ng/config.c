@@ -6341,11 +6341,11 @@ static struct mavis_action *tac_script_parse_r(struct sym *sym, mem_t *mem, int 
 	    if (!m->b.v)
 		m->b.v = (void *) new_rad_action(mem, attr, &u, parse_log_format(sym, mem));
 	} else {
-	    size_t buf_len = 3 + strlen(sym->buf) + strlen(sep);
-	    char buf[buf_len];
-	    snprintf(buf, buf_len, "\"%s%s\"", sym->buf, sep);
-	    m->b.v = (char *) parse_log_format_inline(buf, sym->filename, sym->line);
-	    sym_get(sym);
+	    // no new parser for the name: it would replace ${VAR} in text from a backend
+	    if (strlen(sym->buf) + strlen(sep) >= sizeof(sym->buf))
+		parse_error(sym, "attribute name too long");
+	    strcat(sym->buf, sep);
+	    m->b.v = (char *) parse_log_format(sym, mem);
 	    parse(sym, S_equal);
 	    ((struct log_item *) m->b.v)->next = parse_log_format(sym, mem);
 	}
