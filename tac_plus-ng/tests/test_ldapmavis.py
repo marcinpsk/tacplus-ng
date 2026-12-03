@@ -397,8 +397,10 @@ class Slapd:
     def url(self):
         return f"{self.scheme}://127.0.0.1:{self.port}"
 
-    def start(self):
-        """Start slapd; a restart keeps the port."""
+    def start(self, port=None):
+        """Start slapd; a restart keeps the port unless port is set."""
+        if port is not None:
+            self.port = port
         if self.port is None:
             self.port = free_port("127.0.0.1")
         with open(self.log, "ab") as log:
@@ -1243,8 +1245,136 @@ memberUid: pat
             r = c.ascii_login("pat", "patpw")
         self.assertEqual((r.status_name, r.server_msg), ("PASS", "ops and dev\n"), r)
 
+    def test_posix_member_uid_without_gid_number(self):
+        """nora has no gidNumber, but she is in memberUid of ops and people."""
+        # the second group has the name people only as its second cn
+        ldif = person("nora") + "".join(f"\ndn: cn={name},ou=groups,{BASE}\nobjectClass: posixGroup\ncn: {name}\n{more}"
+                                        f"gidNumber: {gid}\nmemberUid: nora\n"
+                                        for name, more, gid in (("ops", "", 1010), ("nora2", "cn: people\n", 1011)))
+        log = 'log gids { destination = "$tmp/gids.log" authentication format = "$${user} gids=$${gids}" }\n'
+        _, d = self.start(ldif=ldif, policy="\t" + log + "\tauthentication log = gids\n")
+        with d.connect() as c:
+            r = c.ascii_login("nora", "norapw")
+        self.assertEqual((r.status_name, r.server_msg), ("PASS", "ops in people\n"), r)
+        self.assertRegex(d.wait_log("gids", "nora gids="), r"nora gids=(1010,1011|1011,1010)\n")
+
+    def test_posix_member_uid_of_the_entry(self):
+        """The user logs in as KAI, the entry has the uid kai: memberUid (caseExactIA5Match) holds kai."""
+        ldif = person("kai", "objectClass: posixAccount\nuidNumber: 2003\ngidNumber: 1012\nhomeDirectory: /home/kai\n")
+        ldif += "".join(f"\ndn: cn={name},ou=groups,{BASE}\nobjectClass: posixGroup\ncn: {name}\ngidNumber: {gid}\n"
+                        "memberUid: kai\n" for name, gid in (("ops", 1013), ("people", 1014)))
+        for env in ({}, {"LDAP_TACMEMBER": "uid"}):
+            with self.subTest(env=env):
+                _, d = self.start(ldif=ldif, **env)
+                with d.connect() as c:
+                    r = c.ascii_login("KAI", "kaipw")
+                self.assertEqual((r.status_name, r.server_msg), ("PASS", "ops in people\n"), r)
+
+    def test_posix_member_uid_of_the_login_only(self):
+        """eve has the uid values eve and admin: only the uid of the login counts, so no group of admin."""
+        ldif = person("eve", "uid: admin\n") + "".join(
+            f"\ndn: cn={name},ou=groups,{BASE}\nobjectClass: posixGroup\ncn: {name}\ngidNumber: {gid}\nmemberUid: {uid}\n"
+            for name, gid, uid in (("ops", 1021, "eve"), ("people", 1022, "eve"), ("admins", 1023, "admin")))
+        log = 'log gids { destination = "$tmp/gids.log" authentication format = "$${user} gids=$${gids}" }\n'
+        _, d = self.start(ldif=ldif, policy="\t" + log + "\tauthentication log = gids\n")
+        with d.connect() as c:
+            r = c.ascii_login("eve", "evepw")
+        self.assertEqual((r.status_name, r.server_msg), ("PASS", "ops in people\n"), r)
+        gids = d.wait_log("gids", "eve gids=")
+        self.assertIn("eve gids=", gids)
+        self.assertNotIn("1023", gids)
+        # a login through the other uid value of the entry: that value, not the uid of the RDN
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("admin", "evepw").status_name, "PASS")
+        self.assertIn("admin gids=1023\n", d.wait_log("gids", "admin gids="))
+
+    def test_posix_member_uid_of_a_login_by_cn(self):
+        """LDAP_FILTER finds the user by cn. zedx has the uid values zed1 and zed2 and the RDN cn=zedx: no memberUid
+        group (none of the uid values is the login). amy has the RDN cn=amy+uid=A\\+B: the group of a+b only. quinn has
+        no uid: no memberUid group, also if a group has memberUid quinn (the uid of another entry). pat has the only
+        uid p123, which is not the login and not in the RDN: no memberUid group (an ACL could hide the real uid)."""
+        ldif = (f"\ndn: cn=zedx,ou=people,{BASE}\nobjectClass: inetOrgPerson\ncn: zedx\nsn: zedx\nuid: zed1\nuid: zed2\n"
+                "userPassword: zedxpw\n"
+                f"\ndn: cn=amy+uid=A\\+B,ou=people,{BASE}\nobjectClass: inetOrgPerson\ncn: amy\nsn: amy\nuid: a+b\n"
+                "uid: amy2\nuserPassword: amypw\n"
+                f"\ndn: cn=quinn,ou=people,{BASE}\nobjectClass: inetOrgPerson\ncn: quinn\nsn: quinn\n"
+                "userPassword: quinnpw\n"
+                f"\ndn: cn=pat,ou=people,{BASE}\nobjectClass: inetOrgPerson\ncn: pat\nsn: pat\nuid: p123\n"
+                "userPassword: patpw\n")
+        ldif += "".join(f"\ndn: cn={name},ou=groups,{BASE}\nobjectClass: posixGroup\ncn: {name}\ngidNumber: {gid}\n"
+                        f"memberUid: {uid}\n"
+                        for name, gid, uid in (("g1", 1041, "zed1"), ("g2", 1042, "zed2"), ("g3", 1043, "a+b"),
+                                               ("g4", 1044, "amy2"), ("g5", 1045, "quinn"), ("g6", 1046, "p123")))
+        slapd = self.slapd(ldif)
+        env = {"LDAP_USER": READER, "LDAP_PASSWD": "readerpw"}
+        if isinstance(self, LdapPerl):
+            env["LDAP_SKIP_STARTTLS"] = "1"
+        module = self.module(slapd.url, setenv(env)).replace("(uid=%s)", "(cn=%s)")
+        log = 'log gids { destination = "$tmp/gids.log" authentication format = "$${user} gids=$${gids}" }\n'
+        d = self.start_daemon(POLICY.substitute(module=module, staff=STAFF, base=BASE, last=WIDE - 1) + "\t" + log
+                              + "\tauthentication log = gids\n")
+        for user, gids in (("zedx", ""), ("amy", "1043"), ("quinn", ""), ("pat", "")):
+            with d.connect() as c:
+                self.assertEqual(c.ascii_login(user, user + "pw").status_name, "PASS")
+            self.assertIn(f"{user} gids={gids}\n", d.wait_log("gids", f"{user} gids="))
+
+    def test_posix_primary_gid_of_two_groups(self):
+        """Two posixGroups have the primary gid of rex: both count with each name, as the system gives the gid all."""
+        ldif = person("rex", "objectClass: posixAccount\nuidNumber: 2004\ngidNumber: 1015\nhomeDirectory: /home/rex\n")
+        ldif += f"\ndn: cn=ops,ou=groups,{BASE}\nobjectClass: posixGroup\ncn: ops\ngidNumber: 1015\n"
+        ldif += f"\ndn: cn=staff2,ou=groups,{BASE}\nobjectClass: posixGroup\ncn: staff2\ncn: people\ngidNumber: 1015\n"
+        for env in ({}, {"LDAP_TACMEMBER": "gidNumber"}):
+            with self.subTest(env=env):
+                _, d = self.start(ldif=ldif, **env)
+                with d.connect() as c:
+                    r = c.ascii_login("rex", "rexpw")
+                self.assertEqual((r.status_name, r.server_msg), ("PASS", "ops in people\n"), r)
+
+    def test_posix_primary_group_change(self):
+        """A login after a change of the primary groups (a new slapd on the same port) gets the new groups."""
+        ldif = person("rex", "objectClass: posixAccount\nuidNumber: 2004\ngidNumber: 1015\nhomeDirectory: /home/rex\n")
+        ops, people = (f"\ndn: cn={name},ou=groups,{BASE}\nobjectClass: posixGroup\ncn: {name}\ngidNumber: 1015\n"
+                       for name in ("ops", "people"))
+        slapd, d = self.start(ldif=ldif + ops + people)
+        with d.connect() as c:
+            r = c.ascii_login("rex", "rexpw")
+        self.assertEqual((r.status_name, r.server_msg), ("PASS", "ops in people\n"), r)
+        slapd.stop()
+        # people is gone: the rule "ops in people" does not match
+        changed = Slapd(tempfile.mkdtemp(prefix="slapd-", dir=os.path.dirname(self.scratch_file("slapd", ""))), ldif + ops)
+        self.addCleanup(changed.stop)
+        changed.start(slapd.port)
+        with d.connect() as c:
+            r = c.ascii_login("rex", "rexpw")
+        self.assertEqual((r.status_name, r.server_msg), ("PASS", ""), r)
+
+    def assert_answer(self, d, user, fallback):
+        """The login of user fails. fallback: the back-end answered with an error, so the fallback-only user can
+        log in; else it answered FAIL, and the fallback-only user cannot."""
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login(user, user + "pw").status_name, "FAIL")
+        with d.connect() as c:
+            self.assertEqual(c.pap("rescue", "rescuepw").status_name, "PASS" if fallback else "FAIL")
+
+    def test_posix_member_uid_search_errors(self):
+        """nora is in memberUid of two groups: a size limit of 1 gives FAIL; a missing base and a continuation
+        reference (a referral object) give a backend error."""
+        ldif = person("nora") + "".join(f"\ndn: cn={name},ou=groups,{BASE}\nobjectClass: posixGroup\ncn: {name}\n"
+                                        f"gidNumber: {gid}\nmemberUid: nora\n" for name, gid in (("ops", 1010), ("people", 1011)))
+        referral = (f"\ndn: ou=remote,ou=groups,{BASE}\nobjectClass: referral\nobjectClass: extensibleObject\nou: remote\n"
+                    f"ref: ldap://127.0.0.1:9/ou=remote,ou=groups,{BASE}\n")
+        for case, args, env, fallback in (("size limit", {"sizelimit": 1}, {}, False),
+                                          ("missing base", {}, {"LDAP_BASE_POSIXGROUP": f"ou=nothing,{BASE}"}, True),
+                                          ("reference", {"ldif": ldif + referral}, {}, True)):
+            with self.subTest(case=case):
+                _, d = self.start(**{"ldif": ldif, **args}, **env)
+                self.assert_answer(d, "nora", fallback)
+
     def test_posix_primary_group_of_a_truncated_search(self):
-        """lee: two groups ops have the primary gid 1003, slapd returns one with sizeLimitExceeded: no group ops."""
+        """lee: two groups ops have the primary gid 1003, slapd returns one with sizeLimitExceeded: FAIL.
+
+        The number of groups of one user is no fault of the server: the fallback-only user cannot log in.
+        """
         ldif = person("lee", "objectClass: posixAccount\nuidNumber: 2001\ngidNumber: 1003\nhomeDirectory: /home/lee\n")
         ldif += f"\ndn: ou=other,{BASE}\nobjectClass: organizationalUnit\nou: other\n"
         for ou in ("groups", "other"):
@@ -1252,8 +1382,9 @@ memberUid: pat
         ldif += f"\ndn: cn=dev,ou=groups,{BASE}\nobjectClass: posixGroup\ncn: dev\ngidNumber: 1001\nmemberUid: lee\n"
         _, d = self.start(ldif=ldif, sizelimit=1)
         with d.connect() as c:
-            r = c.ascii_login("lee", "leepw")
-        self.assertEqual((r.status_name, r.server_msg), ("PASS", ""), r)
+            self.assertEqual(c.ascii_login("lee", "leepw").status_name, "FAIL")
+        with d.connect() as c:
+            self.assertEqual(c.pap("rescue", "rescuepw").status_name, "FAIL")
 
 
 @unittest.skipUnless(os.access(SLAPD, os.X_OK), "no OpenLDAP slapd")
