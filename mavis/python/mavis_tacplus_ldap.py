@@ -315,6 +315,11 @@ ad_error_codes = {
 	"775": "User account locked.",
 }
 
+# as libmavis: a group that the list cannot carry makes the answer a FAIL, the group is not dropped
+def list_refused(D, error):
+	print(error, file=sys.stderr)
+	D.write(MAVIS_FINAL, AV_V_RESULT_FAIL, None)
+
 def translate_ldap_error(conn):
 	m = data_regex.search(conn.result["message"])
 	if m:
@@ -482,7 +487,11 @@ Please set the LDAP_USER and LDAP_PASSWD environment variables.', file=sys.stder
 			if len(entry[LDAP_TACMEMBER]) > 0:
 				TACMEMBER.extend(entry[LDAP_TACMEMBER])
 		else:
-			value = quote_list(D.user, "MEMBEROF", L)
+			try:
+				value = quote_list(D.user, "MEMBEROF", L)
+			except ValueError as e:
+				list_refused(D, e)
+				continue
 			if value:
 				D.set_memberof(value)
 			TACMEMBER.extend([memberof_regex.sub(r'\1', l) for l in L])
@@ -507,7 +516,11 @@ Please set the LDAP_USER and LDAP_PASSWD environment variables.', file=sys.stder
 			for e in conn.entries:
 				TACMEMBER.extend(e.cn)
 
-		value = quote_list(D.user, "TACMEMBER", TACMEMBER)
+		try:
+			value = quote_list(D.user, "TACMEMBER", TACMEMBER)
+		except ValueError as e:
+			list_refused(D, e)
+			continue
 		if value:
 			D.set_tacmember(value)
 
