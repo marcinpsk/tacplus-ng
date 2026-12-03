@@ -724,6 +724,7 @@ $module
 	group people { }
 	group admins { }
 	group a { }
+	group "a\\\\" { }
 	ruleset {
 		rule ou {
 			script { if (member == ops && member == people) { motd banner = "ops in people\\n" permit } }
@@ -767,6 +768,9 @@ $module
 		}
 		rule comma_a {
 			script { if (memberof == $comma_group && member == a) { motd banner = "comma, member a\\n" permit } }
+		}
+		rule comma_backslash {
+			script { if (memberof == $comma_group && member == "a\\\\") { motd banner = "comma, member a\\\\\\n" permit } }
 		}
 		rule comma {
 			script { if (memberof == $comma_group) { motd banner = "comma\\n" permit } }
@@ -2000,22 +2004,40 @@ class LdapPython(LdapTests, DaemonTestCase):
         """A group DN with an escaped comma is one MEMBEROF value, as the server sent it.
 
         The default LDAP_MEMBEROF_REGEX gives the TACMEMBER value a\\ (up
-        to the escaped comma); the list cannot carry a value that ends with
-        a backslash, so the back-end skips it with a message. The other
-        regex gives a: the motd shows the TACMEMBER value a.
+        to the escaped comma); a quoted value cannot end with a backslash, so
+        the back-end sends it without quotes. The other regex gives a. The
+        motd shows the TACMEMBER value.
         """
-        message = "user kim: TACMEMBER value skipped: the list cannot carry it"
-        for i, (regex, motd) in enumerate(((None, "comma\n"), ("^cn=([a-z]+).*", "comma, member a\n"))):
+        for i, (regex, motd) in enumerate(((None, "comma, member a\\\n"), ("^cn=([a-z]+).*", "comma, member a\n"))):
             with self.subTest(regex=regex):
                 log = self.capture_stderr(f"comma-{i}")
                 _, d = self.start(**({"LDAP_MEMBEROF_REGEX": regex} if regex else {}))
                 with d.connect() as c:
                     r = c.ascii_login("kim", "kimpw")
                 self.assertEqual((r.status_name, r.server_msg), ("PASS", motd), r)
-                if regex is None:
-                    self.assertIn(message, self.stderr(log, message))
-                else:
-                    self.assertNotIn(message, self.stderr(log))
+                self.assertNotIn("TACMEMBER value", self.stderr(log))
+
+    def test_list_value_refused(self):
+        """A TACMEMBER or MEMBEROF value that the list cannot carry, quoted or not, makes the answer a FAIL.
+
+        The back-end does not drop the group: a rule that denies by it
+        cannot miss it. uma is in a posixGroup with a line break in a cn,
+        una has a memberOf with a line break.
+        """
+        lines = base64.b64encode(b"two\nlines").decode()
+        dn = base64.b64encode(f"cn=two\nlines,ou=groups,{BASE}".encode()).decode()
+        ldif = (f"\ndn: uid=uma,ou=people,{BASE}\nobjectClass: inetOrgPerson\nobjectClass: posixAccount\n"
+                "uid: uma\ncn: uma\nsn: uma\nuidNumber: 5002\ngidNumber: 5000\nhomeDirectory: /home/uma\n"
+                f"userPassword: umapw\n\ndn: cn=two-lines,ou=groups,{BASE}\nobjectClass: posixGroup\n"
+                f"cn: two-lines\ncn:: {lines}\ngidNumber: 5003\nmemberUid: uma\n"
+                + person("una", f"objectClass: extensibleObject\nmemberOf:: {dn}\n"))
+        log = self.capture_stderr("refused")
+        _, d = self.start(ldif=ldif)
+        for user, attribute in (("uma", "TACMEMBER"), ("una", "MEMBEROF")):
+            with self.subTest(user=user), d.connect() as c:
+                self.assertEqual(c.ascii_login(user, user + "pw").status_name, "FAIL")
+                message = f"user {user}: {attribute} value refused: the list cannot carry it"
+                self.assertIn(message, self.stderr(log, message))
 
     def test_no_memberof_without_groups(self):
         """A memberOf that LDAP_MEMBEROF_FILTER takes away completely gives no MEMBEROF, not one empty value."""
