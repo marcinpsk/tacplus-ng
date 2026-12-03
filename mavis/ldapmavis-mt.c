@@ -999,59 +999,149 @@ static void av_write(av_ctx *ac, uint32_t result)
     av_free(ac);
 }
 
-// as mavis_tacplus-ng_ldap.pl: GIDS is the primary gid, then the gidNumber of each memberUid group
-static void add_posixgroups(LDAP *ldap, av_ctx *ac, char *gid, char *username_escaped)
+// GIDS: the primary gid, then the gidNumber of each memberUid group. Each posixGroup with the primary gid counts, with
+// each name. memberUid holds the uid of the entry (caseExactIA5Match), which can differ from the user name of the request.
+// "(memberUid=<value>)" at out, the value escaped as RFC 4515 3 asks (also a NUL); out has room for 3 * len + 13
+static char *add_memberuid(char *out, const char *value, size_t len)
 {
-    char gid_escaped[FILTER_ESCAPED_LEN(gid)];
-    filter_escape(gid, gid_escaped);
-#define FILTER_GID "(&(objectclass=posixGroup)(gidNumber=%s))"
-#define FILTER_UID "(&(objectclass=posixGroup)(memberUid=%s))"
-    size_t len = sizeof(FILTER_GID) + strlen(gid_escaped);
-    char filter_gid[len];
-    snprintf(filter_gid, len, FILTER_GID, gid_escaped);
-    len = sizeof(FILTER_UID) + strlen(username_escaped);
-    char filter_uid[len];
-    snprintf(filter_uid, len, FILTER_UID, username_escaped);
-#undef FILTER_GID
-#undef FILTER_UID
-    char *filter[2] = { filter_gid, filter_uid };
+    static const char hex[] = "0123456789abcdef";
+    out = stpcpy(out, "(memberUid=");
+    for (size_t i = 0; i < len; i++)
+	if (!value[i] || value[i] == '*' || value[i] == '(' || value[i] == ')' || value[i] == '\\') {
+	    *out++ = '\\';
+	    *out++ = hex[(u_char) value[i] >> 4];
+	    *out++ = hex[(u_char) value[i] & 15];
+	} else
+	    *out++ = value[i];
+    return stpcpy(out, ")");
+}
+
+// The uid value in the RDN of dn (also in a multi-valued RDN), without the escapes of RFC 4514, to out. -1: none.
+static int rdn_uid(const char *dn, char *out, size_t *len)
+{
+    for (const char *d = dn; *d && *d != ',';) {
+	int is_uid = !strncasecmp(d, "uid=", 4);
+	size_t n = 0;
+	if (is_uid)
+	    d += 4;
+	while (*d && *d != ',' && *d != '+') {
+	    char c = *d++;
+	    if (c == '\\' && isxdigit((u_char) d[0]) && isxdigit((u_char) d[1])) {
+		char hex[3] = { d[0], d[1], 0 };
+		c = (char) strtol(hex, NULL, 16);
+		d += 2;
+	    } else if (c == '\\' && *d)
+		c = *d++;
+	    if (is_uid)
+		out[n++] = c;
+	}
+	if (is_uid) {
+	    *len = n;
+	    return 0;
+	}
+	if (*d == '+')
+	    d++;
+    }
+    return -1;
+}
+
+// The memberUid value of the login: the uid value that equals the user name of the request (ignoring case), else the uid
+// of the RDN. -1: none fits. No other fallback: an ACL can hide uid values from LDAP_USER, so the only visible value can
+// be the name of another user. The user name of the request is no
+// fallback: the login filter can match another attribute, and the name can be the uid of another entry.
+static int login_uid(struct berval **uids, char *username, char *dn, char **value, size_t *len)
+{
+    size_t n = strlen(username);
+    if (!uids || !*uids)
+	return -1;
+    for (int i = 0; uids[i]; i++)
+	if (uids[i]->bv_len == n && !strncasecmp(uids[i]->bv_val, username, n)) {
+	    *value = uids[i]->bv_val, *len = n;
+	    return 0;
+	}
+    // on the heap: a DN can be long; uid is caseIgnoreMatch (RFC 4519)
+    char *rdn = dn ? Xcalloc(1, strlen(dn) + 1) : NULL;
+    int rdn_has_uid = rdn && !rdn_uid(dn, rdn, &n);
+    for (int i = 0; rdn_has_uid && uids[i]; i++)
+	if (uids[i]->bv_len == n && !strncasecmp(uids[i]->bv_val, rdn, n)) {
+	    *value = uids[i]->bv_val, *len = n;
+	    free(rdn);
+	    return 0;
+	}
+    free(rdn);
+    return -1;
+}
+
+static int add_posixgroups(LDAP *ldap, av_ctx *ac, char *gid, struct berval **uids, char *username, char *dn)
+{
+    // only the uid of the login: another uid value of the entry can be the name of another user
+    char *uid = NULL;
+    size_t uid_len = 0;
+    char *filter_uid = NULL;
+    if (login_uid(uids, username, dn, &uid, &uid_len)) {
+	if (uids && *uids)
+	    fprintf(stderr, "user %s: no uid value of the entry is the login or the uid of the RDN: no memberUid search\n",
+		    username);
+    } else {
+	// on the heap: a uid value can be long
+	filter_uid = Xcalloc(1, sizeof("(&(objectclass=posixGroup))") + 3 * uid_len + 13);
+	strcpy(add_memberuid(stpcpy(filter_uid, "(&(objectclass=posixGroup)"), uid, uid_len), ")");
+    }
+
+    char filter_gid[gid ? sizeof("(&(objectclass=posixGroup)(gidNumber=))") + 3 * strlen(gid) : 1];
+    *filter_gid = 0;
+    if (gid) {
+	char value[FILTER_ESCAPED_LEN(gid)];
+	snprintf(filter_gid, sizeof(filter_gid), "(&(objectclass=posixGroup)(gidNumber=%s))", filter_escape(gid, value));
+    }
+
+    char *filter[2] = { gid ? filter_gid : NULL, filter_uid };
     char *attrs[] = { "cn", "gidNumber", NULL };
-    int msgid[2];
+    int msgid[2] = { -1, -1 };
 
     // both searches in flight, the results read in this order
-    for (int i = 0; i < 2; i++)
-	if (ldap_search_ext(ldap, base_dn_posixgroup, scope_posixgroup, filter[i], attrs, 0, NULL, NULL, NULL, ldap_sizelimit, &msgid[i]) != LDAP_SUCCESS)
-	    msgid[i] = -1;
+    for (int i = 0; i < 2; i++) {
+	if (!filter[i])
+	    continue;
+	int rc = ldap_search_ext(ldap, base_dn_posixgroup, scope_posixgroup, filter[i], attrs, 0, NULL, NULL, NULL, ldap_sizelimit, &msgid[i]);
+	if (rc != LDAP_SUCCESS) {
+	    fprintf(stderr, "%d: posixGroup search: %s\n", __LINE__, ldap_err2string(rc));
+	    free(filter_uid);
+	    return GROUPS_SERVER_ERROR;
+	}
+    }
 
+    // GIDS comes from this lookup only, as in the Perl back-end
     av_set(ac, AV_A_GIDS, gid);
     for (int i = 0; i < 2; i++) {
-	if (msgid[i] < 0)
+	if (!filter[i])
 	    continue;
-	struct timeval tv = {.tv_sec = ldap_timeout };
 	LDAPMessage *res = NULL;
-	int rc = ldap_result(ldap, msgid[i], LDAP_MSG_ALL, &tv, &res);
-	if (rc == 0)
-	    ldap_abandon_ext(ldap, msgid[i], NULL, NULL);
-	int err = LDAP_OTHER;
-	// a chain read before has the type of its first message; the group of the primary gid counts only if a complete search finds it alone
-	if (rc > 0 && (i == 1 || (ldap_parse_result(ldap, res, &err, NULL, NULL, NULL, NULL, 0) == LDAP_SUCCESS && err == LDAP_SUCCESS
-				  && ldap_count_entries(ldap, res) == 1)))
-	    for (LDAPMessage * entry = ldap_first_entry(ldap, res); entry; entry = ldap_next_entry(ldap, entry)) {
-		struct berval **cn = ldap_get_values_len(ldap, entry, "cn");
-		// each name of the group
-		for (int j = 0; cn && cn[j]; j++)
-		    add_list_value(ac, AV_A_TACMEMBER, cn[j]->bv_val, cn[j]->bv_len);
-		ldap_value_free_len(cn);
-		if (i == 1) {
-		    struct berval **g = ldap_get_values_len(ldap, entry, "gidNumber");
-		    if (g && *g)
-			av_add(ac, AV_A_GIDS, ",", "%s", g[0]->bv_val);
-		    ldap_value_free_len(g);
-		}
+	// noSuchObject: LDAP_BASE_POSIXGROUP does not exist
+	int groups = group_search_result(ldap, msgid[i], &res, GROUPS_SERVER_ERROR);
+	if (groups != GROUPS_COMPLETE) {
+	    if (res)
+		ldap_msgfree(res);
+	    free(filter_uid);
+	    return groups;
+	}
+	for (LDAPMessage * entry = ldap_first_entry(ldap, res); entry; entry = ldap_next_entry(ldap, entry)) {
+	    struct berval **cn = ldap_get_values_len(ldap, entry, "cn");
+	    // each name of the group
+	    for (int j = 0; cn && cn[j]; j++)
+		add_list_value(ac, AV_A_TACMEMBER, cn[j]->bv_val, cn[j]->bv_len);
+	    ldap_value_free_len(cn);
+	    if (i == 1) {
+		struct berval **g = ldap_get_values_len(ldap, entry, "gidNumber");
+		if (g && *g)
+		    av_add(ac, AV_A_GIDS, ",", "%s", g[0]->bv_val);
+		ldap_value_free_len(g);
 	    }
-	if (res)
-	    ldap_msgfree(res);
+	}
+	ldap_msgfree(res);
     }
+    free(filter_uid);
+    return GROUPS_COMPLETE;
 }
 
 static void *run_thread(void *arg)
@@ -1073,7 +1163,7 @@ static void *run_thread(void *arg)
 
     char *attrs[] = {
 	"shadowExpire", "memberOf", "dn", "uidNumber", "gidNumber", "loginShell",
-	"homeDirectory", "sshPublicKey", "krbPasswordExpiration", ldap_tacmember_attr, NULL
+	"homeDirectory", "sshPublicKey", "krbPasswordExpiration", "uid", ldap_tacmember_attr, NULL
     };
     char *username = av_get(ac, AV_A_USER);
     char username_escaped[FILTER_ESCAPED_LEN(username)];
@@ -1109,10 +1199,19 @@ static void *run_thread(void *arg)
 	BerElement *be = NULL;
 	struct dnhash **hash = dnhash_new();
 	struct berval **memberof = NULL;
+	struct berval **uids = NULL;
+	char *gid = NULL;
 
 	for (char *attribute = ldap_first_attribute(ldap, entry, &be); attribute; attribute = ldap_next_attribute(ldap, entry, be)) {
 	    struct berval **v = ldap_get_values_len(ldap, entry, attribute);
 	    if (v) {
+		// also if LDAP_TACMEMBER is uid or gidNumber
+		if (!strcasecmp(attribute, "uid"))
+		    uids = v;
+		else if (!strcasecmp(attribute, "gidNumber") && *v) {
+		    av_set(ac, AV_A_GID, v[0]->bv_val);
+		    gid = av_get(ac, AV_A_GID);
+		}
 		if (!strcasecmp(attribute, "memberOf") && ldap_skip_memberof != 1) {
 		    memberof = v;
 		    if (ldap_skip_groupofnames < 0)
@@ -1126,17 +1225,13 @@ static void *run_thread(void *arg)
 		} else if (*v) {
 		    if (!strcasecmp(attribute, "uidNumber")) {
 			av_set(ac, AV_A_UID, v[0]->bv_val);
-		    } else if (!strcasecmp(attribute, "gidNumber")) {
-			av_set(ac, AV_A_GID, v[0]->bv_val);
-			if (ldap_skip_posixgroup != 1)
-			    add_posixgroups(ldap, ac, v[0]->bv_val, username_escaped);
 		    } else if (!strcasecmp(attribute, "loginShell")) {
 			av_set(ac, AV_A_SHELL, v[0]->bv_val);
 		    } else if (!strcasecmp(attribute, "homeDirectory")) {
 			av_set(ac, AV_A_HOME, v[0]->bv_val);
 		    }
 		}
-		if (v != memberof)
+		if (v != memberof && v != uids)
 		    ldap_value_free_len(v);
 	    }
 	    ldap_memfree(attribute);
@@ -1201,6 +1296,8 @@ static void *run_thread(void *arg)
 		    dnhash_drop(hash);
 		    if (memberof)
 			ldap_value_free_len(memberof);
+		    if (uids)
+			ldap_value_free_len(uids);
 		    ldap_memfree(dn);
 		    if (ldap)
 			ldap_unbind_ext_s(ldap, NULL, NULL);
@@ -1253,8 +1350,10 @@ static void *run_thread(void *arg)
 	// change there) and searches on a connection of its own.
 	int is_chpw = !strcmp(tactype, AV_V_TACTYPE_CHPW);
 	LDAP *search = ldap;
-	// a group search runs only for memberOf values below the depth limit or for the groupOfNames walk
-	int walk = (memberof && (ldap_group_depth == -2 || ldap_group_depth > 1))
+	// a group search runs only for the posixGroup lookup, memberOf values below the depth limit, or the groupOfNames walk
+	// (the posixGroup lookup also without a gidNumber: memberUid makes a user a member of a posixGroup)
+	int posix = ldap_skip_posixgroup != 1 && (gid || uids);
+	int walk = posix || (memberof && (ldap_group_depth == -2 || ldap_group_depth > 1))
 	    || (ldap_skip_groupofnames != 1 && (ldap_group_depth == -2 || ldap_group_depth > 0));
 	int search_rc = LDAP_SUCCESS;	// not rc: that one holds the result of the user bind
 	if (read_groups && is_chpw && as_user && walk)
@@ -1268,7 +1367,9 @@ static void *run_thread(void *arg)
 	    read_groups = 0;
 	}
 	if (read_groups) {
-	    int groups = memberof ? dnhash_add_entry(search, hash, memberof, ldap_group_depth) : GROUPS_COMPLETE;
+	    int groups = posix ? add_posixgroups(search, ac, gid, uids, username, dn) : GROUPS_COMPLETE;
+	    if (groups == GROUPS_COMPLETE && memberof)
+		groups = dnhash_add_entry(search, hash, memberof, ldap_group_depth);
 	    if (groups == GROUPS_COMPLETE && ldap_skip_groupofnames != 1)
 		groups = dnhash_add_entry_groupOfNames(search, hash, dn, ldap_group_depth);
 	    if (groups == GROUPS_COMPLETE) {
@@ -1300,6 +1401,8 @@ static void *run_thread(void *arg)
 	dnhash_drop(hash);
 	if (memberof)
 	    ldap_value_free_len(memberof);
+	if (uids)
+	    ldap_value_free_len(uids);
 
 	// the change runs as the user, or as LDAP_USER after an AD "must change" bind failure
 	if (read_groups && is_chpw) {
