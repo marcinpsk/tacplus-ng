@@ -593,6 +593,19 @@ class Daemon:
                     pass
         return out
 
+    def users(self):
+        """The users that spawnd counts: "N connections" of its process title (Linux).
+
+        setproctitle() writes the title in place, so a read can see it half written: read it again.
+        """
+        for _ in range(100):
+            with open("/proc/%d/cmdline" % self.pid, "rb") as f:
+                m = re.search(rb": (\d+) connection", f.read())
+            if m:
+                return int(m.group(1))
+            select.select([], [], [], 0.01)
+        raise DaemonError("no user count in the process title of %d" % self.pid)
+
     def snapshot(self):
         found = self.descendants()
         self.seen.update(found)

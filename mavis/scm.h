@@ -49,6 +49,9 @@ struct scm_data_udp {
 
 #define SCM_UDP_DATA_MAX 4096	// the largest datagram that spawnd passes
 
+#define SCM_SECRET "SPAWND_SECRET"	// environment of a worker: the random secret of its spawnd, in hex
+#define SCM_SECRET_LEN 32
+
 // To spawnd: a datagram of another client that the socket of a UDP client got (spawnd_udp_return()).
 struct scm_data_udpreturn {
     enum scm_token type;
