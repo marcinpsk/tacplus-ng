@@ -594,12 +594,23 @@ def ldap_message(sock):
     return head + length + body, int.from_bytes(body[2:2 + id_len], "big"), body[2 + id_len]
 
 
+def abandoned_id(data):
+    """The message ID that an AbandonRequest (bytes from ldap_message()) abandons."""
+    body = data[2 + (data[1] & 0x7f if data[1] & 0x80 else 0):]
+    n = 3 + body[1]     # the length of the abandoned message ID
+    return int.from_bytes(body[n + 1:n + 1 + body[n]], "big")
+
+
 class HoldingProxy:
-    """A TCP proxy to slapd that holds back the answer to a search with `hold` in its request."""
+    """A TCP proxy to slapd that holds back the answer to a search with `hold` in its request.
+
+    `abandoned` is set when the client abandons that search.
+    """
 
     def __init__(self, port, hold):
         self.upstream = ("127.0.0.1", port)
         self.hold = hold.encode()
+        self.abandoned = threading.Event()
         self.sock = socket.create_server(("127.0.0.1", 0))
         self.url = f"ldap://127.0.0.1:{self.sock.getsockname()[1]}"
         threading.Thread(target=self.accept, daemon=True).start()
@@ -624,6 +635,8 @@ class HoldingProxy:
             with state["lock"]:
                 if op == 0x63 and self.hold in data:      # SearchRequest
                     state["ids"].add(msgid)
+                elif op == 0x50 and abandoned_id(data) in state["ids"]:     # AbandonRequest
+                    self.abandoned.set()
             server.sendall(data)
         server.close()
 
@@ -1328,6 +1341,7 @@ class LdapMt(LdapTests, DaemonTestCase):
                 with d.connect(timeout=30.0) as c:
                     r = c.ascii_login("late", "latepw")
                 self.assertEqual(r.status_name, "FAIL", r)
+                self.assertTrue(proxy.abandoned.wait(10), "the walk did not abandon the search for late-slow")
                 with d.connect() as c:
                     self.assertEqual(c.pap("rescue", "rescuepw").status_name, "PASS")
 
