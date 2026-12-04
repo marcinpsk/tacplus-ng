@@ -4714,7 +4714,9 @@ int async 1
         <emphasis>external</emphasis> module. It interfaces to various kinds
         of LDAP servers, e.g. OpenLDAP, Fedora DS and Active Directory. The server type is detected automatically
         from the root DSE. If the server does not give the root DSE to <literal>LDAP_USER</literal>, the server
-        type is generic and the back-end does not change passwords on it. A message goes to stderr. Its
+        type is generic and the back-end does not change passwords on it. A message goes to stderr. It does
+        not check CHAP, MS-CHAP or MFA requests. It gives them to the next MAVIS module. If no module checks
+        them, the login fails. Its
         behaviour is controlled by a list of environmental variables:</para>
       <informaltable frame="all">
         <tgroup cols="2">
@@ -4925,7 +4927,7 @@ int async 1
       </informaltable>
       <section>
         <title>Multi-threaded LDAP Backend</title>
-        <para><literal>ldapmavis-mt</literal> (<emphasis>mt</emphasis> stands for <emphasis>multi-threaded</emphasis>) basically evaluates the same envrionment variables as <literal>mavis_tacplus-ng_ldap.pl</literal>. It needs to be be invoked via the <literal>external-mt</literal> module and is suited for long-lasting authentication session, e.g. due to multi-factor authentication.</para>
+        <para><literal>ldapmavis-mt</literal> (<emphasis>mt</emphasis> stands for <emphasis>multi-threaded</emphasis>) basically evaluates the same envrionment variables as <literal>mavis_tacplus-ng_ldap.pl</literal>. It needs to be be invoked via the <literal>external-mt</literal> module and is suited for long-lasting authentication session, e.g. due to multi-factor authentication. It also gives CHAP, MS-CHAP and MFA requests to the next MAVIS module.</para>
         <para><literal>ldapmavis-mt</literal> does not read <literal>TLS_OPTIONS</literal>. It sets the TLS options of libldap from environment variables of the same names, e.g. <literal>LDAP_OPT_X_TLS_CACERTFILE</literal> or <literal>LDAP_OPT_X_TLS_PROTOCOL_MIN</literal>; see the <literal>ldap_set_option</literal> manual page and <literal>ldapmavis-mt -h</literal> for the list. The back-end checks the certificate of the server: <literal>LDAP_OPT_X_TLS_REQUIRE_CERT</literal> defaults to <literal>LDAP_OPT_X_TLS_DEMAND</literal>. Set <literal>LDAP_OPT_X_TLS_CACERTFILE</literal> to the CA of the server, or set <literal>LDAP_OPT_X_TLS_REQUIRE_CERT</literal> to <literal>LDAP_OPT_X_TLS_NEVER</literal> to turn the check off.</para>
         <screen xml:space="preserve">setenv LDAP_OPT_X_TLS_CACERTFILE = "/path/to/ca.pem"</screen>
         <para>StartTLS: on an <literal>ldap://</literal> URL, <literal>ldapmavis-mt</literal> reads the root DSE without a bind. If the server offers StartTLS there, the back-end starts TLS before the first bind. A failed StartTLS is a backend error. Two variables change this:</para>
@@ -5010,6 +5012,9 @@ id = tac_plus {
     }
   }
 }</screen>
+      <para><literal>pammavis</literal> and <literal>pammavis-mt</literal> check passwords and change them. They do
+        not check CHAP, MS-CHAP or MFA requests. They give them to the next MAVIS module. If no module checks
+        them, the login fails.</para>
     </section>
     <section>
       <title>System Password Backends</title>
@@ -5043,6 +5048,8 @@ id = tac_plus {
         whether the password may/may not/needs to be changed. Setting
         <literal>lastChange</literal> to <literal>0</literal> enforces a
         password change upon first login.</para>
+      <para><literal>mavis_tacplus_shadow.pl</literal> does not check CHAP, MS-CHAP or MFA requests. It gives
+        them to the next MAVIS module. If no module checks them, the login fails.</para>
       <para>Example shadow file:</para>
       <screen xml:space="preserve">marc:$1$q5/vUEsR$jVwHmEw8zAmgkjMShLBg/.:15218:0:99999:
 newuser:$1$pQtQsMuj$GKpIr5r2GNaZNfDfnCBtw.:0:0:99999:
@@ -5120,6 +5127,12 @@ test:$1$pQtQsMuj$GKpIr5r2GNaZNfDfnCBtw.:15218:1:30:
         <literal>pamradius</literal> program may called by the
         <literal>external</literal> module. Results should be roughly
         equivalent.</para>
+      <para><literal>radmavis</literal> and <literal>radmavis-mt</literal> send AUTH and MFA requests to the
+        RADIUS server. For an MFA request, the password in the Access-Request is <literal>push</literal>. The
+        RADIUS server must then ask the user for the second factor and send an Access-Accept only after it. They
+        refuse a password change with the message <literal>Password change is not
+        supported.</literal> They do not check CHAP or MS-CHAP requests. They give them to the next MAVIS
+        module. If no module checks them, the login fails.</para>
       <section>
         <title>Sample Configuration</title>
         <screen xml:space="preserve">## Use tacinfo_cache to cache authorization data to disk:

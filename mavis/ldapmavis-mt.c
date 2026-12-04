@@ -1055,12 +1055,9 @@ static void *run_thread(void *arg)
 		if (diag)
 		    ldap_memfree(diag);
 	    }
-	} else if (!strcmp(tactype, AV_V_TACTYPE_INFO)) {
+	} else {		// INFO
 	    result = MAVIS_FINAL;
 	    av_set(ac, AV_A_RESULT, AV_V_RESULT_OK);
-	} else {
-	    av_set(ac, AV_A_RESULT, AV_V_RESULT_FAIL);
-	    result = MAVIS_FINAL;
 	}
 	if (!rebind_failed && !strcmp(tactype, AV_V_TACTYPE_CHPW)) {
 	    if (capabilities & CAP_AD) {
@@ -1454,6 +1451,13 @@ int main(int argc, char **argv __attribute__((unused)))
 	} else if ((!password || !password_new) && !strcmp(tactype, AV_V_TACTYPE_CHPW)) {
 	    av_set(ac, AV_A_RESULT, AV_V_RESULT_FAIL);
 	    av_write(ac, MAVIS_FINAL);
+	} else if (!strcmp(tactype, AV_V_TACTYPE_CHAP) || !strcmp(tactype, AV_V_TACTYPE_MSCHAP) || !strcmp(tactype, AV_V_TACTYPE_MFA)) {
+	    // this program does not check CHAP, MS-CHAP or MFA: the next module, if any, does
+	    av_set(ac, AV_A_RESULT, AV_V_RESULT_NOTFOUND);
+	    av_write(ac, MAVIS_DOWN);
+	} else if (strcmp(tactype, AV_V_TACTYPE_AUTH) && strcmp(tactype, AV_V_TACTYPE_CHPW) && strcmp(tactype, AV_V_TACTYPE_INFO)) {
+	    // nor does it answer CHAL, HOST or DACL lookups
+	    av_write(ac, MAVIS_DOWN);
 	} else if (is_mt == TRISTATE_YES) {
 	    pthread_t thread;
 	    pthread_attr_t thread_attr;
