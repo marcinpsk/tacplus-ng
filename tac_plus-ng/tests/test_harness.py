@@ -48,7 +48,7 @@ import time
 import unittest
 from unittest import mock
 
-from tactest import LINUX, SUPPRESSIONS, Closed, DaemonTestCase, ProtocolError, detect, sanitizers
+from tactest import LINUX, SUPPRESSIONS, Closed, DaemonTestCase, ProtocolError, detect, sanitizers, tls
 from tactest import daemon
 from tactest.daemon import proc_stat
 
@@ -396,6 +396,60 @@ class ListenerPorts(DaemonTestCase):
         udp = [d.udp_port] + [d.ports[n] for n in ("u1", "u2")]
         self.assertEqual(len(set(tcp)), len(tcp), tcp)
         self.assertEqual(len(set(udp)), len(udp), udp)
+
+
+class Features(unittest.TestCase):
+    """features() of a build: the "-v" texts are those of real builds, "-P" answers as their parsers do."""
+
+    def features(self, version, psk):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.mkdir(os.path.join(tmp, "sbin"))
+            path = os.path.join(tmp, "sbin", "tac_plus-ng")
+            with open(path, "w") as f:
+                f.write("#!/bin/sh\n[ \"$1\" = -v ] && { echo '%s' >&2; exit 0; }\n" % version)
+                f.write("exit %d\n" % (0 if psk else 78))     # "-P": the exit code of the parser
+            os.chmod(path, 0o755)
+            with mock.patch.dict(os.environ, {"TACTEST_PREFIX": tmp}):
+                return daemon.features()
+
+    def test_openssl(self):
+        version = "tac_plus-ng version 1/PCRE2/ARES 1.34.5/CURL 8.14.1/OpenSSL 3.5.7 9 Jun 2026"
+        self.assertEqual(self.features(version, True), {"pcre2", "ares", "openssl", "psk", "scrypt"})
+
+    def test_libressl(self):
+        self.assertEqual(self.features("tac_plus-ng version 1/PCRE2/ARES 1.34.9/CURL 8.23.0/LibreSSL 4.4.0", False),
+                         {"pcre2", "ares", "openssl", "libressl"})
+
+    def test_minimum(self):
+        self.assertEqual(self.features("tac_plus-ng version 1", True), set())
+
+    def test_psk_probe_of_the_build(self):
+        """The probe configuration parses exactly when the build has TLS PSK."""
+        if "openssl" not in daemon.features():
+            self.skipTest("built without OpenSSL")
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = os.path.join(tmp, "probe.cfg")
+            with open(cfg, "w") as f:
+                f.write(daemon.PSK_PROBE)
+            code, out = daemon.parse_only(cfg)
+        if "psk" in daemon.features():
+            self.assertEqual((code, out), (0, ""))
+        else:
+            self.assertEqual(code, 78)
+            self.assertIn("but got 'psk'", out)
+            self.assertNotIn("'psk', 'sni'", out)
+
+
+@unittest.skipUnless(tls.openssl_available(), "no openssl command to make certificates")
+class Ca(unittest.TestCase):
+    """LibreSSL finds the trust anchor by subject: two CAs with one subject turn "unknown ca" into "decrypt error"."""
+
+    def test_each_ca_has_its_own_subject(self):
+        cas = [tls.CA("one-ca"), tls.CA("other-ca")]
+        for ca in cas:
+            self.addCleanup(ca.remove)
+        subjects = [tls._openssl("x509", "-in", ca.cert, "-noout", "-subject") for ca in cas]
+        self.assertNotEqual(subjects[0], subjects[1])
 
 
 class TestFiles(unittest.TestCase):

@@ -400,6 +400,15 @@ def tls11_client_hello():
     return b"\x16\x03\x01" + len(handshake).to_bytes(2, "big") + handshake
 
 
+# the same reject from LibreSSL 4.4: OpenSSL 3 code -> (code, reason, function)
+# (LibreSSL packs lib << 24 | function << 12 | reason)
+LIBRESSL_ERRORS = {
+    "0A000086": ("14FFF086", "certificate verify failed", "(UNKNOWN)SSL_internal"),
+    "0A00009C": ("1402542E", "tlsv1 alert protocol version", "ACCEPT_SR_CLNT_HELLO"),  # its TLS 1.3 record layer checks first
+    "0A000102": ("1402610B", "wrong version number", "ACCEPT_SR_CLNT_HELLO"),
+}
+
+
 class TlsRejectReason(TlsTestCase):
     """A failed TLS handshake: the connection log says why.
 
@@ -465,14 +474,22 @@ class TlsRejectReason(TlsTestCase):
         return client
 
     def assertRejected(self, r, code, error, verify_code="", verify=""):
+        """code and error are the OpenSSL 3 values; LIBRESSL_ERRORS gives the LibreSSL values that pass too."""
         self.assertIsNotNone(r, "no CONN-REJECT record")
-        self.assertEqual((r["error_code"], r["error"], r["verify_code"], r["verify"]), (code, error, verify_code, verify))
-        self.assertEqual(r["hint"], "error:%s:SSL routines::%s" % (code, error))
+        accepted = [(code, error, "")] + ([LIBRESSL_ERRORS[code]] if code in LIBRESSL_ERRORS else [])
+        found = [a for a in accepted if a[:2] == (r["error_code"], r["error"])]
+        self.assertTrue(found, "%s %s is none of %s" % (r["error_code"], r["error"], accepted))
+        self.assertEqual((r["verify_code"], r["verify"]), (verify_code, verify))
+        self.assertEqual(r["hint"], "error:%s:SSL routines:%s:%s" % (found[0][0], found[0][2], found[0][1]))
 
     def test_client_does_not_trust_the_server(self):
         """The case from the field: the device has the wrong CA and aborts with an alert."""
         r = self.record(self.tls_client(self.other.context(self.certs["certnas"])))
-        self.assertRejected(r, "0A000418", "tlsv1 alert unknown ca")
+        if "libressl" in features():    # LibreSSL drops the plaintext alert of the client: no reason to log
+            self.assertIsNotNone(r, "no CONN-REJECT record")
+            self.assertTrue(r["hint"], r)   # ${hint}: the error message of the failure
+        else:
+            self.assertRejected(r, "0A000418", "tlsv1 alert unknown ca")
         self.assertEqual(r["version"], "TLSv1.3")
 
     def test_client_certificate_from_an_unknown_ca(self):
@@ -525,6 +542,7 @@ PSK = """
 """ % PSK_KEY
 
 
+@unittest.skipUnless("psk" in features(), "the build has no TLS PSK (LibreSSL)")
 class Psk(TlsTestCase):
     """TLS 1.3 with a pre-shared key, through "openssl s_client -psk".
 
@@ -739,6 +757,7 @@ class RadiusDtlsRealmAutoDetectOff(RadiusOverDtls):
     BODY = RadiusOverDtls.BODY + "\ttls auto-detect = no\n"
 
 
+@unittest.skipUnless("psk" in features(), "the build has no TLS PSK (LibreSSL)")
 class RadiusOverDtlsPsk(TlsTestCase):
     """DTLS 1.2 with a pre-shared key in a realm without a certificate, through "openssl s_client -psk"."""
 
@@ -775,6 +794,7 @@ class DtlsAutoDetectWithoutContext(TlsTestCase):
         self.assertDatagramsKeepTheConnection(DEVICES + RADSEC, (("ClientHello record", b"\x16\xfe\xfd" + bytes(17)),))
 
 
+@unittest.skipUnless("psk" in features(), "the build has no TLS PSK (LibreSSL)")
 class PskRealmWithoutCertificate(TlsTestCase):
     """"tls psk = yes" and no certificate: a handshake without a PSK has no SSL context and is refused."""
 
@@ -842,6 +862,7 @@ class DtlsMinimumVersionRealmAutoDetect(DtlsMinimumVersion):
             self.request("plain", "-dtls1")
 
 
+@unittest.skipUnless("psk" in features(), "the build has no TLS PSK (LibreSSL)")
 class DtlsAutoDetectWithoutVersions(TlsTestCase):
     """Realm auto-detection on a plain UDP listener, "tls psk = yes" and no certificate: no DTLS versions."""
 
@@ -1040,6 +1061,14 @@ class AkiWithoutKeyIdentifier(TlsTestCase):
     def test_key_identifier_still_works(self):
         self.assertEqual(self.selected("keyid"), {"tactest-device": "certnas", "tactest-transport": "tls"})
 
+    def test_certificates_have_the_aki_they_claim(self):
+        """The openssl command (OpenSSL or LibreSSL) made the AKI forms that the tests above name."""
+        aki = {name: tls.cert_text(self.certs[name][0]) for name in self.CLIENTS}
+        self.assertRegex(aki["keyid"], r"Authority Key Identifier:\s*\n\s*(keyid:)?[0-9A-F]{2}:")
+        self.assertIn("Authority Key Identifier", aki["issuer_serial"])
+        self.assertNotRegex(aki["issuer_serial"], r"Authority Key Identifier:\s*\n\s*(keyid:)?[0-9A-F]{2}:")
+        self.assertNotIn("Authority Key Identifier", aki["no_aki"])
+
 
 class CrlDirPathBuffer(TlsTestCase):
     """With "tls crl-dir" the <crl-dir>/<AKI>/<serial> path is built per handshake; its buffers are too small on OpenSSL >= 4.1.
@@ -1134,6 +1163,7 @@ def server_hello_extensions(sock):
 PSK_POLICY = policy(("psknas", "pskclear", "localhost"))
 
 
+@unittest.skipUnless("psk" in features(), "the build has no TLS PSK (LibreSSL)")
 class PskKeyExchange(TlsTestCase):
     """A TLS 1.3 PSK session takes an (EC)DHE exchange unless "tls psk key-exchange" says otherwise.
 
