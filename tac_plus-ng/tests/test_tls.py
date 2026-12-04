@@ -1189,22 +1189,97 @@ class TlsMinVersionSniLower(TlsMinVersionSniCase):
 RADIUS_DEVICES = DEVICES.replace("key = ipkey", "key = ipkey\n\t\tradius.key = radsecret")
 
 
-class RadiusOverDtls(TlsTestCase):
+def dtls_first_hello(ca, cert, version="-dtls1_2"):
+    """The first ClientHello of s_client, sent to a socket of the test that never answers."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.bind(("127.0.0.1", 0))
+        s.settimeout(5.0)
+        client = tls.DtlsSocket(s.getsockname(), ca, cert, version=version)
+        try:
+            return s.recv(65535)
+        finally:
+            client.close()
+
+
+def dtls_with_cookie(hello, cookie):
+    """The ClientHello hello again, as the second message (message_seq 1), with cookie (RFC 6347 4.2.1)."""
+    body = hello[25:25 + int.from_bytes(hello[14:17], "big")]
+    at = 2 + 32 + 1 + body[34]     # version, random, session id: the cookie length follows
+    body = body[:at] + bytes([len(cookie)]) + cookie + body[at + 1 + body[at]:]
+    n = len(body).to_bytes(3, "big")
+    header = hello[13:14] + n + (1).to_bytes(2, "big") + bytes(3) + n
+    record = hello[:5] + (int.from_bytes(hello[5:11], "big") + 1).to_bytes(6, "big")
+    return record + (12 + len(body)).to_bytes(2, "big") + header + body
+
+
+def dtls_hello_record(hello, body, frag=None):
+    """hello (one unfragmented ClientHello record) with another body, or the first frag bytes of it as a fragment."""
+    n = len(body).to_bytes(3, "big")
+    frag = body if frag is None else body[:frag]
+    header = hello[13:14] + n + hello[17:19] + bytes(3) + len(frag).to_bytes(3, "big")
+    return hello[:11] + (12 + len(frag)).to_bytes(2, "big") + header + frag
+
+
+def dtls_with_extension(hello, ext_type, data):
+    """hello with one more extension."""
+    body = hello[25:25 + int.from_bytes(hello[14:17], "big")]
+    p = 2 + 32
+    p += 1 + body[p]                                    # session id
+    p += 1 + body[p]                                    # cookie
+    p += 2 + int.from_bytes(body[p:p + 2], "big")       # cipher suites
+    p += 1 + body[p]                                    # compression methods
+    ext = body[p + 2:] + ext_type.to_bytes(2, "big") + len(data).to_bytes(2, "big") + data
+    return dtls_hello_record(hello, body[:p] + len(ext).to_bytes(2, "big") + ext)
+
+
+def dtls_hvr_cookie(record):
+    """The cookie of a HelloVerifyRequest record."""
+    return record[28:28 + record[27]]
+
+
+class DtlsCookie:
+    """A new DTLS client starts with a cookie exchange: a forged source address gets one small reply and leaves no state."""
+
+    def replies(self, datagram, sock=None, wait=1.5):
+        """Send datagram to the DTLS listener, from sock or from a new port; the datagrams that come back within wait seconds."""
+        s = sock or socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            if sock is None:
+                s.connect((self.daemon.address, self.daemon.ports["dtls"]))
+            s.send(datagram)
+            out, deadline = [], time.monotonic() + wait
+            while select.select([s], [], [], max(0.0, deadline - time.monotonic()))[0]:
+                out.append(s.recv(65535))
+            return out
+        finally:
+            if sock is None:
+                s.close()
+
+    def assertNoNewUser(self, before):
+        """The user count of spawnd goes back to before, the count before the datagram (other tests can leave sessions)."""
+        deadline = time.monotonic() + 3.0
+        while self.daemon.users() > before and time.monotonic() < deadline:
+            select.select([], [], [], 0.05)
+        self.assertLessEqual(self.daemon.users(), before, "users of spawnd")
+
+
+class RadiusOverDtls(DtlsCookie, TlsTestCase):
     """RADIUS over DTLS (RFC 7360) on a "protocol = UDP tls = yes" listener, through "openssl s_client -dtls1_2"."""
 
     UDP = True
     LISTEN = {"dtls": "protocol = UDP tls = yes aaa.protocol = radius.dtls"}
     BODY = TLS_REALM + RADIUS_DEVICES + RADSEC
+    VERSION = "-dtls1_2"    # the s_client option
 
     @classmethod
     def setUpClass(cls):
-        if not tls.dtls_client_available():
-            raise unittest.SkipTest("openssl s_client has no DTLS or no -bind")
+        if not tls.dtls_client_available(cls.VERSION):
+            raise unittest.SkipTest("openssl s_client has no %s or no -bind" % cls.VERSION)
         super().setUpClass()
 
     def dtls(self, client="certnas", source_port=None, timeout=10.0):
         sock = tls.DtlsSocket((self.daemon.address, self.daemon.ports["dtls"]), self.ca.cert, self.certs[client],
-                              timeout=timeout, source_port=source_port)
+                              timeout=timeout, source_port=source_port, version=self.VERSION)
         return self.radius("radius/dtls", listener="dtls", sock=sock, timeout=timeout)
 
     def test_new_handshake_from_the_port_of_an_open_session_gets_no_answer(self):
@@ -1251,6 +1326,90 @@ class RadiusOverDtls(TlsTestCase):
                                             (radius.ACCT_STATUS_TYPE, struct.pack("!I", 1))])
         self.assertEqual(r.code_name, "Accounting-Response", r)
 
+    @unittest.skipUnless(LINUX, "the user count of spawnd from its process title")
+    def test_hello_without_the_cookie_gets_one_small_reply(self):
+        """RFC 6347 4.2.1: a ClientHello without the cookie gets a HelloVerifyRequest, and nothing stays.
+
+        The worker made a context and sent its first flight (the certificate too) to a source that it did
+        not know to be real, and the context used a user slot until it timed out.
+        """
+        hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], self.VERSION)
+        before = self.daemon.users()
+        out = self.replies(hello)
+        self.assertEqual([(len(r), r[13]) for r in out], [(60, 3)],
+                         "one HelloVerifyRequest of 60 bytes, the ClientHello had %d" % len(hello))
+        self.assertNoNewUser(before)
+
+    def test_cookie_is_for_the_address_and_port(self):
+        """The cookie of one port is not valid for another; with its own cookie a port gets the ServerHello."""
+        hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], self.VERSION)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as a, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as b:
+            for s in (a, b):
+                s.connect((self.daemon.address, self.daemon.ports["dtls"]))
+            (hvr,) = self.replies(hello, a)
+            cookie = dtls_hvr_cookie(hvr)
+            self.assertEqual(len(cookie), 32)
+            (hvr_b,) = self.replies(dtls_with_cookie(hello, cookie), b)
+            self.assertEqual(hvr_b[13], 3, "the cookie of another port was taken")
+            self.assertNotEqual(dtls_hvr_cookie(hvr_b), cookie)
+            out = self.replies(dtls_with_cookie(hello, dtls_hvr_cookie(hvr_b)), b)
+            self.assertTrue(out, "no reply to the ClientHello with the cookie")
+            self.assertEqual(out[0][13], 2, "no ServerHello for the ClientHello with the cookie")
+
+    @unittest.skipUnless(LINUX, "the user count of spawnd from its process title")
+    def test_fragment_of_a_hello_gets_nothing(self):
+        """DTLSv1_listen() takes no fragment: the first fragment of a ClientHello gets no reply and no context."""
+        hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], self.VERSION)
+        body = hello[25:25 + int.from_bytes(hello[14:17], "big")]
+        before = self.daemon.users()
+        self.assertEqual([len(r) for r in self.replies(dtls_hello_record(hello, body, len(body) // 2))], [])
+        self.assertNoNewUser(before)
+
+    @unittest.skipUnless(LINUX, "the user count of spawnd from its process title")
+    def test_hello_that_offers_dtls13_gets_a_hello_verify_request(self):
+        """A ClientHello that offers DTLS 1.3 also gets the HelloVerifyRequest of DTLS 1.2, and nothing stays.
+
+        OpenSSL has no stateless HelloRetryRequest for a ClientHello that comes to the SSL_CTX of another worker.
+        """
+        hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], self.VERSION)
+        hello = dtls_with_extension(hello, 43, bytes([4, 0xfe, 0xfc, 0xfe, 0xfd]))    # supported_versions
+        before = self.daemon.users()
+        self.assertEqual([(len(r), r[13]) for r in self.replies(hello)], [(60, 3)])
+        self.assertNoNewUser(before)
+
+    @unittest.skipUnless(LINUX, "the user count of spawnd from its process title")
+    def test_plain_radius_length_gets_no_context(self):
+        """A DTLS listener without auto-detection takes no plain RADIUS: a datagram with a RADIUS length leaves no user."""
+        before = self.daemon.users()
+        self.assertEqual([len(r) for r in self.replies(b"\x01\x00\x00\x14" + bytes(16))], [])
+        self.assertNoNewUser(before)
+
+    @unittest.skipUnless(LINUX, "the user count of spawnd from its process title")
+    def test_application_data_of_a_new_client_gets_nothing(self):
+        """A new DTLS client starts with a ClientHello: a record of application data gets no context and no reply."""
+        record = bytes([23, 0xfe, 0xfd, 0, 1]) + bytes(6) + (48).to_bytes(2, "big") + os.urandom(48)
+        before = self.daemon.users()
+        self.assertEqual([len(r) for r in self.replies(record)], [])
+        self.assertNoNewUser(before)
+
+    @unittest.skipUnless(LINUX, "workers through /proc")
+    def test_cookie_of_another_worker(self):
+        """spawnd can pass the second ClientHello to another worker: each worker takes the cookies of the others."""
+        d = self.start_daemon(self.CONFIG, listen=self.LISTEN, udp=self.UDP,
+                              spawnd="\tspawn { instances min = 2 instances max = 2 }\n")
+        self.assertEqual(len(d.workers()), 2)
+        hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], self.VERSION)
+        busy = [self.connect(daemon=d)]        # spawnd takes the worker with the fewest users, the first on a tie
+        busy[0].pap("alice", "alicepw")
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect((d.address, d.ports["dtls"]))
+            (hvr,) = self.replies(hello, s)    # second worker
+            busy.append(self.connect(daemon=d))
+            busy[1].pap("alice", "alicepw")
+            out = self.replies(dtls_with_cookie(hello, dtls_hvr_cookie(hvr)), s)    # first worker
+        self.assertTrue(out, "no reply to the ClientHello with the cookie")
+        self.assertEqual(out[0][13], 2, "no ServerHello for the cookie of the other worker")
+
     @needs_loopback_net
     def test_plain_radius_on_the_dtls_listener_gets_no_answer(self):
         """The same request that the plain UDP listener accepts."""
@@ -1262,12 +1421,37 @@ class RadiusOverDtls(TlsTestCase):
             c.access_request("alice", "alicepw", message_authenticator=True)
 
 
+@unittest.skipUnless(LINUX, "the user count of spawnd from its process title")
+class RadiusOverDtlsAnyVersion(RadiusOverDtls):
+    """A client that offers DTLS 1.2 and 1.3 ("openssl s_client -dtls" of OpenSSL 4.1 and later) gets DTLS 1.2.
+
+    A first ClientHello without the cookie gets the HelloVerifyRequest of DTLS 1.2 also when it offers DTLS 1.3.
+    """
+
+    VERSION = "-dtls"
+
+    @classmethod
+    def setUpClass(cls):
+        if not tls.dtls_client_available("-dtls1_3"):
+            raise unittest.SkipTest("openssl s_client has no -dtls1_3")
+        super().setUpClass()
+
+    def test_dtls13_only_client_gets_a_hello_verify_request(self):
+        """The first flight of a server (the certificate too) went to a client that it did not know to be real."""
+        hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], "-dtls1_3")
+        before = self.daemon.users()
+        self.assertEqual([(len(r), r[13]) for r in self.replies(hello)], [(60, 3)],
+                         "one HelloVerifyRequest of 60 bytes, the ClientHello had %d" % len(hello))
+        self.assertNoNewUser(before)
+
+
 class RadiusDtlsAutoDetect(RadiusOverDtls):
     """"tls = auto" on the UDP listener: DTLS and plain RADIUS on the same port."""
 
     LISTEN = {"dtls": "protocol = UDP tls = auto"}
 
     test_plain_radius_on_the_dtls_listener_gets_no_answer = None    # the port takes plain RADIUS too
+    test_plain_radius_length_gets_no_context = None
 
     @needs_loopback_net
     def test_plain_radius_on_the_same_port(self):

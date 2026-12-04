@@ -1002,6 +1002,9 @@ int rad_get_password(tac_session * session, char **val, size_t *val_len);
 
 void rad_udp_inject(struct context *);
 ssize_t recv_inject(struct context *ctx, void *buf, size_t len, int flags, enum io_status *status);
+#if defined(WITH_SSL) && !defined(OPENSSL_IS_BORINGSSL)
+void dtls_cookie_callbacks(SSL_CTX *);
+#endif
 
 void cleanup_session(tac_session *, int);
 void cleanse_string(char *);
