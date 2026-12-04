@@ -748,6 +748,7 @@ int spawnd_main(int argc, char **argv, char **envp, char *id)
 	common_data.servers_max = 1;
 	common_data.scm_send_msg = fakescm_send_msg;
 	common_data.scm_recv_msg = fakescm_recv_msg;
+	common_data.scm_udpreturn = spawnd_udp_return;
 	return 0;
     }
 
