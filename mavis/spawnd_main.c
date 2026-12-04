@@ -203,9 +203,17 @@ struct spawnd_context *spawnd_new_context(struct io_context *io)
     return c;
 }
 
-// A random secret for all workers of this image, in their environment: the key of the DTLS cookies of tac_plus-ng.
+#define LISTEN_FDS "SPAWND_LISTEN_FDS"
+static int after_sighup = 0;	// LISTEN_FDS was in the environment
+
+// A random secret for all workers, in their environment: the key of the DTLS cookies of tac_plus-ng. The image after
+// a SIGHUP keeps it (spawnd_keep_listeners()): a second HelloVerifyRequest would give the next ClientHello message_seq 2,
+// which DTLSv1_listen() refuses.
 static void spawnd_secret(void)
 {
+    char *e = getenv(SCM_SECRET);
+    if (after_sighup && e && strlen(e) == 2 * SCM_SECRET_LEN && strspn(e, "0123456789abcdef") == 2 * SCM_SECRET_LEN)
+	return;
     u_char r[SCM_SECRET_LEN];
     char hex[2 * SCM_SECRET_LEN + 1];
     int fd = open("/dev/urandom", O_RDONLY);
@@ -234,8 +242,6 @@ int spawnd_note_listener(sockaddr_union *sa __attribute__((unused)), void *data)
  * the new image takes them over, so the ports stay open during a reload.
  * Their descriptors are passed in the environment.
  */
-#define LISTEN_FDS "SPAWND_LISTEN_FDS"
-
 static int *inherited = NULL;
 static int inherited_cur = 0;
 
@@ -254,12 +260,18 @@ char **spawnd_keep_listeners(void)
 
     while (common_data.envp[n])
 	n++;
-    char **envp = Xcalloc(n + 2, sizeof(char *));
+    char **envp = Xcalloc(n + 3, sizeof(char *));
     n = 0;
     for (char **v = common_data.envp; *v; v++)
-	if (strncmp(*v, LISTEN_FDS "=", sizeof(LISTEN_FDS)))
+	if (strncmp(*v, LISTEN_FDS "=", sizeof(LISTEN_FDS)) && strncmp(*v, SCM_SECRET "=", sizeof(SCM_SECRET)))
 	    envp[n++] = *v;
-    envp[n] = e;
+    envp[n++] = e;
+    char *secret = getenv(SCM_SECRET);
+    if (secret) {
+	size_t secret_len = sizeof(SCM_SECRET "=") + strlen(secret);
+	envp[n] = Xcalloc(1, secret_len);
+	snprintf(envp[n], secret_len, "%s=%s", SCM_SECRET, secret);
+    }
     return envp;
 }
 
@@ -268,6 +280,7 @@ static void get_inherited(void)
     char *e = getenv(LISTEN_FDS);
     if (!e)
 	return;
+    after_sighup = 1;
     while (*e) {
 	char *t;
 	long fd = strtol(e, &t, 10);

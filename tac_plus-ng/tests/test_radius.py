@@ -419,6 +419,7 @@ class MessageAuthenticatorRequired(DaemonTestCase):
         self.assertEqual(r.code_name, "Accounting-Response", r)
 
 
+@needs_loopback_net
 class DroppedDatagram(DaemonTestCase):
     """The worker drops a UDP datagram that is not RADIUS; it must close the socket that spawnd passed with it.
 
@@ -539,6 +540,32 @@ class DroppedDatagram(DaemonTestCase):
     def test_datagram_without_a_dictionary_keeps_the_least_recently_used_connection(self):
         self.assertLruConnectionKept("", radius.Packet(radius.ACCESS_REQUEST).encode())
 
+    @unittest.skipUnless(LINUX, "the user count of spawnd from its process title")
+    def test_datagram_shorter_than_the_header_gets_no_context(self):
+        """A datagram with a RADIUS length field equal to its size, but shorter than the RADIUS header, is dropped.
+
+        It made a context that waited for the rest of the header, with a user.
+        """
+        d = self.start_daemon(POLICY, udp=True)
+        for datagram in (b"\x01\x00\x00\x04", b"\x01\x00\x00\x13" + bytes(15)):
+            with self.subTest(len(datagram)):
+                self.radius(SECRET, daemon=d, source=NAS).send_raw(datagram)
+                self.wait_udp_listener_read(d)
+                deadline = time.monotonic() + 3.0
+                while d.users() and time.monotonic() < deadline:
+                    select.select([], [], [], 0.05)
+                self.assertEqual(d.users(), 0, "users of spawnd")
+
+    def test_request_after_a_header_only_request(self):
+        """A request of only a RADIUS header has no data to read: the context must not take the next request for it.
+
+        The read of the empty data waited for the next datagram, took it, and ended the context.
+        """
+        c = self.radius(SECRET, source=NAS)
+        c.send_raw(radius.Packet(radius.ACCESS_REQUEST).encode())
+        r = c.access_request("alice", "alicepw", message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Accept", r)
+
     @unittest.skipUnless(LINUX, "sockets through /proc")
     @needs_loopback_net
     def test_bad_datagrams_do_not_use_up_the_user_limit(self):
@@ -568,21 +595,27 @@ class ClientBurst(DaemonTestCase):
 
     def burst(self, d):
         """Every client sends its request before any reply is read; the failures, as text."""
-        clients = [self.radius(SECRET, daemon=d, source=NAS) for _ in range(self.CLIENTS)]
-        requests = [c.pap_request("alice", "alicepw") for c in clients]
-        for c, req in zip(clients, requests):
-            c.send_raw(req.encode(c.secret, message_authenticator=True))
-        deadline = time.monotonic() + 10.0
-        failed = []
-        for c, req in zip(clients, requests):
-            c.sock.settimeout(max(0.1, deadline - time.monotonic()))
-            try:
-                r = c.reply(req)
-                if r.code_name != "Access-Accept":
-                    failed.append(r.code_name)
-            except (TimeoutError, radius.ProtocolError) as e:
-                failed.append(type(e).__name__)
-        return failed
+        clients = []
+        try:
+            for _ in range(self.CLIENTS):
+                clients.append(d.radius(SECRET, source=NAS))
+            requests = [c.pap_request("alice", "alicepw") for c in clients]
+            for c, req in zip(clients, requests):
+                c.send_raw(req.encode(c.secret, message_authenticator=True))
+            deadline = time.monotonic() + 10.0
+            failed = []
+            for c, req in zip(clients, requests):
+                c.sock.settimeout(max(0.1, deadline - time.monotonic()))
+                try:
+                    r = c.reply(req)
+                    if r.code_name != "Access-Accept":
+                        failed.append(r.code_name)
+                except (TimeoutError, radius.ProtocolError) as e:
+                    failed.append(type(e).__name__)
+            return failed
+        finally:
+            for c in clients:
+                c.close()
 
     @unittest.skipUnless("openssl" in features(), "the Message-Authenticator needs a build with OpenSSL")
     def test_many_clients_at_once(self):
