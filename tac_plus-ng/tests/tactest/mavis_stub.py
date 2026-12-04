@@ -51,9 +51,11 @@ State, all keys optional:
                         "profile": the user profile (AV_A_TACPROFILE) as it is,
                         "expiry": the password expiry, seconds since the epoch}}
   hosts         {address: the host profile (AV_A_TACPROFILE) as it is}
-  result        {key: "ACK" | "NAK" | "NOTFOUND" | "ERROR"}; the first of
+  result        {key: "ACK" | "NAK" | "NOTFOUND" | "ERROR" | "ACK_DOWN"}; the first of
                 "<user>:<TYPE>", "<user>", "<TYPE>", "*" decides, TYPE
-                being the MAVIS request type (AUTH, INFO, CHPW, ...)
+                being the MAVIS request type (AUTH, INFO, CHPW, ...);
+                ACK_DOWN answers ACK and gives the request to the next
+                module (MAVIS_DOWN)
   dacls         {name: profile (AV_A_TACPROFILE)}: a DACL request for name
                 is ACK with that profile
   message       the user response (AV_A_USER_RESPONSE) of every answer
@@ -94,7 +96,7 @@ import os
 import sys
 import time
 
-RESULTS = ("ACK", "NAK", "NOTFOUND", "ERROR")
+RESULTS = ("ACK", "NAK", "NOTFOUND", "ERROR", "ACK_DOWN")
 RELEASE_TIMEOUT = 60
 
 HERE = os.path.abspath(__file__)
@@ -196,6 +198,7 @@ def serve(libdir):
         "NAK": (M.MAVIS_FINAL, M.AV_V_RESULT_FAIL),
         "ERROR": (M.MAVIS_FINAL, M.AV_V_RESULT_ERROR),
         "NOTFOUND": (M.MAVIS_DOWN, M.AV_V_RESULT_NOTFOUND),
+        "ACK_DOWN": (M.MAVIS_DOWN, M.AV_V_RESULT_OK),
     }
     n = 0
     while True:
@@ -220,7 +223,7 @@ def serve(libdir):
         new_ok = None
         if tactype == "CHPW" and known and "new_password" in known:
             new_ok = av.get(M.AV_A_PASSWORD_NEW) == known["new_password"]
-            if result == "ACK" and not new_ok:
+            if result in ("ACK", "ACK_DOWN") and not new_ok:
                 result = "NAK"
         dying = state.get("exit") == n
         entry = {"pid": os.getpid(), "n": n, "type": tactype, "user": user, "result": "exit" if dying else result,
@@ -232,11 +235,12 @@ def serve(libdir):
         os.write(journal, (json.dumps(entry) + "\n").encode())
         if dying:
             os._exit(0)
-        if result == "ACK" and host is not None:
+        ack = result in ("ACK", "ACK_DOWN")
+        if ack and host is not None:
             d.set_tacprofile(host)
-        if result == "ACK" and dacl is not None:
+        if ack and dacl is not None:
             d.set_tacprofile(dacl)
-        if result == "ACK" and known:
+        if ack and known:
             member = known.get("member")
             if member:
                 d.set_tacmember(member if isinstance(member, str) else ",".join('"%s"' % m for m in member))
