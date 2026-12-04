@@ -561,3 +561,50 @@ class DoneMessagesWaitForSpawnd:
 @unittest.skipUnless(LINUX, "processes are found through /proc")
 class DoneMessages(DoneMessagesWaitForSpawnd, DaemonTestCase):
     CONFIG = POLICY
+
+
+@unittest.skipUnless(LINUX, "processes are found through /proc")
+class RetiringWorkerAtTheUserLimit(DaemonTestCase):
+    """spawnd drops a worker and its users at SCM_DYING. When that frees the user limit, spawnd must take connections."""
+
+    CONFIG = None
+
+    def login(self, d):
+        """A connection that logs in, or None when spawnd does not take it."""
+        try:
+            c = self.connect(daemon=d, timeout=3.0)
+            if c.pap("alice", "alicepw").status_name == "PASS":
+                return c
+        except (OSError, Closed, ProtocolError):
+            pass
+        return None
+
+    def wait_count(self, d, want, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while d.users() != want and time.monotonic() < deadline:
+            select.select([], [], [], 0.05)
+        return d.users()
+
+    def test_connections_after_scm_dying(self):
+        # "retire limit = 2": the second user of a worker fills "users max" and makes it send SCM_DYING
+        d = self.start_daemon("\tretire limit = 2\n" + POLICY,
+                              spawnd="\tspawn { instances min = 1 instances max = 1 users min = 1 users max = 2 }\n")
+        held = [self.login(d), self.login(d)]
+        self.assertNotIn(None, held)
+        (old,) = d.workers()
+        d.baseline.forget(old)
+        self.assertEqual(self.wait_count(d, 0), 0, "spawnd still counts the users of the retiring worker")
+        new = self.login(d)
+        self.assertIsNotNone(new, "spawnd took no connection after SCM_DYING freed the user limit")
+        self.assertEqual(sorted(d.workers()), sorted([old] + [p for p in d.workers() if p != old]))
+        self.assertEqual(len(d.workers()), 2, "the new connection did not go to a new worker")
+        self.assertEqual(d.users(), 1)
+        for c in held:
+            c.close()
+        deadline = time.monotonic() + 5
+        while alive(old) and time.monotonic() < deadline:
+            select.select([], [], [], 0.05)
+        self.assertFalse(alive(old), "the retired worker did not exit when idle")
+        self.assertEqual(d.users(), 1, "the users of the retired worker were taken off twice")
+        new.close()
+        self.assertEqual(self.wait_count(d, 0), 0)
