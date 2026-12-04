@@ -788,6 +788,7 @@ class RadiusOverDtls(TlsTestCase):
         self.assertEqual([len(r) for r in self.replies(d, record)], [])
         self.assertNoUser(d)
 
+    @needs_loopback_net
     def test_plain_radius_keeps_the_least_recently_used_connection(self):
         """A DTLS listener takes no plain RADIUS: users_inc() at "last-recently-used limit" must not run for it.
 
@@ -820,6 +821,7 @@ class RadiusOverDtls(TlsTestCase):
 	}
 """
 
+    @needs_loopback_net
     def test_plain_radius_of_a_device_with_auto_detection_in_its_target_realm(self):
         """The early check of the first datagram takes the realm of the device ("target-realm"), as the context does.
 
@@ -1007,6 +1009,7 @@ class RadiusOverDtls(TlsTestCase):
             time.sleep(0.05)
         self.assertEqual(fds(), before - 1, "spawnd keeps the socket to the dead worker")
 
+    @needs_loopback_net
     def test_two_workers(self):
         """Several clients over DTLS and over plain UDP to two workers: each datagram goes to the worker of its client."""
         d = self.start_daemon(self.BODY % self.paths, listen=self.LISTEN, udp=True, spawnd="\tspawn { instances min = 2 instances max = 2 }\n")
