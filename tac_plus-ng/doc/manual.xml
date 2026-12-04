@@ -2075,8 +2075,26 @@ mavis user filter = __internal__username_acl__ </screen>
       </section>
       <section>
         <title>TLS and DTLS</title>
-        <para>TACACS+ over TLS1.3 is supported, as is RADIUS over both TLS and DTLS. Availability of toese features may depend on your OpenSSL version.</para>
-        <para>The following configuration options are availablet:</para>
+        <para>TACACS+ over TLS1.3 is supported, as is RADIUS over both TLS and DTLS. Availability of these features may depend on your OpenSSL version.</para>
+        <para>A new RADIUS/DTLS client must first show that it gets the datagrams that are sent to its address. The daemon sends a cookie, and the client must send its ClientHello again with this cookie:</para>
+        <itemizedlist>
+          <listitem>
+            <para>A ClientHello without a valid cookie gets a HelloVerifyRequest of 60 bytes (RFC 6347 4.2.1). The daemon keeps no state for it and counts no user. The worker that gets the ClientHello with the cookie checks the cookie, and only then makes a context.</para>
+          </listitem>
+          <listitem>
+            <para>This also applies to a ClientHello that offers DTLS 1.3. A client that also offers DTLS 1.2 continues with DTLS 1.2. A client that offers only DTLS 1.3 cannot connect. For DTLS 1.3, RFC 9147 5.1 asks for a HelloRetryRequest with a cookie. OpenSSL cannot make such a HelloRetryRequest without state that the next worker can read.</para>
+          </listitem>
+          <listitem>
+            <para>A ClientHello in more than one fragment gets no reply.</para>
+          </listitem>
+          <listitem>
+            <para>The cookie is an HMAC-SHA256 of the address and port of the client and of the local address and port. The key comes from a random secret that <emphasis role="bold">spawnd</emphasis> makes at start and gives to all its workers. The key changes each 60 seconds, and a cookie of the key before stays valid. After a SIGHUP, <emphasis role="bold">spawnd</emphasis> makes a new secret, and a client that sends an old cookie gets a new one.</para>
+          </listitem>
+          <listitem>
+            <para>A first datagram that is not a ClientHello gets no reply and no context. On a DTLS listener without auto-detection, this also applies to a plain RADIUS packet.</para>
+          </listitem>
+        </itemizedlist>
+        <para>The following configuration options are available:</para>
         <itemizedlist>
           <listitem>
             <para>
