@@ -667,8 +667,8 @@ while ($in = <>) {
 				$V[AV_A_USER_RESPONSE] = "Password has expired.";
 				goto fail;
 			}
-			# this module does not check CHAP, MS-CHAP or MFA: the next module, if any, does
-			goto down unless grep { $_ eq $V[AV_A_TACTYPE] }
+			# this module does not check CHAP, MS-CHAP or MFA: the next module, if any, does; the result stays
+			goto pass unless grep { $_ eq $V[AV_A_TACTYPE] }
 				(AV_V_TACTYPE_AUTH, AV_V_TACTYPE_CHPW, AV_V_TACTYPE_INFO, AV_V_TACTYPE_CHAL);
 			$V[AV_A_RESULT] = AV_V_RESULT_OK;
 		}
@@ -685,6 +685,7 @@ fail:
 
 down:
 	$V[AV_A_RESULT] = AV_V_RESULT_NOTFOUND;
+pass:
 	$result = MAVIS_DOWN;
 	goto bye;
 
