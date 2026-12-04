@@ -160,6 +160,7 @@ class UdpListener(DaemonTestCase):
     CONFIG = None
     CLIENTS = 200
 
+    @needs_loopback_net
     def test_many_clients_at_once(self):
         """Every client sends its request before any reply is read; each gets its own Access-Accept."""
         d = self.start_daemon(POLICY, udp=True, spawnd="\tspawn { users max = %d }\n" % (2 * self.CLIENTS))
@@ -179,6 +180,7 @@ class UdpListener(DaemonTestCase):
                 failed.append(type(e).__name__)
         self.assertEqual(failed, [], "%d of %d clients got no Access-Accept" % (len(failed), self.CLIENTS))
 
+    @needs_loopback_net
     def test_port_cannot_be_bound_again(self):
         """No SO_REUSEADDR or SO_REUSEPORT on the listener: another socket on its address and port must fail."""
         d = self.start_daemon(POLICY, udp=True)
@@ -195,6 +197,7 @@ class UdpListener(DaemonTestCase):
         r = self.radius(SECRET, daemon=d, source=NAS).access_request("alice", "alicepw", message_authenticator=True)
         self.assertEqual(r.code_name, "Access-Accept", r)
 
+    @needs_loopback_net
     def test_port_of_an_adopted_listener_cannot_be_bound_again(self):
         """A listener taken over at a SIGHUP loses SO_REUSEADDR and SO_REUSEPORT: a new one has neither.
 
@@ -382,6 +385,7 @@ class UdpListener(DaemonTestCase):
         self.assertEqual(r.code_name, "Access-Accept", r)
         return r.get(radius.REPLY_MESSAGE)
 
+    @needs_loopback_net
     def test_plain_client_gets_the_new_policy_after_sighup(self):
         """Plain RADIUS/UDP has no session: after SIGHUP the next request of a client goes to a new worker at once.
 
@@ -452,6 +456,7 @@ class UdpListener(DaemonTestCase):
         self.assertFalse(alive(old), "the worker did not retire")
         self.assertEqual(backlog(), normal, "the backlog after the limit")
 
+    @needs_loopback_net
     def test_sighup_replaces_a_wildcard_listener(self):
         """A new listener can bind the port of a UDP listener that the reload dropped.
 
@@ -484,6 +489,7 @@ class UdpListener(DaemonTestCase):
             r = c.access_request("alice", "alicepw", message_authenticator=True)
         self.assertEqual(r.code_name, "Access-Accept", r)
 
+    @needs_loopback_net
     def test_wildcard_listener(self):
         """The worker names the source address of the reply (IP_PKTINFO, IP_SENDSRCADDR); else the system picks one.
 
@@ -499,6 +505,7 @@ class UdpListener(DaemonTestCase):
     def test_wildcard_ipv6_listener_with_ipv4(self):
         self.wildcard("::", "127.0.0.2", NAS)
 
+    @needs_loopback_net
     def test_wildcard_listener_one_client_two_addresses(self):
         """One client port sends to two addresses of a wildcard listener: two clients, each reply from its address.
 
