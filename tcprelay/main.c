@@ -130,7 +130,7 @@ int main(int argc, char **argv, char **envp)
 	io_set_cb_e(io, 0, (void *) cleanup_spawnd);
 	io_set_cb_h(io, 0, (void *) cleanup_spawnd);
 	io_set_i(io, 0);
-	fcntl(0, O_NONBLOCK);
+	fcntl(0, F_SETFL, O_NONBLOCK);
     }
 
     struct scm_data sd = {.type = SCM_MAX,.count = (io_get_nfds_limit(common_data.io) - 10) / 2 };
