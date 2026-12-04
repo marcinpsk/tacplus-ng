@@ -1188,6 +1188,69 @@ class ProfileParseError(DaemonTestCase):
                          r"        Date:   \d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4}\n\Z")
 
 
+class ScriptConditionParser(DaemonTestCase):
+    """The parser of a script condition has the restrictions and the parse error handling of the profile parser."""
+
+    CONFIG = Stub.module(childs=(1, 1)) + BACKEND + PERMIT
+
+    def author(self, user):
+        return self.connect().author(user, ["service=shell", "cmd="])
+
+    def test_no_include_in_a_backend_condition(self):
+        """The condition does not read the file: "include" is not a condition, the profile is invalid."""
+        path = self.scratch_file("condition", "user == bob\n")
+        script = 'if (include = "%s") { set priv-lvl = 15 permit } set priv-lvl = 1 permit' % path
+        Stub(self.daemon).set(users={"bob": {"password": "pw", "profile": "{ profile { script { %s } } }" % script}})
+        r = self.author("bob")
+        self.assertEqual((r.status_name, r.args), ("FAIL", []), r)
+
+    def test_parse_error_in_a_backend_condition(self):
+        """The profile is invalid; the worker keeps its connections and answers the next request."""
+        workers = self.daemon.workers()
+        for condition in ("nonsense", "acl == missing", 'include = "/nonexistent"', 'user == "%s"' % ("x" * 41000)):
+            with self.subTest(condition=condition[:30]):
+                script = "if (%s) { permit } permit" % condition
+                Stub(self.daemon).set(users={"bob": {"password": "pw", "profile": "{ profile { script { %s } } }" % script},
+                                             "alice": {"password": "pw"}})
+                with self.connect() as other:
+                    self.assertEqual(self.author("bob").status_name, "FAIL")
+                    self.assertEqual(other.pap("alice", "pw").status_name, "PASS")
+                self.assertEqual(self.daemon.workers(), workers)
+
+    def test_deep_backend_condition(self):
+        """Up to 1024 levels of brackets and negations work; a deeper condition makes the profile invalid."""
+        workers = self.daemon.workers()
+        for condition, expected in (("(" * 1000 + "user == bob" + ")" * 1000, ("PASS_ADD", ["priv-lvl=15"])),
+                                    ("!" * 1000 + "(user == bob)", ("PASS_ADD", ["priv-lvl=15"])),
+                                    ("(" * 9000 + "user == bob" + ")" * 9000, ("FAIL", [])),
+                                    ("!" * 10000 + "(user == bob)", ("FAIL", []))):
+            with self.subTest(condition=condition[:12], length=len(condition)):
+                script = "if (%s) { set priv-lvl = 15 permit } permit" % condition
+                Stub(self.daemon).set(users={"bob": {"password": "pw", "profile": "{ profile { script { %s } } }" % script}})
+                r = self.author("bob")
+                self.assertEqual((r.status_name, r.args), expected, r)
+                self.assertEqual(self.daemon.workers(), workers)
+
+    def test_configuration_condition(self):
+        """In the configuration file, a condition can include a file and replaces ${VAR}."""
+        path = self.scratch_file("condition", "user == carol\n")
+        script = 'if (include = "%s") { profile = p15 permit } if (user == "$${TACTEST_COND_USER}") { profile = p7 permit }' % path
+        with mock.patch.dict(os.environ, {"TACTEST_COND_USER": "dave"}):
+            d = self.start_daemon(Stub.module(childs=(1, 1)) + BACKEND + """
+	profile p15 { script { set priv-lvl = 15 permit } }
+	profile p7 { script { set priv-lvl = 7 permit } }
+	profile p1 { script { set priv-lvl = 1 permit } }
+	ruleset {
+		rule { script { %s profile = p1 permit } }
+	}
+""" % script)
+        Stub(d).set(users={user: {"password": "pw"} for user in ("carol", "dave", "erin")})
+        for user, level in (("carol", 15), ("dave", 7), ("erin", 1)):
+            with self.subTest(user=user):
+                r = self.connect(daemon=d).author(user, ["service=shell", "cmd="])
+                self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["priv-lvl=%d" % level]), r)
+
+
 class ChallengeResponse(DaemonTestCase):
     """"login backend = mavis chalresp": the backend sends a challenge, the user answers it."""
 
@@ -1401,12 +1464,12 @@ class MavisAnswerFreed(DaemonTestCase):
             return self.start_daemon(Stub.module(childs=(1, 1)) + BACKEND + policy + PERMIT, check=False, **kw)
 
     def worker(self, d):
-        """The one worker, as (pid, starttime): leaked_answers() checks that the same process ends."""
+        """The one worker, as (pid, starttime): leaks() checks that the same process ends."""
         (worker,) = d.workers().items()
         return worker
 
-    def leaked_answers(self, d, worker):
-        """The LeakSanitizer reports of av_new() of the worker, after it exits."""
+    def leaks(self, d, worker, *functions):
+        """The LeakSanitizer reports of the worker with all functions in the stack, after the worker exits."""
         self.assertEqual(self.worker(d), worker)
         pid, start = worker
         os.kill(pid, signal.SIGTERM)
@@ -1421,7 +1484,7 @@ class MavisAnswerFreed(DaemonTestCase):
         # the configuration pools always leak: a complete, symbolized report has them
         for text in ("ERROR: LeakSanitizer", " in main ", "SUMMARY: AddressSanitizer"):
             self.assertIn(text, report)
-        return [b for b in re.split(r"\n(?=(?:Direct|Indirect) leak)", report) if " in av_new " in b]
+        return [b for b in re.split(r"\n(?=(?:Direct|Indirect) leak)", report) if all(" in %s " % f in b for f in functions)]
 
     def test_refused_logins_free_the_answer(self):
         d = self.start("")
@@ -1432,7 +1495,7 @@ class MavisAnswerFreed(DaemonTestCase):
             with self.subTest(user=user), d.connect() as c:
                 self.assertEqual(c.pap(user, password).status_name, "FAIL")
         self.assertEqual([e["result"] for e in stub.requests(type="AUTH")], ["ACK", "NAK", "NOTFOUND"])
-        self.assertEqual(self.leaked_answers(d, worker), [])
+        self.assertEqual(self.leaks(d, worker, "av_new"), [])
 
     def test_host_lookups_free_the_answer(self):
         d = self.start("""
@@ -1451,7 +1514,7 @@ class MavisAnswerFreed(DaemonTestCase):
             with d.connect(source="127.0.0.6", key="hostkey") as c:
                 self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
         self.assertEqual([e["result"] for e in stub.requests(type="HOST")], ["ACK", "ACK", "ACK"])
-        self.assertEqual(self.leaked_answers(d, worker), [])
+        self.assertEqual(self.leaks(d, worker, "av_new"), [])
 
     def test_dacl_downloads_free_the_answer(self):
         d = self.start("""
@@ -1474,7 +1537,22 @@ class MavisAnswerFreed(DaemonTestCase):
                 self.assertEqual(r.code_name, "Access-Accept" if name == "demoacl" else "Access-Reject", r)
         c.close()
         self.assertEqual([e["result"] for e in stub.requests(type="DACL")], ["ACK", "ACK", "NOTFOUND"])
-        self.assertEqual(self.leaked_answers(d, worker), [])
+        self.assertEqual(self.leaks(d, worker, "av_new"), [])
+
+    def test_invalid_script_conditions_free_their_parser(self):
+        """A parse error in a backend condition frees the condition parser before the profile is refused."""
+        # at the parse error, the expansion of the alias in the condition parser has a token left
+        d = self.start("\talias badcond { nonsense more }\n")
+        stub = Stub(d)
+        worker = self.worker(d)
+        # the long string fails before the condition parser exists
+        for condition in ("nonsense", 'include = "/nonexistent"', "badcond", 'user == "%s"' % ("x" * 41000)):
+            stub.set(users={"bob": {"password": "pw", "profile": "{ profile { script { if (%s) { permit } permit } } }" % condition}})
+            with self.subTest(condition=condition[:20]), d.connect() as c:
+                self.assertEqual(c.author("bob", ["service=shell", "cmd="]).status_name, "FAIL")
+        blocks = self.leaks(d, worker)
+        self.assertEqual([b for b in blocks if " in sym_normalize_cond_start " in b], [])
+        self.assertEqual([b for b in blocks if " in sym_get " in b and " in tac_script_cond_parse_r " in b], [])
 
 
 def crypt_md5(password):
