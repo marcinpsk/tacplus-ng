@@ -36,6 +36,9 @@ int scm_send_msg(int sock, struct scm_data *sd, int fd)
     case SCM_UDPDATA:
 	vector.iov_len = sizeof(struct scm_data_udp) + ((struct scm_data_udp *) sd)->data_len;
 	break;
+    case SCM_UDPRETURN:
+	vector.iov_len = sizeof(struct scm_data_udpreturn) + ((struct scm_data_udpreturn *) sd)->data_len;
+	break;
     default:
 	vector.iov_len = sizeof(struct scm_data);
     }
@@ -187,11 +190,12 @@ int scm_recv_msg(int sock, struct scm_data_accept *sd, size_t sd_len, int *fd)
     }
 
     int fd_peek = -1;
-    if (sd->type == SCM_UDPDATA) {
+    if (sd->type == SCM_UDPDATA)
 	len = sizeof(struct scm_data_udp) + ((struct scm_data_udp *) sd)->data_len;
-	if (len <= sd_len)
-	    vector.iov_len = len;
-    }
+    else if (sd->type == SCM_UDPRETURN)
+	len = sizeof(struct scm_data_udpreturn) + ((struct scm_data_udpreturn *) sd)->data_len;
+    if (len && len <= sd_len)
+	vector.iov_len = len;
     if (sd->type == SCM_ACCEPT || sd->type == SCM_UDPDATA) {
 	// MSG_PEEK apparently accepts the file descriptor. This is unexpected, and implementations may vary.
 	struct cmsghdr *chdr = CMSG_FIRSTHDR(&msg);
@@ -234,6 +238,10 @@ int fakescm_send_msg(int sock __attribute__((unused)), struct scm_data *sd, int 
     case SCM_UDPDATA:
 	if (common_data.scm_udpdata)
 	    common_data.scm_udpdata(fd, (struct scm_data_udp *) sd);
+	break;
+    case SCM_UDPRETURN:
+	if (common_data.scm_udpreturn)
+	    common_data.scm_udpreturn((struct scm_data_udpreturn *) sd);
 	break;
     case SCM_MAX:
 	common_data.users_max = common_data.users_max_total = ((struct scm_data *) sd)->count;

@@ -166,200 +166,253 @@ static void tracking_register(struct track_data *data, u_char *digest, int i)
     tp->i = i;
 }
 
-void spawnd_accepted(struct spawnd_context *ctx, int cur)
+static void spawnd_dispatch(struct spawnd_context *ctx, sockaddr_union *sa, struct scm_data_accept *sd, struct scm_data_udp *sd_udp, int s);
+
+// Pass a datagram of a new client to a worker, with a socket bound to the address and port that it came to and
+// connected to the client. Between bind() and connect() the socket can get datagrams of other clients; the worker
+// gives them back (SCM_UDPRETURN).
+static void spawnd_udp_datagram(struct spawnd_context *ctx, u_char *data, size_t len, sockaddr_union *peer, sockaddr_union *local)
 {
-    int s = -1, i, min, min_i, res, flags;
+    sockaddr_union local_su = *local;
+    switch (peer->sa.sa_family) {
+#ifdef AF_INET
+    case AF_INET:
+	local_su.sin.sin_port = htons(ctx->port);
+	break;
+#endif
+#ifdef AF_INET6
+    case AF_INET6:
+	local_su.sin6.sin6_port = htons(ctx->port);
+	break;
+#endif
+    default:
+	return;
+    }
+    int s = socket(peer->sa.sa_family, SOCK_DGRAM, 0);
+    if (s < 0) {
+	logerr("socket (%s:%d)", __FILE__, __LINE__);
+	return;
+    }
+    // As for accepted TCP sockets: must not be inherited by a server spawned before it is handed over.
+    fcntl(s, F_SETFD, fcntl(s, F_GETFD, 0) | FD_CLOEXEC);
     int one = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (char *) &one, (socklen_t) sizeof(one));
+#if defined(SO_REUSEPORT) && !defined(__linux__)
+    setsockopt(s, SOL_SOCKET, SO_REUSEPORT, (char *) &one, (socklen_t) sizeof(one));
+#endif
+    if (su_bind(s, &local_su) || connect(s, &peer->sa, su_len(peer))) {
+	char buf[INET6_ADDRSTRLEN];
+	logerr("UDP reply socket for %s (%s:%d)", su_ntoa(peer, buf, (socklen_t) sizeof(buf)), __FILE__, __LINE__);
+	close(s);
+	return;
+    }
+
+    struct scm_data_udp *sd_udp = alloca(sizeof(struct scm_data_udp) + len);
+    sd_udp->data_len = len;
+    memcpy(sd_udp->data, data, len);
+    sd_udp->type = SCM_UDPDATA;
+    sd_udp->flags = ctx->sd_flags;
+    sd_udp->tls_versions = ctx->dtls_versions;
+    sd_udp->aaa_protocol = ctx->aaa_protocol;
+    memcpy(sd_udp->realm, ctx->tag, SCM_REALM_SIZE);
+    spawnd_dispatch(ctx, peer, NULL, sd_udp, s);
+}
+
+static void spawnd_accepted_udp(struct spawnd_context *ctx, int cur)
+{
+    u_char buf[SCM_UDP_DATA_MAX];
+    char cbuf[512];
     sockaddr_union sa = { 0 };
-    socklen_t sa_len = (socklen_t) sizeof(sa);
-    int iteration_cur = 0;
-    struct in6_addr addr;
-    struct scm_data_accept *sd = NULL;
-    struct scm_data_udp *sd_udp = NULL;
+    struct iovec iov = {.iov_base = buf,.iov_len = sizeof(buf) };
+    struct msghdr msg = {
+	.msg_name = &sa,
+	.msg_namelen = sizeof(sa),
+	.msg_iov = &iov,
+	.msg_iovlen = 1,
+	.msg_flags = 0,
+	.msg_control = (caddr_t) cbuf,
+	.msg_controllen = sizeof(cbuf)
+    };
 
-    DebugIn(DEBUG_NET);
+    ssize_t len = Recvmsg(cur, &msg, 0);
+    if (len < 1)
+	return;
 
-    if (ctx->socktype == SOCK_DGRAM) {
+    sockaddr_union local_su = {.sa.sa_family = sa.sa.sa_family };
 
-	char buf[4096];
-	char cbuf[512];
-
-	struct iovec iov = {
-	    .iov_base = buf,
-	    .iov_len = sizeof(buf)
-	};
-
-	struct msghdr msg = {
-	    .msg_name = &sa,
-	    .msg_namelen = sizeof(sa),
-	    .msg_iov = &iov,
-	    .msg_iovlen = 1,
-	    .msg_flags = 0,
-	    .msg_control = (caddr_t) cbuf,
-	    .msg_controllen = sizeof(cbuf)
-	};
-
-	ssize_t len = Recvmsg(cur, &msg, 0);
-	if (len < 1) {
-	    DebugOut(DEBUG_NET);
-	    return;
-	}
-
-	sockaddr_union local_su = {.sa.sa_family = sa.sa.sa_family };
-
-	for (struct cmsghdr * cmsg = CMSG_FIRSTHDR(&msg); cmsg; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+    for (struct cmsghdr * cmsg = CMSG_FIRSTHDR(&msg); cmsg; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
 #ifdef IP_PKTINFO
 #ifndef SOL_IP
 #define SOL_IP IPPROTO_IP
 #endif
-	    if (cmsg->cmsg_level == SOL_IP && cmsg->cmsg_type == IP_PKTINFO) {
-		memcpy(&local_su.sin.sin_addr, &((struct in_pktinfo *) CMSG_DATA(cmsg))->ipi_addr, 4);
-		local_su.sa.sa_family = AF_INET;
-		break;
-	    }
+	if (cmsg->cmsg_level == SOL_IP && cmsg->cmsg_type == IP_PKTINFO) {
+	    memcpy(&local_su.sin.sin_addr, &((struct in_pktinfo *) CMSG_DATA(cmsg))->ipi_addr, 4);
+	    local_su.sa.sa_family = AF_INET;
+	    break;
+	}
 #elif defined(IP_RECVDSTADDR)
-	    if (cmsg->cmsg_level == IPPROTO_IP && cmsg->cmsg_type == IP_RECVDSTADDR) {
-		memcpy(&local_su.sin.sin_addr, CMSG_DATA(cmsg), 4);
-		local_su.sa.sa_family = AF_INET;
-		break;
-	    }
+	if (cmsg->cmsg_level == IPPROTO_IP && cmsg->cmsg_type == IP_RECVDSTADDR) {
+	    memcpy(&local_su.sin.sin_addr, CMSG_DATA(cmsg), 4);
+	    local_su.sa.sa_family = AF_INET;
+	    break;
+	}
 #endif
 #ifdef IPV6_PKTINFO
 #ifndef SOL_IPV6
 #define SOL_IPV6 IPPROTO_IPV6
 #endif
-	    if (cmsg->cmsg_level == SOL_IPV6 && cmsg->cmsg_type == IPV6_PKTINFO) {
-		struct in6_pktinfo *pi = (struct in6_pktinfo *) CMSG_DATA(cmsg);
-		memcpy(&local_su.sin6.sin6_addr, &pi->ipi6_addr, 16);
-		if (IN6_IS_ADDR_LINKLOCAL(&local_su.sin6.sin6_addr))	// bind() needs the interface of the address
-		    local_su.sin6.sin6_scope_id = pi->ipi6_ifindex;
-		local_su.sa.sa_family = AF_INET6;
-		break;
-	    }
-#endif
-	}
-	su_convert(&local_su, sa.sa.sa_family);
-
-	sd_udp = alloca(sizeof(struct scm_data_udp) + len);
-	sd_udp->data_len = len;
-	memcpy(sd_udp->data, buf, len);
-	sd_udp->type = SCM_UDPDATA;
-	sd_udp->flags = ctx->sd_flags;
-	sd_udp->tls_versions = ctx->dtls_versions;
-	sd_udp->aaa_protocol = ctx->aaa_protocol;
-	memcpy(sd_udp->realm, ctx->tag, SCM_REALM_SIZE);
-	s = socket(sa.sa.sa_family, SOCK_DGRAM, 0);
-	// As for accepted TCP sockets: must not be inherited by a server spawned before it is handed over.
-	fcntl(s, F_SETFD, fcntl(s, F_GETFD, 0) | FD_CLOEXEC);
-	int one = 1;
-	setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (char *) &one, (socklen_t) sizeof(one));
-#if defined(SO_REUSEPORT) && !defined(__linux__)
-	setsockopt(s, SOL_SOCKET, SO_REUSEPORT, (char *) &one, (socklen_t) sizeof(one));
-#endif
-
-	switch (sa.sa.sa_family) {
-#ifdef AF_INET
-	case AF_INET:
-	    local_su.sin.sin_port = htons(ctx->port);
+	if (cmsg->cmsg_level == SOL_IPV6 && cmsg->cmsg_type == IPV6_PKTINFO) {
+	    struct in6_pktinfo *pi = (struct in6_pktinfo *) CMSG_DATA(cmsg);
+	    memcpy(&local_su.sin6.sin6_addr, &pi->ipi6_addr, 16);
+	    if (IN6_IS_ADDR_LINKLOCAL(&local_su.sin6.sin6_addr))	// bind() needs the interface of the address
+		local_su.sin6.sin6_scope_id = pi->ipi6_ifindex;
+	    local_su.sa.sa_family = AF_INET6;
 	    break;
+	}
 #endif
-#ifdef AF_INET6
-	case AF_INET6:
-	    local_su.sin6.sin6_port = htons(ctx->port);
-	    break;
-#endif
-	default:
-	    DebugOut(DEBUG_NET);
-	    return;
-	}
-	if (su_bind(s, &local_su) || su_connect(s, &sa)) {
-	    char buf[INET6_ADDRSTRLEN];
-	    logerr("UDP reply socket for %s (%s:%d)", su_ntoa(&sa, buf, (socklen_t) sizeof(buf)), __FILE__, __LINE__);
-	    close(s);
-	    DebugOut(DEBUG_NET);
-	    return;
-	}
-    } else {
-	s = accept(cur, &sa.sa, &sa_len);
-	if (s < 0) {
-	    if (errno != EAGAIN && errno != EWOULDBLOCK)
-		logerr("accept (%s:%d)", __FILE__, __LINE__);
-	    DebugOut(DEBUG_NET);
-	    return;
-	}
+    }
+    su_convert(&local_su, sa.sa.sa_family);
+    spawnd_udp_datagram(ctx, buf, (size_t) len, &sa, &local_su);
+}
 
-	if (common_data.users_cur == common_data.users_max_total) {
-	    close(s);
-	    DebugOut(DEBUG_NET);
-	    return;
+// A worker gives back a datagram of another client that its UDP client socket got: it goes the way of a datagram
+// from the listener of that address and port.
+void spawnd_udp_return(struct scm_data_udpreturn *sd)
+{
+    if (sd->data_len < 1 || (size_t) sd->data_len > SCM_UDP_DATA_MAX)
+	return;
+    if (common_data.users_cur == common_data.users_max_total) {
+	Debug((DEBUG_NET, "user limit reached, datagram dropped\n"));
+	return;
+    }
+    uint16_t port = su_get_port(&sd->local);
+    for (int i = 0; i < spawnd_data.listeners_max; i++) {
+	struct spawnd_context *l = spawnd_data.listener_arr[i];
+	if (l->socktype != SOCK_DGRAM || l->fn < 0 || (uint16_t) l->port != port)
+	    continue;
+	sockaddr_union la = l->sa;
+	su_convert(&la, sd->local.sa.sa_family);
+	if (!su_equal_addr(&la, &sd->local)) {
+	    sockaddr_union any = {.sa.sa_family = la.sa.sa_family };
+	    su_convert(&any, la.sa.sa_family);
+	    if (!su_equal_addr(&la, &any))
+		continue;
 	}
+	sockaddr_union local_su = sd->local;
+	su_set_port(&local_su, 0);
+	DebugIn(DEBUG_NET);
+	spawnd_udp_datagram(l, sd->data, (size_t) sd->data_len, &sd->peer, &local_su);
+	DebugOut(DEBUG_NET);
+	return;
+    }
+    char buf[INET6_ADDRSTRLEN];
+    logmsg("datagram from %s given back by a worker dropped: no UDP listener for port %u", su_ntoa(&sd->peer, buf, (socklen_t) sizeof(buf)),
+	   (u_int) port);
+}
 
-	if (!spawnd_acl_check(&sa)) {
-	    char buf[INET6_ADDRSTRLEN];
-	    close(s);
-	    if (errno != EAGAIN && errno != EWOULDBLOCK)
-		logerr("connection attempt from [%s] rejected", su_ntoa(&sa, buf, (socklen_t) sizeof(buf)));
-	    DebugOut(DEBUG_NET);
-	    return;
-	}
+void spawnd_accepted(struct spawnd_context *ctx, int cur)
+{
+    int one = 1;
+    sockaddr_union sa = { 0 };
+    socklen_t sa_len = (socklen_t) sizeof(sa);
 
-	flags = fcntl(s, F_GETFD, 0) | FD_CLOEXEC;
-	fcntl(s, F_SETFD, flags);
+    DebugIn(DEBUG_NET);
 
-	setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, (char *) &one, (socklen_t) sizeof(one));
-	switch (sa.sa.sa_family) {
+    if (ctx->socktype == SOCK_DGRAM) {
+	spawnd_accepted_udp(ctx, cur);
+	DebugOut(DEBUG_NET);
+	return;
+    }
+
+    int s = accept(cur, &sa.sa, &sa_len);
+    if (s < 0) {
+	if (errno != EAGAIN && errno != EWOULDBLOCK)
+	    logerr("accept (%s:%d)", __FILE__, __LINE__);
+	DebugOut(DEBUG_NET);
+	return;
+    }
+
+    if (common_data.users_cur == common_data.users_max_total) {
+	close(s);
+	DebugOut(DEBUG_NET);
+	return;
+    }
+
+    if (!spawnd_acl_check(&sa)) {
+	char buf[INET6_ADDRSTRLEN];
+	close(s);
+	if (errno != EAGAIN && errno != EWOULDBLOCK)
+	    logerr("connection attempt from [%s] rejected", su_ntoa(&sa, buf, (socklen_t) sizeof(buf)));
+	DebugOut(DEBUG_NET);
+	return;
+    }
+
+    int flags = fcntl(s, F_GETFD, 0) | FD_CLOEXEC;
+    fcntl(s, F_SETFD, flags);
+
+    setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, (char *) &one, (socklen_t) sizeof(one));
+    switch (sa.sa.sa_family) {
 #if defined(AF_INET) && defined(IPPROTO_IP) && defined(IP_TOS)
-	case AF_INET:
-	    if (ctx->dscp)
-		setsockopt(s, IPPROTO_IP, IP_TOS, &ctx->dscp, sizeof(ctx->dscp));
-	    break;
+    case AF_INET:
+	if (ctx->dscp)
+	    setsockopt(s, IPPROTO_IP, IP_TOS, &ctx->dscp, sizeof(ctx->dscp));
+	break;
 #endif
 #if defined(AF_INET6) && defined(IPPROTO_IPV6) && defined(IPV6_TCLASS)
-	case AF_INET6:
-	    if (ctx->dscp)
-		setsockopt(s, IPPROTO_IPV6, IPV6_TCLASS, &ctx->dscp, sizeof(ctx->dscp));
-	    break;
+    case AF_INET6:
+	if (ctx->dscp)
+	    setsockopt(s, IPPROTO_IPV6, IPV6_TCLASS, &ctx->dscp, sizeof(ctx->dscp));
+	break;
 #endif
-	default:
-	    ;
-	}
+    default:
+	;
+    }
 
 #ifdef TCP_KEEPCNT		/* __linux__ */
-	if ((ctx->keepcnt > -1)
-	    && (setsockopt(s, IPPROTO_TCP, TCP_KEEPCNT, (char *) &ctx->keepcnt, (socklen_t) sizeof(ctx->keepcnt)) < 0))
-	    ctx->keepcnt = -1;
+    if ((ctx->keepcnt > -1)
+	&& (setsockopt(s, IPPROTO_TCP, TCP_KEEPCNT, (char *) &ctx->keepcnt, (socklen_t) sizeof(ctx->keepcnt)) < 0))
+	ctx->keepcnt = -1;
 #endif
 #ifdef TCP_KEEPIDLE		/* __linux__ */
-	if ((ctx->keepidle > -1)
-	    && (setsockopt(s, IPPROTO_TCP, TCP_KEEPIDLE, (char *) &ctx->keepidle, (socklen_t) sizeof(ctx->keepidle)) < 0))
-	    ctx->keepidle = -1;
+    if ((ctx->keepidle > -1)
+	&& (setsockopt(s, IPPROTO_TCP, TCP_KEEPIDLE, (char *) &ctx->keepidle, (socklen_t) sizeof(ctx->keepidle)) < 0))
+	ctx->keepidle = -1;
 #endif
 #ifdef TCP_KEEPINTVL		/* __linux__ */
-	if ((ctx->keepintvl > -1)
-	    && (setsockopt(s, IPPROTO_TCP, TCP_KEEPINTVL, (char *) &ctx->keepintvl, (socklen_t) sizeof(ctx->keepintvl)) < 0))
-	    ctx->keepintvl = -1;
+    if ((ctx->keepintvl > -1)
+	&& (setsockopt(s, IPPROTO_TCP, TCP_KEEPINTVL, (char *) &ctx->keepintvl, (socklen_t) sizeof(ctx->keepintvl)) < 0))
+	ctx->keepintvl = -1;
 #endif
 #ifdef TCP_KEEPALIVE		/* __APPLE__ */
-	if ((ctx->keepidle > -1)
-	    && (setsockopt(s, IPPROTO_TCP, TCP_KEEPALIVE, (char *) &ctx->keepidle, (socklen_t) sizeof(ctx->keepidle)) < 0))
-	    ctx->keepidle = -1;
+    if ((ctx->keepidle > -1)
+	&& (setsockopt(s, IPPROTO_TCP, TCP_KEEPALIVE, (char *) &ctx->keepidle, (socklen_t) sizeof(ctx->keepidle)) < 0))
+	ctx->keepidle = -1;
 #endif
 
-	sd = alloca(sizeof(struct scm_data_accept));
-	sd->type = SCM_ACCEPT;
-	sd->flags = ctx->sd_flags;
-	sd->tls_versions = ctx->tls_versions;
-	sd->aaa_protocol = ctx->aaa_protocol;
-	sd->protocol = ctx->protocol;
-	memcpy(sd->realm, ctx->tag, SCM_REALM_SIZE);
-    }
+    struct scm_data_accept *sd = alloca(sizeof(struct scm_data_accept));
+    sd->type = SCM_ACCEPT;
+    sd->flags = ctx->sd_flags;
+    sd->tls_versions = ctx->tls_versions;
+    sd->aaa_protocol = ctx->aaa_protocol;
+    sd->protocol = ctx->protocol;
+    memcpy(sd->realm, ctx->tag, SCM_REALM_SIZE);
+    spawnd_dispatch(ctx, &sa, sd, NULL, s);
+    DebugOut(DEBUG_NET);
+}
+
+// Pass the socket s (with the datagram sd_udp, or sd for TCP) to a worker; s is closed then.
+static void spawnd_dispatch(struct spawnd_context *ctx, sockaddr_union *sa, struct scm_data_accept *sd, struct scm_data_udp *sd_udp, int s)
+{
+    int i, min, min_i, res;
+    int iteration_cur = 0;
+    struct in6_addr addr;
 
     /* Server selection algorithm */
 
     if (!common_data.singleprocess)
 	while (common_data.servers_cur < common_data.servers_min)
 	    spawnd_add_child();
-    su_ptoh(&sa, &addr);
+    su_ptoh(sa, &addr);
 
     if (common_data.singleprocess)
 	common_data.scm_send_msg(-1, sd ? (struct scm_data *) sd : (struct scm_data *) sd_udp, s);
@@ -368,16 +421,16 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur)
 	struct iovec iov[5];
 	size_t iov_len = 0;
 	// cover source address
-	switch (sa.sa.sa_family) {
+	switch (sa->sa.sa_family) {
 #ifdef AF_INET
 	case AF_INET:
-	    iov[iov_len].iov_base = &sa.sin.sin_addr;
+	    iov[iov_len].iov_base = &sa->sin.sin_addr;
 	    iov[iov_len++].iov_len = 4;
 	    break;
 #endif
 #ifdef AF_INET6
 	case AF_INET6:
-	    iov[iov_len].iov_base = &sa.sin6.sin6_addr;
+	    iov[iov_len].iov_base = &sa->sin6.sin6_addr;
 	    iov[iov_len++].iov_len = 16;
 	    break;
 #endif
@@ -399,17 +452,17 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur)
 	    u = IPPROTO_UDP;
 	    iov[iov_len].iov_base = &u;
 	    iov[iov_len++].iov_len = 1;
-	    switch (sa.sa.sa_family) {
+	    switch (sa->sa.sa_family) {
 #ifdef AF_INET
 	    case AF_INET:
-		iov[iov_len].iov_base = &sa.sin.sin_port;
-		iov[iov_len++].iov_len = sizeof(sa.sin.sin_port);
+		iov[iov_len].iov_base = &sa->sin.sin_port;
+		iov[iov_len++].iov_len = sizeof(sa->sin.sin_port);
 		break;
 #endif
 #ifdef AF_INET6
 	    case AF_INET6:
-		iov[iov_len].iov_base = &sa.sin6.sin6_port;
-		iov[iov_len++].iov_len = sizeof(sa.sin6.sin6_port);;
+		iov[iov_len].iov_base = &sa->sin6.sin6_port;
+		iov[iov_len++].iov_len = sizeof(sa->sin6.sin6_port);;
 		break;
 #endif
 	    default:
@@ -513,6 +566,4 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur)
 
     } else
 	set_proctitle(ACCEPT);
-
-    DebugOut(DEBUG_NET);
 }
