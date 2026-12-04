@@ -807,8 +807,8 @@ class TlsCertificateConditions(FlagTestCase):
 	device certnas.tactest {
 	}
 """ + USER + shell_profile(TLS_CONDITIONS + [
-        ("issuer", 'tls.peer.cert.issuer == "/O=tactest/CN=tactest root"'),
-        ("issuer-regex", "tls.peer.cert.issuer =~ /CN=tactest root$$/"),
+        ("issuer", 'tls.peer.cert.issuer == "%(issuer)s"'),
+        ("issuer-regex", "tls.peer.cert.issuer =~ /CN=%(issuer_cn)s$$/"),
         ("subject", 'tls.peer.cert.subject == "/O=tactest/CN=certnas.tactest"'),
         ("subject-regex", "tls.peer.cert.subject =~ /O=tactest/"),
         ("issuer-last-field", "tls.peer.cert.issuer =~ /OU=last$$/"),
@@ -832,7 +832,8 @@ class TlsCertificateConditions(FlagTestCase):
                 with open(f) as pem:
                     out.write(pem.read())
         cls.certs["long_issuer"] = (chain, key)
-        cls.CONFIG = cls.BODY % dict(ca=cls.ca.cert, server_crt=cls.ca.server[0], server_key=cls.ca.server[1])
+        cls.CONFIG = cls.BODY % dict(ca=cls.ca.cert, server_crt=cls.ca.server[0], server_key=cls.ca.server[1],
+                                     issuer=cls.ca.subject, issuer_cn=cls.ca.subject.rsplit("=", 1)[1])
         try:
             super().setUpClass()
         except Exception:
@@ -879,6 +880,7 @@ class TlsCertificateConditions(FlagTestCase):
 PSK_KEY = "0123456789abcdef0123456789abcdef"
 
 
+@unittest.skipUnless("psk" in features(), "the build has no TLS PSK (LibreSSL)")
 class TlsPskConditions(FlagTestCase):
     """tls.psk.identity and the cipher of a TLS 1.3 PSK connection ("openssl s_client -psk")."""
 

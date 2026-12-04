@@ -292,14 +292,21 @@ def bind_shared(sock, address, port=0, options=(socket.SO_REUSEADDR,)):
 _features = {}
 
 
+# parses only in a build with TLS PSK; LibreSSL has none (OPENSSL_NO_PSK)
+PSK_PROBE = "id = spawnd {\n\tlisten { port = 49 }\n}\nid = tac_plus-ng {\n\ttls psk = yes\n}\n"
+
+
 def features_from_output(out):
-    """The feature set of a "tac_plus-ng -v" line: {"openssl", "openssl3", "dtls1.3", "libressl", "ares", "crypto"}.
+    """The feature set of a "tac_plus-ng -v" line: {"pcre2", "openssl", "openssl3", "dtls1.3", "libressl", "scrypt", "ares",
+    "crypto"}.
 
     "openssl" also covers LibreSSL builds: both print /OpenSSL or /LibreSSL
     after the version, and the EAP/TLS code is built against either.
     "openssl3": OpenSSL 3 or later (providers and property queries).
     "dtls1.3": OpenSSL 4.1 or later, the first version with DTLS 1.3.
     "libressl": a LibreSSL build, without SSL_CTX_set_client_hello_cb().
+    "scrypt" (type 9) is set for OpenSSL only: LibreSSL defines
+    OPENSSL_NO_SCRYPT, and the daemon tells it only at a login.
     "crypto": WITH_CRYPTO (MS-CHAP, MS-MPPE keys); a build with SSL can omit it.
     """
     found = set()
@@ -314,6 +321,8 @@ def features_from_output(out):
             found.add("dtls1.3")
         if "/LibreSSL" in out:
             found.add("libressl")
+        else:
+            found.add("scrypt")
     if "/ARES" in out:
         found.add("ares")
     if "/CRYPTO" in out:
@@ -322,21 +331,34 @@ def features_from_output(out):
 
 
 def features(program="tac_plus-ng"):
-    """What the daemon binary was built with, from "<program> -v": {"openssl", "openssl3", "dtls1.3", "libressl", "ares", "crypto"}.
+    """What the daemon binary was built with: features_from_output() of "<program> -v", and "psk" for tac_plus-ng.
 
     "openssl" also means TLS and the RADIUS Message-Authenticator;
     "openssl3": OpenSSL 3 or later (providers and property queries);
     "dtls1.3": OpenSSL 4.1 or later, the first version with DTLS 1.3;
     "libressl": LibreSSL, without SSL_CTX_set_client_hello_cb();
+    "psk" (TLS PSK) comes from a parse of PSK_PROBE;
     "ares" (c-ares) means the DNS code (WITH_DNS); "crypto" means MS-CHAP and
-    MS-MPPE keys (WITH_CRYPTO). "configure --minimum" leaves all of them out.
+    MS-MPPE keys (WITH_CRYPTO). "configure --minimum" leaves them out.
     """
     path = binary(program)
     if path not in _features:
         out = subprocess.run([path, "-v"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              env=sanitizer_env()).stdout.decode("utf-8", "replace")
-        _features[path] = features_from_output(out)
+        found = features_from_output(out)
+        if program == "tac_plus-ng" and "openssl" in found and _parses(path, PSK_PROBE):
+            found.add("psk")
+        _features[path] = found
     return _features[path]
+
+
+def _parses(path, text):
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = os.path.join(tmp, "probe.cfg")
+        with open(cfg, "w") as f:
+            f.write(text)
+        return subprocess.run([path, "-P", cfg], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              stdin=subprocess.DEVNULL, timeout=30, env=sanitizer_env()).returncode == 0
 
 
 def without_comments(text):
