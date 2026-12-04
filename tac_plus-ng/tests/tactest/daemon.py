@@ -187,11 +187,18 @@ def free_udp_port(address):
 _features = {}
 
 
-def features():
-    """What the daemon binary was built with, from "tac_plus-ng -v": {"pcre2", "openssl", "ares"}.
+# parses only in a build with TLS PSK; LibreSSL has none (OPENSSL_NO_PSK)
+PSK_PROBE = "id = spawnd {\n\tlisten { port = 49 }\n}\nid = tac_plus-ng {\n\ttls psk = yes\n}\n"
 
-    "openssl" also means MS-CHAP, TLS and the RADIUS Message-Authenticator;
-    "ares" (c-ares) means the DNS code (WITH_DNS). "configure --minimum" leaves both out.
+
+def features():
+    """What the daemon binary was built with: {"pcre2", "openssl", "libressl", "psk", "scrypt", "ares"}.
+
+    "openssl" (OpenSSL or LibreSSL, from "tac_plus-ng -v") also means MS-CHAP, TLS and
+    the RADIUS Message-Authenticator; "libressl" is set in addition for LibreSSL.
+    "psk" (TLS PSK) comes from a parse of PSK_PROBE. "scrypt" (type 9) is set for
+    OpenSSL only: LibreSSL defines OPENSSL_NO_SCRYPT, and the daemon tells it only at a login.
+    "ares" (c-ares) means the DNS code (WITH_DNS). "configure --minimum" leaves out all but "pcre2".
     """
     path = binary()
     if path not in _features:
@@ -201,11 +208,24 @@ def features():
         if "/PCRE2" in out:
             found.add("pcre2")
         if "/OpenSSL" in out:
-            found.add("openssl")
+            found |= {"openssl", "scrypt"}
+        if "/LibreSSL" in out:
+            found |= {"openssl", "libressl"}
+        if "openssl" in found and _parses(path, PSK_PROBE):
+            found.add("psk")
         if "/ARES" in out:
             found.add("ares")
         _features[path] = found
     return _features[path]
+
+
+def _parses(path, text):
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = os.path.join(tmp, "probe.cfg")
+        with open(cfg, "w") as f:
+            f.write(text)
+        return subprocess.run([path, "-P", cfg], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              stdin=subprocess.DEVNULL, timeout=30, env=sanitizer_env()).returncode == 0
 
 
 def parse_only(path, cwd=None, timeout=30, program="tac_plus-ng"):
