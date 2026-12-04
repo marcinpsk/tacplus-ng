@@ -47,6 +47,7 @@ openssl_available() and dtls_client_available() let a test skip when the
 command or its DTLS client is missing.
 """
 
+import functools
 import os
 import re
 import select
@@ -71,16 +72,22 @@ def openssl_available():
     return shutil.which("openssl") is not None
 
 
+@functools.lru_cache(maxsize=None)  # functools.cache needs Python 3.9
+def s_client_has(option):
+    """Whether "openssl s_client -help" lists option: it differs between OpenSSL builds and LibreSSL."""
+    if not openssl_available():
+        return False
+    p = subprocess.run(["openssl", "s_client", "-help"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                       stdin=subprocess.DEVNULL, timeout=60)
+    return re.search(rb"^\s*%s\s" % re.escape(option.encode()), p.stdout, re.M) is not None
+
+
 def dtls_client_available(option="-dtls1_2"):
     """An OpenSSL built with "no-dtls" (or "no-dtls1" for option "-dtls1") has no such option in s_client.
 
     SClientSocket also needs -bind for DTLS (OpenSSL 3.0 and later).
     """
-    if not openssl_available():
-        return False
-    p = subprocess.run(["openssl", "s_client", "-help"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                       stdin=subprocess.DEVNULL, timeout=60)
-    return all(re.search(rb"^\s*%s\s" % re.escape(o.encode()), p.stdout, re.M) for o in (option, "-bind"))
+    return s_client_has(option) and s_client_has("-bind")
 
 
 def _openssl(*args, cwd=None):
@@ -89,6 +96,27 @@ def _openssl(*args, cwd=None):
     if p.returncode:
         raise RuntimeError("openssl %s failed:\n%s" % (" ".join(args), p.stdout.decode("utf-8", "replace")))
     return p.stdout
+
+
+@functools.lru_cache(maxsize=None)
+def _aki_none_accepted():
+    """OpenSSL 3 "x509 -req" adds an AKI unless told "none"; LibreSSL adds none and rejects "none"."""
+    with tempfile.TemporaryDirectory() as tmp:
+        cnf = os.path.join(tmp, "probe.cnf")
+        with open(cnf, "w") as f:
+            f.write("[req]\ndistinguished_name = dn\n[dn]\n[v3]\nauthorityKeyIdentifier = none\n")
+        p = subprocess.run(["openssl", "req", "-batch", "-new", "-x509", "-newkey", "ec",
+                            "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", os.path.join(tmp, "k"),
+                            "-subj", "/CN=probe", "-config", cnf, "-extensions", "v3", "-out", os.path.join(tmp, "c")],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=60)
+    if p.returncode and b"name=none" not in p.stdout:
+        raise RuntimeError("openssl req failed:\n%s" % p.stdout.decode("utf-8", "replace"))
+    return p.returncode == 0
+
+
+def cert_text(path):
+    """The "openssl x509 -text" dump of a certificate file."""
+    return _openssl("x509", "-in", path, "-noout", "-text").decode("utf-8", "replace")
 
 
 class CA:
@@ -100,13 +128,14 @@ class CA:
 
     def __init__(self, name="ca"):
         self.dir = scratch_dir(name)
+        self.subject = "/O=tactest/CN=%s root" % name     # unique: LibreSSL finds the trust anchor by subject
         self.cert = self.path("root.crt")
         self.key = self.path("root.key")
         self._newkey(self.key)
         self._ext("root.ext", "basicConstraints = critical, CA:true\n"
                               "keyUsage = critical, keyCertSign, cRLSign\n"
                               "subjectKeyIdentifier = hash\n")
-        _openssl("req", "-batch", "-new", "-x509", "-key", self.key, "-subj", "/O=tactest/CN=tactest root",
+        _openssl("req", "-batch", "-new", "-x509", "-key", self.key, "-subj", self.subject,
                  "-days", "2", "-sha256", "-config", self._config(), "-extensions", "v3", "-out", self.cert)
         self.server = self.issue("server", "/O=tactest/CN=localhost", server=True,
                                  san="IP:127.0.0.1, IP:::1, DNS:localhost")
@@ -177,7 +206,10 @@ class CA:
             ext = "basicConstraints = CA:false\nkeyUsage = critical, digitalSignature\n"
             if eku is not None:
                 ext += "extendedKeyUsage = %s\n" % eku
-        ext += "authorityKeyIdentifier = %s\n" % (aki if aki else "none")
+        if aki:
+            ext += "authorityKeyIdentifier = %s\n" % aki
+        elif _aki_none_accepted():
+            ext += "authorityKeyIdentifier = none\n"
         if san:
             ext += "subjectAltName = %s\n" % san
         ext = self._ext(name + ".ext", ext)
@@ -289,7 +321,8 @@ class SClientSocket:
     """A connection through "openssl s_client", for a client that takes a socket-like object.
 
     -quiet: no session information on stdout, only what the server sends;
-    -nocommands: no command letters in what we send. If the handshake fails,
+    -nocommands: no command letters in what we send (LibreSSL has no such
+    option; its -quiet already ignores them). If the handshake fails,
     s_client exits and the reader sees EOF. MSG_PEEK is emulated with a
     buffer.
 
@@ -312,7 +345,7 @@ class SClientSocket:
         self.peeked = b""
         self.err = tempfile.TemporaryFile()
         self.proc = subprocess.Popen(["openssl", "s_client", "-connect", address(port)] + options
-                                     + ["-quiet", "-nocommands"],
+                                     + ["-quiet"] + (["-nocommands"] if s_client_has("-nocommands") else []),
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.err,
                                      start_new_session=True)
         self.out = self.proc.stdout.fileno()
