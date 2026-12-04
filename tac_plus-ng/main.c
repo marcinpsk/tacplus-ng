@@ -428,12 +428,63 @@ int main(int argc, char **argv, char **envp)
     io_main(common_data.io);
 }
 
+// spawnd binds the socket of a UDP client before connect(), so a datagram of another client can wait on it: spawnd gets it back.
+static void udp_return(int s, sockaddr_union *from, void *data, size_t len)
+{
+    struct scm_data_udpreturn *sd = alloca(sizeof(struct scm_data_udpreturn) + SCM_UDP_DATA_MAX);
+    socklen_t local_len = (socklen_t) sizeof(sd->local);
+    char buf[INET6_ADDRSTRLEN];
+    if (len < 1 || len > SCM_UDP_DATA_MAX || getsockname(s, &sd->local.sa, &local_len) || (!ctx_spawnd && !common_data.singleprocess)) {
+	report(NULL, LOG_INFO, ~0, "datagram from %s on the socket of another UDP client dropped", su_ntoa(from, buf, sizeof(buf)) ? buf : "<unknown>");
+	return;
+    }
+    sd->type = SCM_UDPRETURN;
+    sd->peer = *from;
+    sd->data_len = (short) len;
+    memcpy(sd->data, data, len);
+    if (common_data.scm_send_msg(ctx_spawnd ? ctx_spawnd->sock : -1, (struct scm_data *) sd, -1))
+	report(NULL, LOG_INFO, ~0, "datagram from %s on the socket of another UDP client not given back to spawnd", su_ntoa(from, buf, sizeof(buf)) ? buf : "<unknown>");
+}
+
+// recv() on the socket of the UDP client peer
+static ssize_t udp_recv(int s, sockaddr_union *peer, void *buf, size_t len, int flags)
+{
+    for (;;) {
+	sockaddr_union from = { 0 };
+	socklen_t from_len = (socklen_t) sizeof(from);
+	ssize_t res;
+	do
+	    res = recvfrom(s, buf, len, flags, &from.sa, &from_len);
+	while (res < 0 && errno == EINTR);
+	if (res < 0 || su_equal(&from, peer))
+	    return res;
+	udp_return(s, &from, buf, (size_t) res);
+    }
+}
+
+// Close the socket of a UDP client; the datagrams of other clients on it go back to spawnd.
+static void udp_close(struct io_context *io, int s, sockaddr_union *peer)
+{
+    sockaddr_union p = { 0 };
+    socklen_t p_len = (socklen_t) sizeof(p);
+    if (!peer && !getpeername(s, &p.sa, &p_len))
+	peer = &p;
+    if (peer) {
+	u_char buf[SCM_UDP_DATA_MAX];
+	while (udp_recv(s, peer, buf, sizeof(buf), MSG_DONTWAIT) > -1);
+    }
+    if (io)
+	io_close(io, s);
+    else
+	close(s);
+}
+
 #ifdef WITH_SSL
 void update_bio(struct context *ctx)
 {
     if (ctx->rbio) {
 	char buf[8192];
-	ssize_t len = Read(ctx->sock, buf, sizeof(buf));
+	ssize_t len = udp_recv(ctx->sock, &ctx->udp_peer, buf, sizeof(buf), 0);
 	if (len > 0)
 	    BIO_write(ctx->rbio, buf, len);
     }
@@ -468,7 +519,10 @@ static str_t msgid_ ## A = { .txt = B, .len = sizeof(B) - 1 }
 	struct linger linger = {.l_onoff = 1 };;
 	setsockopt(ctx->sock, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger));
     }
-    io_close(ctx->io, ctx->sock);
+    if (ctx->udp)
+	udp_close(ctx->io, ctx->sock, &ctx->udp_peer);
+    else
+	io_close(ctx->io, ctx->sock);
     ctx->sock = -1;
 
     for (rb_node_t * u, *t = RB_first(ctx->sessions); t; t = u) {
@@ -1906,6 +1960,7 @@ static void accept_control_common(int s, struct scm_data_accept_ext *sd_ext, soc
 #endif
     if (inject_buf) {
 	ctx->udp = BISTATE_YES;
+	ctx->udp_peer = peer;
 	ctx->inject_buf = mem_alloc(ctx->mem, INJECT_BUF_SIZE);
 	memcpy(ctx->inject_buf, inject_buf, inject_len);
 	ctx->inject_len = inject_len;
@@ -1989,11 +2044,13 @@ ssize_t recv_inject(struct context *ctx, void *buf, size_t len, int flags, enum 
 
     if (ctx->inject_buf) {
 	if (!ctx->inject_len) {
-	    res = Recv(ctx->sock, ctx->inject_buf, INJECT_BUF_SIZE, 0);
+	    res = udp_recv(ctx->sock, &ctx->udp_peer, ctx->inject_buf, INJECT_BUF_SIZE, 0);
 	    if (res > -1)
 		ctx->inject_len = res;
 	}
-	if (ctx->inject_len == ctx->inject_off)
+	if (res < 0 && !ctx->inject_len)
+	    ;			// no datagram of the client: retry, or an error
+	else if (ctx->inject_len == ctx->inject_off)
 	    res = 0;
 	else if (ctx->inject_len > ctx->inject_off) {
 	    if (ctx->inject_len - ctx->inject_off < len)
@@ -2463,7 +2520,7 @@ static void accept_control(struct context *ctx, int cur)
 	}
 	// Dropped: later datagrams of this source must not go to a socket nobody reads.
 	if (s > -1)
-	    close(s);
+	    udp_close(NULL, s, NULL);
 	// not users_inc(): at "last-recently-used limit" it evicts a context
 	users_done();
 	return;

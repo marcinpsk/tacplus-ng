@@ -811,6 +811,7 @@ struct context {
     u_long mavis_latency;
 #define INJECT_BUF_SIZE 5000
     u_char *inject_buf;
+    sockaddr_union udp_peer;	// the client of a UDP context
     size_t inject_len;
     size_t inject_off;
     struct context *lru_prev;
