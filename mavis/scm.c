@@ -85,10 +85,14 @@ int scm_recv_msg(int sock, struct scm_data_accept *sd, size_t sd_len, int *fd)
     }
 
     int fd_peek = -1;
+    size_t header = 0;
+    short data_len = 0;
     if (sd->type == SCM_UDPDATA)
-	len = sizeof(struct scm_data_udp) + ((struct scm_data_udp *) sd)->data_len;
+	header = sizeof(struct scm_data_udp), data_len = ((struct scm_data_udp *) sd)->data_len;
     else if (sd->type == SCM_UDPRETURN)
-	len = sizeof(struct scm_data_udpreturn) + ((struct scm_data_udpreturn *) sd)->data_len;
+	header = sizeof(struct scm_data_udpreturn), data_len = ((struct scm_data_udpreturn *) sd)->data_len;
+    if (header)			// (size_t) -1 without a complete header or with a negative length: refused below
+	len = (res < (int) header || data_len < 0) ? (size_t) -1 : header + (size_t) data_len;
     if (len && len <= sd_len)
 	vector.iov_len = len;
     if (sd->type == SCM_ACCEPT || sd->type == SCM_UDPDATA) {
@@ -102,8 +106,16 @@ int scm_recv_msg(int sock, struct scm_data_accept *sd, size_t sd_len, int *fd)
     msg.msg_controllen = CMSG_SPACE(sizeof(int));
     res = Recvmsg(sock, &msg, 0);
 
-    if (len && len > sd_len) {
-	logmsg("scm_recv_msg: recvmsg: buffer too small (%lu < %lu)", sd_len, len);
+    if (len && (len > sd_len || res < 1 || (size_t) res != len || (msg.msg_flags & MSG_TRUNC))) {
+	logmsg("scm_recv_msg: recvmsg: %ld bytes, %ld expected, buffer %lu", (long) res, (long) len, sd_len);
+	struct cmsghdr *chdr = (res > 0) ? CMSG_FIRSTHDR(&msg) : NULL;
+	int fd_read = -1;
+	if (chdr)
+	    memcpy(&fd_read, CMSG_DATA(chdr), sizeof(int));
+	if (fd_read > -1)
+	    close(fd_read);
+	if (fd_peek > -1 && fd_peek != fd_read)
+	    close(fd_peek);
 	return -1;
     }
     if (0 < res) {

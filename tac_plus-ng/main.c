@@ -346,6 +346,7 @@ static void accept_control_final(struct context *);
 static void accept_control_common(int, struct scm_data_accept_ext *, sockaddr_union *, u_char *, size_t);
 static void accept_control_singleprocess(int, struct scm_data_accept *);
 static void accept_control_udp_singleprocess(int s, struct scm_data_udp *sd);
+static void accept_control_udp(int s, struct scm_data_udp *sd);
 static void accept_control_raw(int, struct scm_data_accept_ext *);
 static void accept_control_px(int, struct scm_data_accept_ext *);
 #if defined(WITH_SSL)
@@ -442,31 +443,36 @@ static void udp_return(int s, sockaddr_union *from, void *data, size_t len)
 }
 
 // recv() on the socket of the UDP client peer
-static ssize_t udp_recv(int s, sockaddr_union *peer, void *buf, size_t len, int flags)
+static ssize_t udp_recv(int s, sockaddr_union *peer, void *buf, size_t len)
 {
     for (;;) {
 	sockaddr_union from = { 0 };
 	socklen_t from_len = (socklen_t) sizeof(from);
 	ssize_t res;
 	do
-	    res = recvfrom(s, buf, len, flags, &from.sa, &from_len);
+	    res = recvfrom(s, buf, len, 0, &from.sa, &from_len);
 	while (res < 0 && errno == EINTR);
-	if (res < 0 || su_equal(&from, peer))
+	if (res < 0 || (su_equal(&from, peer) && (from.sa.sa_family != AF_INET6 || from.sin6.sin6_scope_id == peer->sin6.sin6_scope_id)))
 	    return res;
 	udp_return(s, &from, buf, (size_t) res);
     }
 }
 
-// Close the socket of a UDP client; the datagrams of other clients on it go back to spawnd.
-static void udp_close(struct io_context *io, int s, sockaddr_union *peer)
+// Close the socket of a UDP client. No context reads the datagrams that wait on it, also those of the client
+// (the second ClientHello after a HelloVerifyRequest): they go back to spawnd.
+static void udp_close(struct io_context *io, int s)
 {
-    sockaddr_union p = { 0 };
-    socklen_t p_len = (socklen_t) sizeof(p);
-    if (!peer && !getpeername(s, &p.sa, &p_len))
-	peer = &p;
-    if (peer) {
+    for (int i = 0; i < 64; i++) {	// a client that keeps sending does not hold the worker
 	u_char buf[SCM_UDP_DATA_MAX];
-	while (udp_recv(s, peer, buf, sizeof(buf), MSG_DONTWAIT) > -1);
+	sockaddr_union from = { 0 };
+	socklen_t from_len = (socklen_t) sizeof(from);
+	ssize_t res;
+	do
+	    res = recvfrom(s, buf, sizeof(buf), MSG_DONTWAIT, &from.sa, &from_len);
+	while (res < 0 && errno == EINTR);
+	if (res < 0)
+	    break;
+	udp_return(s, &from, buf, (size_t) res);
     }
     if (io)
 	io_close(io, s);
@@ -479,7 +485,7 @@ void update_bio(struct context *ctx)
 {
     if (ctx->rbio) {
 	char buf[8192];
-	ssize_t len = udp_recv(ctx->sock, &ctx->udp_peer, buf, sizeof(buf), 0);
+	ssize_t len = udp_recv(ctx->sock, &ctx->udp_peer, buf, sizeof(buf));
 	if (len > 0)
 	    BIO_write(ctx->rbio, buf, len);
     }
@@ -514,8 +520,9 @@ static str_t msgid_ ## A = { .txt = B, .len = sizeof(B) - 1 }
 	struct linger linger = {.l_onoff = 1 };;
 	setsockopt(ctx->sock, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger));
     }
+    int udp_sock = -1;		// closed after SCM_DONE: spawnd then has room for the datagrams that go back
     if (ctx->udp)
-	udp_close(ctx->io, ctx->sock, &ctx->udp_peer);
+	udp_sock = ctx->sock;
     else
 	io_close(ctx->io, ctx->sock);
     ctx->sock = -1;
@@ -548,6 +555,8 @@ static str_t msgid_ ## A = { .txt = B, .len = sizeof(B) - 1 }
 
     users_dec();
     context_lru_remove(ctx);
+    if (udp_sock > -1)
+	udp_close(ctx->io, udp_sock);
     mem_destroy(ctx->mem);
 
     if (common_data.debug & DEBUG_TACTRACE_FLAG)
@@ -659,10 +668,7 @@ static void accept_control_singleprocess(int s, struct scm_data_accept *sd)
 
 static void accept_control_udp_singleprocess(int s, struct scm_data_udp *sd)
 {
-    struct scm_data_accept_ext sd_ext = {.sd_udp = *sd };
-    set_sd_realm(-1, &sd_ext);
-    users_inc();
-    accept_control_common(s, &sd_ext, NULL, sd->data, sd->data_len);
+    accept_control_udp(s, sd);
 }
 
 static void accept_control_raw(int s, struct scm_data_accept_ext *sd)
@@ -1936,9 +1942,13 @@ ssize_t recv_inject(struct context *ctx, void *buf, size_t len, int flags, enum 
     ssize_t res = -1;
     errno = 0;
 
+    if (ctx->inject_buf && !len) {
+	*status = io_status_ok;	// a RADIUS packet of only a header: no more to read
+	return 0;
+    }
     if (ctx->inject_buf) {
 	if (!ctx->inject_len) {
-	    res = udp_recv(ctx->sock, &ctx->udp_peer, ctx->inject_buf, INJECT_BUF_SIZE, 0);
+	    res = udp_recv(ctx->sock, &ctx->udp_peer, ctx->inject_buf, INJECT_BUF_SIZE);
 	    if (res > -1)
 		ctx->inject_len = res;
 	}
@@ -2062,7 +2072,8 @@ struct dtls_hello {
 static int dtls_hello_parse(const u_char *data, size_t len, struct dtls_hello *hello)
 {
     const u_char *h = data + DTLS1_RT_HEADER_LENGTH;
-    if (len < DTLS1_RT_HEADER_LENGTH + DTLS1_HM_HEADER_LENGTH || data[0] != SSL3_RT_HANDSHAKE || data[3] || data[4] || h[0] != SSL3_MT_CLIENT_HELLO)
+    if (len < DTLS1_RT_HEADER_LENGTH + DTLS1_HM_HEADER_LENGTH || data[0] != SSL3_RT_HANDSHAKE || data[1] != 0xfe || data[3] || data[4]
+	|| h[0] != SSL3_MT_CLIENT_HELLO)
 	return 0;
     size_t record_len = ((size_t) data[11] << 8) | data[12];
     size_t msg_len = ((size_t) h[1] << 16) | ((size_t) h[2] << 8) | h[3];
@@ -2082,11 +2093,19 @@ static int dtls_hello_parse(const u_char *data, size_t len, struct dtls_hello *h
     hello->cookie = p + 1;
     hello->cookie_len = *p;
     p += 1 + *p;
-    if (p + 2 > end || p + 2 + ((p[0] << 8) | p[1]) > end)	// cipher suites
+    if (p + 2 > end || ((p[0] << 8) | p[1]) < 2 || p + 2 + ((p[0] << 8) | p[1]) > end)	// cipher suites
 	return 0;
     p += 2 + ((p[0] << 8) | p[1]);
-    if (p >= end || p + 1 + *p > end)	// compression methods
+    if (p >= end || !*p || p + 1 + *p > end)	// compression methods
 	return 0;
+    p += 1 + *p;
+    if (p == end)		// no extensions
+	return 1;
+    if (p + 2 > end || p + 2 + ((p[0] << 8) | p[1]) != end)
+	return 0;
+    for (p += 2; p < end; p += 4 + ((p[2] << 8) | p[3]))
+	if (p + 4 > end || p + 4 + ((p[2] << 8) | p[3]) > end)
+	    return 0;
     return 1;
 }
 
@@ -2529,6 +2548,59 @@ static int udp_is_dtls(struct scm_data_udp *sd __attribute__((unused)), tac_real
 #endif
 }
 
+// The realm that accept_control_common() takes for the client of the UDP socket s: that of the device, with its target-realm.
+static tac_realm *udp_realm(int s, struct scm_data_accept_ext *sd_ext)
+{
+    tac_realm *r = set_sd_realm(s, sd_ext);
+    sockaddr_union peer = { 0 };
+    socklen_t peer_len = (socklen_t) sizeof(peer);
+    radixtree_t *rxt = lookup_hosttree(r);
+    if (!rxt || getpeername(s, &peer.sa, &peer_len))
+	return r;
+    struct in6_addr addr;
+    su_convert(&peer, AF_INET);
+    su_ptoh(&peer, &addr);
+    check_aggregate(r, &addr, S_device);
+    tac_host *h = radix_lookup(rxt, &addr, NULL);
+    if (h) {
+	complete_host(h);
+	if (h->target_realm)
+	    r = h->target_realm;
+    }
+    return r;
+}
+
+// The first datagram of a new UDP client: a RADIUS packet, or a DTLS ClientHello with a valid cookie, makes a context.
+static void accept_control_udp(int s, struct scm_data_udp *sd)
+{
+    struct scm_data_accept_ext sd_ext = {.sd_udp = *sd };
+    if (s > -1 && rad_dict_initialized()) {
+	tac_realm *r = udp_realm(s, &sd_ext);
+	size_t len = (size_t) sd->data_len;
+	int plain = len >= RADIUS_HDR_SIZE && len == ntohs(((rad_pak_hdr *) sd->data)->length) && udp_takes_plain(sd, r);
+	int dtls = !plain && udp_is_dtls(sd, r);
+#if defined(WITH_SSL) && !defined(OPENSSL_IS_BORINGSSL)
+	if (dtls)
+	    dtls = dtls_hello_check(s, sd->data, len);
+#elif defined(WITH_SSL)
+	// no DTLSv1_listen(), so no cookie: only a ClientHello in a record of epoch 0 (also a fragment)
+	if (dtls)
+	    dtls = len > DTLS1_RT_HEADER_LENGTH && sd->data[0] == SSL3_RT_HANDSHAKE && sd->data[1] == 0xfe && !sd->data[3] && !sd->data[4]
+		&& sd->data[DTLS1_RT_HEADER_LENGTH] == SSL3_MT_CLIENT_HELLO;
+#endif
+	if (plain || dtls) {
+	    users_inc();
+	    accept_control_common(s, &sd_ext, NULL, sd->data, len);
+	    return;
+	}
+    }
+    // not users_inc(): at "last-recently-used limit" it evicts a context
+    users_done();
+    // Dropped: later datagrams of this source must not go to a socket nobody reads.
+    if (s > -1)
+	udp_close(NULL, s);
+}
+
 static void accept_control(struct context *ctx, int cur)
 {
     int s = -1;
@@ -2561,27 +2633,7 @@ static void accept_control(struct context *ctx, int cur)
 	cleanup_spawnd(ctx, cur);
 	return;
     case SCM_UDPDATA:
-	if (rad_dict_initialized()) {
-	    rad_pak_hdr *hdr = (rad_pak_hdr *) (&u.sd_udp.data);
-	    sd_ext.sd_udp = u.sd_udp;
-	    set_sd_realm(s, &sd_ext);
-	    int plain = u.sd_udp.data_len == ntohs(hdr->length) && udp_takes_plain(&u.sd_udp, sd_ext.realm);
-	    int dtls = !plain && udp_is_dtls(&u.sd_udp, sd_ext.realm);
-#if defined(WITH_SSL) && !defined(OPENSSL_IS_BORINGSSL)
-	    if (dtls)
-		dtls = dtls_hello_check(s, u.sd_udp.data, (size_t) u.sd_udp.data_len);
-#endif
-	    if (plain || dtls) {
-		users_inc();
-		accept_control_common(s, &sd_ext, NULL, u.sd_udp.data, u.sd_udp.data_len);
-		return;
-	    }
-	}
-	// Dropped: later datagrams of this source must not go to a socket nobody reads.
-	if (s > -1)
-	    udp_close(NULL, s, NULL);
-	// not users_inc(): at "last-recently-used limit" it evicts a context
-	users_done();
+	accept_control_udp(s, &u.sd_udp);
 	return;
     case SCM_ACCEPT:
 	sd_ext.sd = u.sd;

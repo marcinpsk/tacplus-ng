@@ -699,6 +699,28 @@ def dtls_hvr_cookie(record):
     return record[28:28 + record[27]]
 
 
+AUTO_REALM = """
+	realm auto {
+		tls auto-detect = yes
+		device plainnas {
+			address = 127.0.0.10
+			radius.key = plainsecret
+		}
+		user alice {
+			password login = clear alicepw
+			password pap = login
+		}
+		ruleset {
+			rule { script { permit } }
+		}
+	}
+	device redirected {
+		address = 127.0.0.10
+		target-realm = auto
+	}
+"""
+
+
 class DtlsCookie:
     """A new DTLS client starts with a cookie exchange: a forged source address gets one small reply and leaves no state."""
 
@@ -798,6 +820,71 @@ class RadiusOverDtls(DtlsCookie, TlsTestCase):
             self.assertTrue(out, "no reply to the ClientHello with the cookie")
             self.assertEqual(out[0][13], 2, "no ServerHello for the ClientHello with the cookie")
 
+    def assertServerHelloAfterTheCookie(self, d, between):
+        """The first ClientHello gets the cookie; after between(), the ClientHello with it gets the ServerHello."""
+        hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], self.VERSION)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect((d.address, d.ports["dtls"]))
+            (hvr,) = self.replies(hello, s, wait=0.1)
+            between()
+            out = self.replies(dtls_with_cookie(hello, dtls_hvr_cookie(hvr)), s)
+        self.assertTrue(out, "no reply to the ClientHello with the cookie")
+        self.assertEqual(out[0][13], 2, "no ServerHello for the ClientHello with the cookie")
+
+    @unittest.skipUnless(LINUX, "workers through /proc")
+    def test_cookie_after_a_new_worker(self):
+        """spawnd starts a worker for the first ClientHello: the new worker must not keep a copy of the client socket.
+
+        The socket was not close-on-exec, so the new worker had an unread copy, connected to the client, which took
+        the ClientHello with the cookie.
+        """
+        d = self.start_daemon(self.CONFIG, listen=self.LISTEN, udp=self.UDP,
+                              spawnd="\tspawn { instances min = 1 instances max = 2 users min = 1 }\n")
+        self.assertEqual(len(d.workers()), 1)
+        c = self.connect(daemon=d)          # the only worker reaches "users min"
+        c.pap("alice", "alicepw")
+        # an idle worker above "instances min" ends soon: look at once
+        self.assertServerHelloAfterTheCookie(d, lambda: self.assertEqual(len(d.workers()), 2))
+
+    def test_cookie_after_a_reload(self):
+        """The image of spawnd after a SIGHUP keeps the secret: the cookie of the image before stays valid.
+
+        A new secret gave a second HelloVerifyRequest, and the next ClientHello of the client then has
+        message_seq 2, which DTLSv1_listen() refuses.
+        """
+        d = self.start_daemon(self.CONFIG, listen=self.LISTEN, udp=self.UDP, check=False)     # the old workers end
+        self.assertServerHelloAfterTheCookie(d, d.reload)
+
+    @needs_loopback_net
+    def test_plain_radius_of_a_device_with_auto_detection_in_its_target_realm(self):
+        """The check of the first datagram takes the realm of the device ("target-realm"), as the context does."""
+        d = self.start_daemon(self.CONFIG + AUTO_REALM, listen=self.LISTEN, udp=self.UDP)
+        c = self.radius("plainsecret", daemon=d, listener="dtls", source="127.0.0.10", timeout=2.0)
+        self.assertEqual(c.access_request("alice", "alicepw", message_authenticator=True).code_name, "Access-Accept")
+
+    @unittest.skipUnless(LINUX, "the user count of spawnd from its process title")
+    def test_plain_listener_answers_no_client_hello(self):
+        """A UDP listener without DTLS and without auto-detection sends no HelloVerifyRequest and makes no context."""
+        d = self.start_daemon(self.CONFIG, udp=True)
+        hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], self.VERSION)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect((d.address, d.udp_port))
+            s.send(hello)
+            self.assertEqual(select.select([s], [], [], 1.5)[0], [], "a reply to the ClientHello")
+        self.assertEqual(d.users(), 0, "users of spawnd")
+
+    def test_malformed_hello_gets_nothing(self):
+        """A ClientHello without cipher suites, or with a broken extension block, gets no HelloVerifyRequest."""
+        hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], self.VERSION)
+        body = hello[25:25 + int.from_bytes(hello[14:17], "big")]
+        p = 2 + 32
+        p += 1 + body[p]
+        p += 1 + body[p]        # the cipher suites follow
+        no_ciphers = body[:p] + bytes(2) + body[p + 2 + int.from_bytes(body[p:p + 2], "big"):]
+        for name, b in (("no cipher suites", no_ciphers), ("an extension block one byte short", body[:-1])):
+            with self.subTest(name):
+                self.assertEqual([len(r) for r in self.replies(dtls_hello_record(hello, b), wait=0.5)], [])
+
     @unittest.skipUnless(LINUX, "the user count of spawnd from its process title")
     def test_fragment_of_a_hello_gets_nothing(self):
         """DTLSv1_listen() takes no fragment: the first fragment of a ClientHello gets no reply and no context."""
@@ -871,6 +958,7 @@ class RadiusOverDtlsAnyVersion(RadiusOverDtls):
     """
 
     VERSION = "-dtls"
+    test_hello_that_offers_dtls13_gets_a_hello_verify_request = None   # this ClientHello offers DTLS 1.3 already
 
     @classmethod
     def setUpClass(cls):
@@ -914,6 +1002,7 @@ class RadiusDtlsRealmAutoDetect(RadiusDtlsAutoDetect):
 
     LISTEN = {"dtls": "protocol = UDP"}
     BODY = RadiusOverDtls.BODY + "\ttls auto-detect = yes\n"
+    test_plain_listener_answers_no_client_hello = None     # the realm takes DTLS on each UDP listener
 
 
 class RadiusDtlsListenerRealmAutoDetect(RadiusDtlsAutoDetect):
@@ -921,6 +1010,7 @@ class RadiusDtlsListenerRealmAutoDetect(RadiusDtlsAutoDetect):
 
     LISTEN = {"dtls": "protocol = UDP tls = yes"}
     BODY = RadiusOverDtls.BODY + "\ttls auto-detect = yes\n"
+    test_plain_listener_answers_no_client_hello = None     # the realm takes DTLS on each UDP listener
 
 
 class RadiusDtlsRealmAutoDetectOff(RadiusOverDtls):
