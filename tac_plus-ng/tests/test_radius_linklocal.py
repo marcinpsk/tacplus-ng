@@ -131,7 +131,7 @@ class LinkLocal(DaemonTestCase):
         self.access_request(self.client(DEVICES[0], 0), DEVICES[0], port)
 
     def test_same_address_and_port_on_two_interfaces(self):
-        port = free_udp_port("::")
+        port = free_udp_port("::1")
         self.start_daemon(POLICY, spawnd="\tlisten { address = :: port = %d protocol = UDP }\n" % port)
         first = self.client(DEVICES[0], 0)
         second = self.client(DEVICES[1], first.getsockname()[1])
