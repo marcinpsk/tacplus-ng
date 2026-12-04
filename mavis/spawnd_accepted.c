@@ -459,7 +459,7 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur)
 	    spawnd_cleanup_internal(c->server, c->server->fn);
 	}
 	// no worker can take a new client now; the client sends again
-	if (common_data.users_cur >= common_data.users_max_total) {
+	if (spawnd_data.listeners_inactive || common_data.users_cur >= common_data.users_max_total) {
 	    DebugOut(DEBUG_NET);
 	    return;
 	}

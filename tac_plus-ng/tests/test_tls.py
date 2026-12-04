@@ -1145,7 +1145,8 @@ class RadiusOverDtls(TlsTestCase):
 
         It took the realm of the listener, without auto-detection, and dropped the plain request.
         """
-        d = self.start_daemon(self.BODY % self.paths + self.AUTO_REALM, listen=self.LISTEN)
+        d = self.start_daemon(self.BODY % self.paths + self.AUTO_REALM,
+                              listen={"dtls": "protocol = UDP tls = yes"})
         c = self.radius("plainsecret", daemon=d, listener="dtls", source="127.0.0.10", timeout=2.0)
         self.assertEqual(c.access_request("alice", "alicepw", message_authenticator=True).code_name, "Access-Accept")
 

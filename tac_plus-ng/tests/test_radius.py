@@ -429,6 +429,19 @@ class UdpListener(DaemonTestCase):
         with d.connect(timeout=5.0) as t:
             self.assertTrue(t.pap("alice", "alicepw").ok)
 
+    @unittest.skipUnless(LINUX, "workers through /proc")
+    def test_retiring_tcp_worker_keeps_new_udp_clients_out(self):
+        """The active TCP client retains its slot after the worker retires."""
+        d = self.start_daemon("\tretire limit = 1\n" + POLICY, udp=True, check=False,
+                              spawnd="\tspawn { instances min = 1 instances max = 1 users max = 1 }\n")
+        held = self.connect(daemon=d)
+        self.assertTrue(held.pap("alice", "alicepw").ok)
+        select.select([], [], [], 1.5)  # spawnd reads SCM_DYING
+        c = self.radius(SECRET, daemon=d, source=NAS, timeout=1.0)
+        with self.assertRaises(TimeoutError):
+            c.access_request("alice", "alicepw", message_authenticator=True)
+        self.assertTrue(held.pap("alice", "alicepw").ok)
+
     @unittest.skipUnless(LINUX and shutil.which("ss"), "the backlog of a listener from ss (Linux)")
     def test_listener_gets_its_backlog_back_after_the_user_limit(self):
         """At the user limit, a TCP listener gets its "overload backlog"; "overload = close" kept it after the limit."""
