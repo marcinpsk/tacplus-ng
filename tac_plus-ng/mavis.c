@@ -350,8 +350,8 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 
 	tac_user *u = lookup_user(session);
 
-	if (u)
-	    r = u->realm;
+	// a static user answers in its realm; a MAVIS user belongs to the realm of the module that answered
+	r = (u && !u->dynamic) ? u->realm : lookup_mavis_realm(r);
 
 	if ((r->mavis_userdb == TRISTATE_YES) && (!u || u->dynamic)) {
 	    char *verdict = av_get(avc, AV_A_VERDICT);
@@ -376,10 +376,11 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 				free_user(u);
 				report(session, LOG_DEBUG, DEBUG_AUTHEN_FLAG, "Not in emergency mode, ignoring user %s", uf->name.txt);
 				return;
-			    } else {
-				RB_delete(rf->usertable, rbn);
-				break;
 			    }
+			    // the cached users of the realms above r stay for their own modules
+			    if (rf == r)
+				RB_delete(rf->usertable, rbn);
+			    break;
 			}
 		    }
 

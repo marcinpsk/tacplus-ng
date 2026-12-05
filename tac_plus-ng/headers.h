@@ -953,6 +953,7 @@ void mavis_dacl_lookup(tac_session *, void (*)(tac_session *), const char *const
 void mavis_ctx_lookup(struct context *, void (*)(struct context *), const char *const);
 tac_user *lookup_user(tac_session *);
 mavis_ctx *lookup_mcx(tac_realm *);
+tac_realm *lookup_mavis_realm(tac_realm *);
 tac_realm *lookup_realm(char *, tac_realm *);
 radixtree_t *lookup_hosttree(tac_realm *);
 tac_rewrite *lookup_rewrite(char *name, tac_realm *r);

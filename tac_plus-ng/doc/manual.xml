@@ -2355,11 +2355,17 @@ backend backendtacplus
             </row>
             <row>
               <entry>user</entry>
-              <entry>if not found in current realm</entry>
+              <entry>if not found in current realm (a static user); a cached MAVIS user only in the realm of its module, see below</entry>
             </row>
           </tbody>
         </tgroup>
       </informaltable>
+      <para>A realm without a <literal>mavis module</literal> uses the module of the nearest parent realm that has one.
+        A user that this module returns (a cached MAVIS user) stays in the realm of the module.
+        The daemon finds this user only for sessions in realms that use this module.
+        A child realm with its own module asks its own module and keeps its own cached users, also if a parent realm has a cached user with the same name.
+        The answer of the module of a child realm does not change the cached users of the parent realms.
+        Static users (<literal>user</literal> declarations in the configuration) are found by name in the current realm, then in each parent realm.</para>
     </section>
     <section>
       <title>Railroad Diagrams</title>

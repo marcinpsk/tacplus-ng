@@ -384,6 +384,135 @@ class Cache(DaemonTestCase):
         self.assertEqual([e["type"] for e in self.login_then_authorize(config.BASE)], ["INFO"])
 
 
+class Stub2(Stub):
+    """The stub of a second module of the same daemon, with its own scenario and journal."""
+
+    def __init__(self, daemon):
+        self.state_path = os.path.join(daemon.tmp, "stub2.json")
+        self.log_path = os.path.join(daemon.tmp, "stub2.log")
+
+    @staticmethod
+    def module(childs=None, script="", setenv=None):
+        files = {"TACTEST_STUB_STATE": '"$tmp/stub2.json"', "TACTEST_STUB_LOG": '"$tmp/stub2.log"'}
+        return Stub.module(childs, script, dict(files, **(setenv or {})))
+
+
+SHELL_PROFILES = """
+	profile shell1 {
+		script { if (service == shell) { set priv-lvl = 1 permit } }
+	}
+	profile shell15 {
+		script { if (service == shell) { set priv-lvl = 15 permit } }
+	}
+"""
+
+
+class CachedUserRealm(DaemonTestCase):
+    """A cached MAVIS user is valid only in the realm of the module that answers (lookup_mcx() of the session realm).
+
+    The parent realm has module A and caches its users. Realm "lab" has
+    module B, and the group "admins" exists only in "lab". Before, a session
+    in "lab" took the cached user of the parent, and a new answer of B was
+    parsed in the parent and replaced the cached user of the parent.
+    """
+
+    CONFIG = None
+    LISTEN = {"lab": "realm = lab"}
+
+    def policy(self, extra=""):
+        return ("\tmavis cache timeout = 120\n" + extra + Stub.module(childs=(1, 1)) + BACKEND + SHELL_PROFILES + """
+	group staff { }
+	ruleset {
+		rule { script { if (member == staff) { profile = shell1 permit } deny } }
+	}
+	realm lab {
+""" + Stub2.module(childs=(1, 1)) + BACKEND + """
+		group admins { }
+		ruleset {
+			rule { script { if (member == admins) { profile = shell15 permit } deny } }
+		}
+	}
+""")
+
+    def start(self, body, listen=None):
+        d = self.start_daemon(body, listen=listen or self.LISTEN)
+        stub, stub2 = Stub(d), Stub2(d)
+        stub.set(users={"alice": {"password": "apw", "member": ["staff"]}})
+        stub2.set(users={"alice": {"password": "bpw", "member": ["admins"]}})
+        return d, stub, stub2
+
+    def shell(self, d, listener=None):
+        with d.connect(listener=listener) as c:
+            r = c.author("alice", ["service=shell", "cmd="])
+        return r.status_name, r.args
+
+    def assert_parent_cache_unchanged(self, d, stub):
+        before = stub.count()
+        self.assertEqual(self.shell(d), ("PASS_ADD", ["priv-lvl=1"]))
+        self.assertEqual(stub.requests()[before:], [])
+
+    def test_child_module_answers_for_its_realm(self):
+        d, stub, stub2 = self.start(self.policy())
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
+        with d.connect(listener="lab") as c:
+            self.assertEqual(c.pap("alice", "apw").status_name, "FAIL", "the password of module A logs in to lab")
+        with d.connect(listener="lab") as c:
+            self.assertEqual(c.pap("alice", "bpw").status_name, "PASS")
+        self.assertEqual(self.shell(d, "lab"), ("PASS_ADD", ["priv-lvl=15"]))
+        # the answer of B is cached in lab
+        self.assertEqual([e["type"] for e in stub2.requests()], ["AUTH", "AUTH"])
+        self.assert_parent_cache_unchanged(d, stub)
+
+    def test_group_of_the_child_realm_in_a_fresh_answer(self):
+        """With "mavis noauthcache" B answers each login; the answer was parsed in the parent, without the group admins."""
+        d, stub, stub2 = self.start(self.policy("\tmavis noauthcache\n"))
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
+        with d.connect(listener="lab") as c:
+            self.assertEqual(c.pap("alice", "bpw").status_name, "PASS")
+        self.assertEqual(self.shell(d, "lab"), ("PASS_ADD", ["priv-lvl=15"]))
+        self.assert_parent_cache_unchanged(d, stub)
+
+    def test_static_user_of_the_parent_in_a_child_realm_with_a_module(self):
+        body = self.policy().replace("{ profile = shell15 permit } deny", "{ profile = shell15 permit } if (user == admin) permit deny") + """
+	user admin {
+		password pap = clear adminpw
+	}
+"""
+        self.assertIn("if (user == admin)", body)
+        d, stub, stub2 = self.start(body)
+        with d.connect(listener="lab") as c:
+            self.assertEqual(c.pap("admin", "adminpw").status_name, "PASS")
+        self.assertEqual(stub2.requests(type="AUTH"), [])
+
+    def test_realm_without_a_module_shares_the_cache_of_the_parent(self):
+        """One query of module A for logins through the parent and through a child without a module, in both orders."""
+        body = "\tmavis cache timeout = 120\n" + Stub.module(childs=(1, 1)) + BACKEND + PERMIT + "\trealm dev {\n\t}\n"
+        for order in ((None, "dev"), ("dev", None)):
+            with self.subTest(order=order):
+                d = self.start_daemon(body, listen={"dev": "realm = dev"})
+                stub = Stub(d)
+                stub.set(users={"alice": {"password": "apw"}})
+                for listener in order:
+                    with d.connect(listener=listener) as c:
+                        self.assertEqual(c.pap("alice", "apw").status_name, "PASS", listener)
+                self.assertEqual([e["type"] for e in stub.requests()], ["AUTH"])
+
+    def test_realm_without_a_module_under_a_child_with_a_module(self):
+        """Realm "leaf" (no module) is in "lab": module B answers, and its answer is cached in lab."""
+        body = self.policy().replace("\t\truleset {\n\t\t\trule", "\t\trealm leaf {\n\t\t}\n\t\truleset {\n\t\t\trule", 1)
+        self.assertIn("realm leaf", body)
+        d, stub, stub2 = self.start(body, {"lab": "realm = lab", "leaf": "realm = leaf"})
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
+        with d.connect(listener="leaf") as c:
+            self.assertEqual(c.pap("alice", "bpw").status_name, "PASS")
+        self.assertEqual(self.shell(d, "lab"), ("PASS_ADD", ["priv-lvl=15"]))
+        self.assertEqual([e["type"] for e in stub2.requests()], ["AUTH"])
+        self.assert_parent_cache_unchanged(d, stub)
+
+
 class EnableAfterCacheExpiry(DaemonTestCase):
     """The cached user expires between GETPASS and the enable password, and lookup_user() frees it.
 

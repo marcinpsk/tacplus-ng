@@ -816,6 +816,7 @@ tac_user *lookup_user(tac_session *session)
     if (!session->username.len)
 	return NULL;
     tac_user user = {.name = session->username };
+    tac_realm *mavis_realm = lookup_mavis_realm(session->ctx->realm);
     for (tac_realm * r = session->ctx->realm; r && !res; r = r->parent) {
 	if (r->usertable)
 	    res = RB_lookup(r->usertable, &user);
@@ -828,6 +829,9 @@ tac_user *lookup_user(tac_session *session)
 	    RB_search_and_delete(r->usertable, res);
 	    res = NULL;
 	}
+	// a cached MAVIS user is valid only in the realm of the module that answered it
+	if (res && res->dynamic && r != mavis_realm)
+	    res = NULL;
     }
     return res;
 }
@@ -6596,12 +6600,19 @@ static tac_group *lookup_group(char *name, tac_realm *r)
     return res;
 }
 
-mavis_ctx *lookup_mcx(tac_realm *r)
+// the realm of the MAVIS module that answers for realm r; it holds the cached MAVIS users of r
+tac_realm *lookup_mavis_realm(tac_realm *r)
 {
     for (; r; r = r->parent)
 	if (r->mcx)
-	    return r->mcx;
+	    return r;
     return NULL;
+}
+
+mavis_ctx *lookup_mcx(tac_realm *r)
+{
+    r = lookup_mavis_realm(r);
+    return r ? r->mcx : NULL;
 }
 
 /* add name to tree, return id (globally unique) */
