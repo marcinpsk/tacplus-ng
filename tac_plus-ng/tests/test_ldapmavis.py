@@ -1434,7 +1434,9 @@ class LdapMt(LdapTests, DaemonTestCase):
                 self.addCleanup(proxy.close)
                 module = self.module(proxy.url, setenv({"LDAP_USER": READER, "LDAP_PASSWD": "readerpw",
                                                         "LDAP_TIMEOUT": str(timeout)}))
-                d = self.start_daemon(POLICY.substitute(module=module, staff=STAFF, base=BASE, last=WIDE - 1))
+                d = self.start_daemon(POLICY.substitute(module=module, staff=STAFF, base=BASE, last=WIDE - 1,
+                                                        comma_group=slapd_arg(COMMA_GROUP),
+                                                        blocked_group=slapd_arg(BLOCKED_GROUP)))
                 with d.connect(timeout=30.0) as c:
                     r = c.ascii_login("late", "latepw")
                 self.assertEqual((r.status_name, r.server_msg), ("PASS", "l3\n"), r)
