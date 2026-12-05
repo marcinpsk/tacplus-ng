@@ -553,6 +553,60 @@ class CachedUserRealm(DaemonTestCase):
         with d.connect(listener="lab") as c:
             self.assertEqual(c.pap("alice", "bpw").status_name, "PASS")
 
+    def test_answer_through_a_realm_without_the_cache_replaces_the_cached_user(self):
+        """"dev" has another cache timeout, so it does not share the cache; a fresh answer must still end the older entry."""
+        d, stub = self.dev("\tmavis cache timeout = 120\n" + BACKEND, "\t\tmavis cache timeout = 60\n")
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
+        stub.set(users={"alice": {"password": "new"}})
+        with d.connect(listener="dev") as c:
+            self.assertEqual(c.pap("alice", "new").status_name, "PASS")
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "apw").status_name, "FAIL", "the parent took the old password from its cache")
+
+    def test_challenge_in_a_realm_without_a_module(self):
+        """Only "dev" has "login backend = mavis chalresp"; the cached password of the parent skipped the challenge."""
+        d, stub = self.dev("\tmavis cache timeout = 120\n" + BACKEND, "\t\tlogin backend = mavis chalresp\n",
+                           users={"alice": {"password": "apw", "challenge": "otp 1"}})
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "apw").status_name, "PASS")
+        with d.connect(listener="dev") as c:
+            r = c.ascii_login("alice", "apw")
+        self.assertEqual(r.status_name, "PASS", r)
+        self.assertEqual(stub.count(type="CHAL"), 1)
+
+    @unittest.skipUnless("openssl" in features(), "type 6 needs a build with OpenSSL")
+    def test_type6_key_of_a_realm_without_a_module(self):
+        """The answer of the module is parsed with the type6-key of "dev", not with the key of the parent."""
+        d, stub = self.dev("\tmavis cache timeout = 120\n\ttype6-key = other\n" + BACKEND, "\t\ttype6-key = demo\n",
+                           users={"alice": {"password": "apw", "profile": "{ enable 15 = 6 '%s' }" % ENABLEPW_6}})
+        with d.connect(listener="dev") as c:
+            self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
+        with d.connect(listener="dev") as c:
+            self.assertEqual(c.enable("enablepw", user="alice").status_name, "PASS")
+
+    def test_user_filter_of_the_parent(self):
+        """Only "dev" lets alice through; its answer must not go into the cache of the parent, which filters alice out."""
+        top = "\tmavis cache timeout = 120\n\tacl no_alice { if (user == alice) deny permit }\n\tmavis user filter = no_alice\n" + BACKEND
+        d, stub = self.dev(top, "\t\tacl any_user { permit }\n\t\tmavis user filter = any_user\n")
+        with d.connect(listener="dev") as c:
+            self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "apw").status_name, "FAIL", "the parent took alice from the cache")
+
+    def test_cached_fallback_user_of_the_parent_does_not_start_the_emergency_mode_of_the_child(self):
+        d = self.start_daemon(self.policy(), listen=self.LISTEN, debug=1 << 2)
+        stub, stub2 = Stub(d), Stub2(d)
+        stub.set(users={"alice": {"password": "apw", "profile": "{ fallback-only }"}})
+        stub2.set(users={"alice": {"password": "bpw"}}, result={"alice": "ERROR"})
+        with d.connect() as c:
+            c.pap("alice", "apw")
+        with d.connect(listener="lab") as c:
+            # the backend error of B, not the emergency mode (FAIL)
+            self.assertEqual(c.pap("alice", "bpw").status_name, "ERROR")
+        self.assertEqual(stub2.count(type="AUTH"), 1)
+        self.assertNotIn("Entering emergency mode", startup_messages(d))
+
     def test_realm_without_a_module_under_a_child_with_a_module(self):
         """Realm "leaf" (no module) is in "lab": module B answers, and its answer is cached in lab."""
         body = self.policy().replace("\t\truleset {\n\t\t\trule", "\t\trealm leaf {\n\t\t}\n\t\truleset {\n\t\t\trule", 1)

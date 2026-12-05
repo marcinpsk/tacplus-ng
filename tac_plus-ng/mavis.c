@@ -321,6 +321,8 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 {
     char *t, *result = NULL;
     tac_realm *r = session->ctx->realm;
+    tac_realm *mr = lookup_mavis_realm(r);	// the realm of the module that answered
+    int shared = mavis_cache_shared(r, mr);
 
     session->mavisauth_res = S_unknown;
 
@@ -351,8 +353,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 	tac_user *u = lookup_user(session);
 
 	// a static user answers in its realm; a MAVIS user is cached in the realm of the module, if the session realm shares that cache
-	tac_realm *mr = lookup_mavis_realm(r);
-	int cache = mavis_cache_shared(r, mr) && mr->caching_period;
+	int cache = shared && mr->caching_period;
 	if (u && !u->dynamic)
 	    r = u->realm;
 	else if (cache)
@@ -377,8 +378,8 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 		    if (!rbn)
 			continue;
 		    tac_user *uf = RB_payload(rbn, tac_user *);
-		    // a cached user of another realm stays for the module of that realm
-		    if (uf->dynamic && !(cache && rf == r))
+		    // a cached user of another module stays; an older answer of this module ends
+		    if (uf->dynamic && rf != mr)
 			continue;
 		    if (uf->fallback_only) {
 			free_user(u);
@@ -526,7 +527,8 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 		rb_node_t *rbn = RB_search(r->usertable, &u);
 		if (rbn) {
 		    tac_user *uf = RB_payload(rbn, tac_user *);
-		    if (uf->fallback_only) {
+		    // a cached user that lookup_user() does not give to this session does not count
+		    if (uf->fallback_only && (!uf->dynamic || (r == mr && shared))) {
 			report(session, LOG_DEBUG, DEBUG_AUTHEN_FLAG, "Entering emergency mode");
 			session->mavisauth_res = S_unknown;
 			av_set(avc, AV_A_USER_RESPONSE, NULL);
