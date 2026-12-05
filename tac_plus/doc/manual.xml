@@ -3976,6 +3976,7 @@ aaa authorization commands 15 cmdlist</screen>
               </entry>
               <entry>
                 <para>Permit password changes via this backend.</para>
+                <para>If unset, the backend refuses a password change. The user gets the message <literal>Password change is not supported.</literal> With <literal>FLAG_AUTHORIZE_ONLY</literal>, the backend does its account checks and then gives the password change to the next module. It also does this for a user that <literal>LDAP_FILTER_CHPW</literal> does not find.</para>
                 <para>Default: unset</para>
               </entry>
             </row>
