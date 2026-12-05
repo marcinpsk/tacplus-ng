@@ -81,7 +81,6 @@ struct spawnd_data {
     struct spawnd_context **listener_arr;
     struct spawnd_context **server_arr;
     int retry_delay;
-    int bind_failures;
     int config_read;		// a worker has read the configuration since the start or the reload
     int keepcnt;
     int keepidle;
@@ -142,6 +141,7 @@ void spawnd_add_child(void);
 void spawnd_del_child(int);
 void spawnd_accepted(struct spawnd_context *, int);
 void spawnd_bind_listener(struct spawnd_context *, int);
+void spawnd_exit_if_unbound(void);
 char **spawnd_keep_listeners(void);
 int spawnd_acl_check(sockaddr_union *);
 void spawnd_cleanup_internal(struct spawnd_context *, int);
