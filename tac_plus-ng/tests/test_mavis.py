@@ -585,6 +585,41 @@ class CachedUserRealm(DaemonTestCase):
         with d.connect(listener="dev") as c:
             self.assertEqual(c.enable("enablepw", user="alice").status_name, "PASS")
 
+    @unittest.skipUnless("openssl" in features(), "tacng-crypt needs a build with OpenSSL")
+    def test_tacng_key_of_a_realm_without_a_module(self):
+        # "enablepw", encrypted with the tacng-key "demo"
+        enable = r"$tacng$2$ZlhmcuG7JjrFmmhKtykNtQ37K6NOnoxs25AKhJUQUfhpFD8zvaa0VmXdf8j4I7IRMWQw5g=="
+        d, stub = self.dev("\tmavis cache timeout = 120\n\ttacng-key = other\n" + BACKEND, "\t\ttacng-key = demo\n",
+                           users={"alice": {"password": "apw", "profile": "{ enable 15 = tacng '%s' }" % enable}})
+        with d.connect(listener="dev") as c:
+            self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
+        with d.connect(listener="dev") as c:
+            self.assertEqual(c.enable("enablepw", user="alice").status_name, "PASS")
+
+    def test_password_change_requirement_through_a_realm_without_the_cache(self):
+        """The answer through "dev" (another cache timeout) says that the password must change: the parent must not keep it."""
+        d, stub = self.dev("\tmavis cache timeout = 120\n" + BACKEND, "\t\tmavis cache timeout = 60\n")
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
+        stub.set(users={"alice": {"password": "apw", "mustchange": True}})
+        with d.connect(listener="dev") as c:
+            self.assertEqual(c.pap("alice", "apw").status_name, "FAIL")
+        before = stub.count(type="AUTH")
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "apw").status_name, "FAIL", "the parent took the password from its cache")
+        self.assertEqual(stub.count(type="AUTH"), before + 1)
+
+    def test_pap_prefetch_in_a_realm_without_a_module(self):
+        """Only "dev" has "pap backend = mavis prefetch"; its INFO answer must not give the parent a PAP password."""
+        d, stub = self.dev("\tmavis cache timeout = 120\n" + BACKEND, "\t\tpap backend = mavis prefetch\n",
+                           users={"alice": {"password": "apw", "profile": "{ password pap = clear apw }"}})
+        stub.set(users={"alice": {"password": "apw", "profile": "{ password pap = clear apw }"}}, result={"alice:AUTH": "NAK"})
+        with d.connect(listener="dev") as c:
+            self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO"])
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "apw").status_name, "FAIL", "the parent took the PAP password of the INFO answer")
+
     def test_user_filter_of_the_parent(self):
         """Only "dev" lets alice through; its answer must not go into the cache of the parent, which filters alice out."""
         top = "\tmavis cache timeout = 120\n\tacl no_alice { if (user == alice) deny permit }\n\tmavis user filter = no_alice\n" + BACKEND

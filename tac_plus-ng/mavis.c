@@ -337,6 +337,11 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
     if (result && !strcmp(result, AV_V_RESULT_OK) && av_get(avc, AV_A_PASSWORD_MUSTCHANGE) && !session->passwd_changeable) {
 	if (strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_INFO)) {
 	    tac_user *u = lookup_user(session);
+	    // a session that does not share the cache: the cached user of the module
+	    if (!u && mr && mr->usertable) {
+		tac_user user = {.name = session->username };
+		u = RB_lookup(mr->usertable, &user);
+	    }
 	    // expire the cached user: its cached password must not log in without the change
 	    if (u && u->dynamic)
 		u->dynamic = 1;
