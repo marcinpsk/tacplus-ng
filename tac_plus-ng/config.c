@@ -817,6 +817,8 @@ tac_user *lookup_user(tac_session *session)
 	return NULL;
     tac_user user = {.name = session->username };
     tac_realm *mavis_realm = lookup_mavis_realm(session->ctx->realm);
+    if (!mavis_cache_shared(session->ctx->realm, mavis_realm))
+	mavis_realm = NULL;
     for (tac_realm * r = session->ctx->realm; r && !res; r = r->parent) {
 	if (r->usertable)
 	    res = RB_lookup(r->usertable, &user);
@@ -6607,6 +6609,15 @@ tac_realm *lookup_mavis_realm(tac_realm *r)
 	if (r->mcx)
 	    return r;
     return NULL;
+}
+
+// realm r shares the cached MAVIS users of realm m (the realm of its module) only with the same user settings
+int mavis_cache_shared(tac_realm *r, tac_realm *m)
+{
+#define SAME(A) ((r->A == TRISTATE_YES) == (m->A == TRISTATE_YES))
+    return m && SAME(mavis_userdb) && SAME(mavis_login) && SAME(mavis_pap) && SAME(mavis_noauthcache)
+	&& SAME(default_host->map_pap_to_login) && r->caching_period == m->caching_period;
+#undef SAME
 }
 
 mavis_ctx *lookup_mcx(tac_realm *r)

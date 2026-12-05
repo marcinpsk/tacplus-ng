@@ -350,8 +350,13 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 
 	tac_user *u = lookup_user(session);
 
-	// a static user answers in its realm; a MAVIS user belongs to the realm of the module that answered
-	r = (u && !u->dynamic) ? u->realm : lookup_mavis_realm(r);
+	// a static user answers in its realm; a MAVIS user is cached in the realm of the module, if the session realm shares that cache
+	tac_realm *mr = lookup_mavis_realm(r);
+	int cache = mavis_cache_shared(r, mr) && mr->caching_period;
+	if (u && !u->dynamic)
+	    r = u->realm;
+	else if (cache)
+	    r = mr;
 
 	if ((r->mavis_userdb == TRISTATE_YES) && (!u || u->dynamic)) {
 	    char *verdict = av_get(avc, AV_A_VERDICT);
@@ -363,28 +368,29 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 		struct sym sym = {.filename = session->username.txt,.line = 1,.flag_prohibit_include = 1 };
 
 		// a session-specific user before stays held until the end of the session
-		if (!r->caching_period)
+		if (!cache)
 		    session->user = NULL;
 
 		u = new_user(session->username.txt, S_mavis, r);
-		for (tac_realm * rf = r; rf; rf = rf->parent)
-		    if (rf->usertable) {
-			rb_node_t *rbn = RB_search(rf->usertable, u);
-			if (rbn) {
-			    tac_user *uf = RB_payload(rbn, tac_user *);
-			    if (uf->fallback_only) {
-				free_user(u);
-				report(session, LOG_DEBUG, DEBUG_AUTHEN_FLAG, "Not in emergency mode, ignoring user %s", uf->name.txt);
-				return;
-			    }
-			    // the cached users of the realms above r stay for their own modules
-			    if (rf == r)
-				RB_delete(rf->usertable, rbn);
-			    break;
-			}
+		for (tac_realm * rf = r; rf; rf = rf->parent) {
+		    rb_node_t *rbn = rf->usertable ? RB_search(rf->usertable, u) : NULL;
+		    if (!rbn)
+			continue;
+		    tac_user *uf = RB_payload(rbn, tac_user *);
+		    // a cached user of another realm stays for the module of that realm
+		    if (uf->dynamic && !(cache && rf == r))
+			continue;
+		    if (uf->fallback_only) {
+			free_user(u);
+			report(session, LOG_DEBUG, DEBUG_AUTHEN_FLAG, "Not in emergency mode, ignoring user %s", uf->name.txt);
+			return;
 		    }
+		    if (uf->dynamic)
+			RB_delete(rf->usertable, rbn);
+		    break;
+		}
 
-		u->dynamic = io_now.tv_sec + r->caching_period;
+		u->dynamic = io_now.tv_sec + (cache ? r->caching_period : 0);
 
 		// the groups last: an answer that fails in another attribute adds no group to the realm
 		if (parse_user_profile_multi(avc, &sym, u, S_ssh_key, AV_A_SSHKEY) ||
@@ -426,7 +432,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 		    default:;
 		    }
 
-		if (r->caching_period) {
+		if (cache) {
 		    if (!r->usertable)
 			r->usertable = RB_tree_new(compare_name, (void (*)(void *)) free_user);
 		    RB_insert(r->usertable, u);
@@ -439,7 +445,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 
 	if (u->dynamic) {
 	    static uint32_t serial = 1;
-	    u->dynamic = io_now.tv_sec + r->caching_period;
+	    u->dynamic = io_now.tv_sec + (cache ? r->caching_period : 0);
 	    u->serial = serial;
 	    serial += 2;
 	}

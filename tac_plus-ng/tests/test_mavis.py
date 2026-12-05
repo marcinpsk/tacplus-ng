@@ -499,6 +499,60 @@ class CachedUserRealm(DaemonTestCase):
                         self.assertEqual(c.pap("alice", "apw").status_name, "PASS", listener)
                 self.assertEqual([e["type"] for e in stub.requests()], ["AUTH"])
 
+    def dev(self, top, dev_settings, users=None):
+        """The default realm with module A and the settings top; realm "dev" without a module, with dev_settings."""
+        shell = SHELL_PROFILES + "\truleset {\n\t\trule { script { profile = shell1 permit } }\n\t}\n"
+        d = self.start_daemon(top + Stub.module(childs=(1, 1)) + shell + "\trealm dev {\n" + dev_settings + "\t}\n",
+                              listen={"dev": "realm = dev"})
+        stub = Stub(d)
+        stub.set(users=users or {"alice": {"password": "apw"}})
+        return d, stub
+
+    def test_realm_without_a_module_takes_mavis_users_that_its_parent_does_not(self):
+        """Only "dev" takes users from module A; the answer was parsed with the settings of the parent, and the worker crashed."""
+        d, stub = self.dev("\tmavis cache timeout = 120\n", BACKEND)
+        with d.connect(listener="dev") as c:
+            self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "apw").status_name, "FAIL", "the parent takes no MAVIS users")
+
+    def test_realm_without_a_module_with_mavis_noauthcache(self):
+        d, stub = self.dev("\tmavis cache timeout = 120\n" + BACKEND, "\t\tmavis noauthcache\n")
+        for _ in range(2):
+            with d.connect(listener="dev") as c:
+                self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
+        self.assertEqual([e["type"] for e in stub.requests()], ["AUTH", "AUTH"])
+
+    def test_realm_without_a_module_without_a_cache(self):
+        d, stub = self.dev("\tmavis cache timeout = 120\n" + BACKEND, "\t\tmavis cache timeout = 0\n")
+        with d.connect(listener="dev") as c:
+            self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
+            before = stub.count()
+            self.assertEqual(c.author("alice", ["service=shell", "cmd="]).status_name, "PASS_ADD")
+        self.assertEqual([e["type"] for e in stub.requests()[before:]], ["INFO"])
+        # the parent caches its own answers
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
+            before = stub.count()
+            self.assertEqual(c.author("alice", ["service=shell", "cmd="]).status_name, "PASS_ADD")
+        self.assertEqual(stub.requests()[before:], [])
+
+    def test_realm_without_a_module_with_its_own_pap_backend(self):
+        """Only "dev" sends PAP to MAVIS; a user made with the settings of the parent has no MAVIS PAP password."""
+        top = "\tmavis cache timeout = 120\n\tuser backend = mavis\n\tlogin backend = mavis\n"
+        d, stub = self.dev(top, "\t\tpap backend = mavis\n")
+        with d.connect(listener="dev") as c:
+            self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
+
+    def test_cached_fallback_user_of_the_parent_does_not_stop_the_answer_of_the_child(self):
+        d, stub, stub2 = self.start(self.policy())
+        stub.set(users={"alice": {"password": "apw", "member": ["staff"], "profile": "{ fallback-only }"}})
+        with d.connect() as c:
+            c.pap("alice", "apw")
+        self.assertEqual(stub.count(type="AUTH"), 1)
+        with d.connect(listener="lab") as c:
+            self.assertEqual(c.pap("alice", "bpw").status_name, "PASS")
+
     def test_realm_without_a_module_under_a_child_with_a_module(self):
         """Realm "leaf" (no module) is in "lab": module B answers, and its answer is cached in lab."""
         body = self.policy().replace("\t\truleset {\n\t\t\trule", "\t\trealm leaf {\n\t\t}\n\t\truleset {\n\t\t\trule", 1)

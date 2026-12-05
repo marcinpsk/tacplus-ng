@@ -2335,7 +2335,7 @@ backend backendtacplus
             </row>
             <row>
               <entry>mavis module</entry>
-              <entry>if not set and no users defined in current realm</entry>
+              <entry>if not set in current realm</entry>
             </row>
             <row>
               <entry>network</entry>
@@ -2363,6 +2363,9 @@ backend backendtacplus
       <para>A realm without a <literal>mavis module</literal> uses the module of the nearest parent realm that has one.
         A user that this module returns (a cached MAVIS user) stays in the realm of the module.
         The daemon finds this user only for sessions in realms that use this module.
+        A realm that uses the module of a parent realm shares these cached users only if its user settings are the same as in the realm of the module:
+        <literal>user backend</literal>, <literal>login backend</literal>, <literal>pap backend</literal>, <literal>mavis noauthcache</literal>, <literal>mavis cache timeout</literal> and <literal>pap password mapping</literal>.
+        If one of them is different, the realm does not keep the users of the module in a cache: each answer is for one session only.
         A child realm with its own module asks its own module and keeps its own cached users, also if a parent realm has a cached user with the same name.
         The answer of the module of a child realm does not change the cached users of the parent realms.
         Static users (<literal>user</literal> declarations in the configuration) are found by name in the current realm, then in each parent realm.</para>
