@@ -239,6 +239,13 @@ static void parse_server(struct sym *sym, int skip)
 		    conn_set_tls_cipher_suites(conn, sym->buf);
 		sym_get(sym);
 		continue;
+	    case S_ciphers:
+		sym_get(sym);
+		parse(sym, S_equal);
+		if (!skip)
+		    conn_set_tls_ciphers(conn, sym->buf);
+		sym_get(sym);
+		continue;
 	    case S_psk:
 		sym_get(sym);
 		switch (sym->code) {
@@ -489,7 +496,10 @@ int main(int argc, char *argv[])
     if (common_data.parse_only)
 	exit(0);
 
-    conn_connect(conn);
+    if (conn_connect(conn)) {
+	fprintf(stderr, "Connection setup failed\n");
+	exit(-1);
+    }
     struct aaa *aaa = aaa_new(conn);
     aaa_set_tac_authen_pap(aaa, tac_authen_pap);
     aaa_set_tac_authen_svc(aaa, tac_authen_svc);

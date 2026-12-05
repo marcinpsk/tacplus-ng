@@ -87,8 +87,19 @@
 #ifdef WITH_SSL
 #include <openssl/ssl.h>
 #include <openssl/err.h>
+#include <openssl/x509.h>
 #include <openssl/x509_vfy.h>
+#include <openssl/bio.h>
+#include <openssl/pem.h>
+#if OPENSSL_VERSION_NUMBER >= 0x30000000
+#include <openssl/ui.h>
+#include <openssl/store.h>
+#include <openssl/safestack.h>
+#include <openssl/provider.h>
+OSSL_PROVIDER *ossl_pkcs11 = NULL;
+#endif
 #include "type6.h"
+#include "tacng_crypt.h"
 #endif
 
 static const char rcsid[] __attribute__((used)) = "$Id$";
@@ -199,84 +210,6 @@ static unsigned int psk_server_cb(SSL * ssl, const char *identity, unsigned char
 static SSL_CTX *ssl_init(struct realm *, int dtls, int use_tls_psk);
 #endif
 
-#if defined(WITH_SSL) && !defined(OPENSSL_IS_BORINGSSL)
-static int tls13_cipher_name_matches(const SSL_CIPHER *cipher, char *name, size_t name_len)
-{
-    const char *cipher_name = SSL_CIPHER_get_name(cipher);
-
-    return cipher_name && strlen(cipher_name) == name_len && !strncmp(cipher_name, name, name_len);
-}
-
-static int tls13_cipher_version_matches(const SSL_CIPHER *cipher)
-{
-    const char *version = SSL_CIPHER_get_version(cipher);
-
-    return version && !strcmp(version, "TLSv1.3");
-}
-
-static const SSL_CIPHER *tls13_cipher_find_by_name(const STACK_OF(SSL_CIPHER) *ciphers, char *name, size_t name_len)
-{
-    if (!ciphers)
-	return NULL;
-
-    for (int i = 0; i < sk_SSL_CIPHER_num(ciphers); i++) {
-	const SSL_CIPHER *cipher = sk_SSL_CIPHER_value(ciphers, i);
-	if (cipher && tls13_cipher_version_matches(cipher) && tls13_cipher_name_matches(cipher, name, name_len))
-	    return cipher;
-    }
-
-    return NULL;
-}
-
-static const SSL_CIPHER *tls13_cipher_find_first(const STACK_OF(SSL_CIPHER) *ciphers)
-{
-    if (!ciphers)
-	return NULL;
-
-    for (int i = 0; i < sk_SSL_CIPHER_num(ciphers); i++) {
-	const SSL_CIPHER *cipher = sk_SSL_CIPHER_value(ciphers, i);
-	if (cipher && tls13_cipher_version_matches(cipher))
-	    return cipher;
-    }
-
-    return NULL;
-}
-
-static const SSL_CIPHER *tls13_psk_cipher_find(SSL *ssl, char *cipher_suites)
-{
-    const STACK_OF(SSL_CIPHER) * ciphers = SSL_get_client_ciphers(ssl);
-    if (!ciphers)
-	ciphers = SSL_get_ciphers(ssl);
-
-    if (!cipher_suites)
-	return tls13_cipher_find_first(ciphers);
-
-    char *cipher_list = cipher_suites;
-    char cipher_list_buf[strlen(cipher_list) + 1];
-    memcpy(cipher_list_buf, cipher_list, strlen(cipher_list) + 1);
-
-    for (char *candidate = cipher_list_buf; candidate;) {
-	char *next = strchr(candidate, ':');
-	if (next)
-	    *next++ = 0;
-	size_t candidate_len = strlen(candidate);
-	if (!candidate_len) {
-	    report(NULL, LOG_ERR, ~0, "%s:%d empty TLS 1.3 cipher suite entry", __FILE__, __LINE__);
-	    return NULL;
-	}
-
-	const SSL_CIPHER *cipher = tls13_cipher_find_by_name(ciphers, candidate, candidate_len);
-	if (cipher)
-	    return cipher;
-
-	report(NULL, LOG_ERR, ~0, "%s:%d TLS 1.3 cipher suite '%s' was not offered or enabled", __FILE__, __LINE__, candidate);
-	return NULL;
-	candidate = next;
-    }
-    return NULL;
-}
-#endif
-
 static char *confdir_strdup(char *in)
 {
 #define S "$CONFDIR/"
@@ -300,29 +233,23 @@ static char *confdir_strdup(char *in)
 }
 
 #ifdef WITH_SSL
-enum type6_target { TYPE6_KEY, TYPE6_PASSWORD, TYPE6_PSK };
+enum decrypt_target { TYPE6_KEY, TYPE6_PASSWORD, TYPE6_PSK };
 
-struct type6_value {
-    struct type6_value *next;
+struct decrypt_value {
+    struct decrypt_value *next;
     char *filename;
     u_int line;
     tac_host *host;		// the type6-key of this host, or of one of its parents, applies
-    enum type6_target kind;
+    enum decrypt_target kind;
     void *target;
 };
 
 // values wait until the parse that read them ends, or for complete_realm(): their type6-key can come later
-static struct type6_value *type6_values = NULL;
-static struct type6_value **type6_values_tail = &type6_values;
+static struct decrypt_value *decrypt_values = NULL;
+static struct decrypt_value **decrypt_values_tail = &decrypt_values;
 
-static char *type6_decrypt(struct type6_value *t)
+static char *decrypt_value(struct decrypt_value *t)
 {
-    char *master_key = NULL;
-    for (tac_host *h = t->host; h && !master_key; h = h->parent)
-	master_key = h->type6key;
-    if (!master_key)
-	return "type 6 value without a type6-key";
-
     char *value;
     switch (t->kind) {
     case TYPE6_KEY:
@@ -335,10 +262,37 @@ static char *type6_decrypt(struct type6_value *t)
 	value = ((struct tls_psk_key *) t->target)->key.txt;
     }
 
-    char *dec = (char *) decrypt_type6(value, master_key);
-    if (!dec)
-	return "type 6 value cannot be decrypted with the type6-key";
-    size_t len = strlen(dec);
+    int is_tacng = !strncmp(value, TACNG_CRYPT_PREFIX, sizeof(TACNG_CRYPT_PREFIX) - 1);
+
+    char *master_key = NULL;
+    if (is_tacng) {
+        for (tac_host *h = t->host; h && !master_key; h = h->parent)
+	    master_key = h->tacngkey;
+	if (!master_key)
+	    return "type 6 value without a type6-key";
+    } else {
+        for (tac_host *h = t->host; h && !master_key; h = h->parent)
+	    master_key = h->type6key;
+	if (!master_key)
+	    return "type 6 value without a type6-key";
+    }
+
+    char *dec;
+    size_t len;
+    if (is_tacng) {
+	dec = decrypt_tacng(value, master_key);
+	if (!dec)
+	    return "tacng-crypt value cannot be decrypted with the tacng-key";
+    } else {
+	dec = (char *) decrypt_type6(value, master_key);
+	if (!dec)
+	    return "type 6 value cannot be decrypted with the type6-key";
+    }
+    len = strlen(dec);
+    if (t->kind == TYPE6_PSK && len < 16) {
+	free(dec);
+	return "PSK is too short, a minimum of 128 bit is required";
+    }
     memcpy(value, dec, len + 1);	// the clear text is shorter than its type 6 form
     free(dec);
 
@@ -355,46 +309,46 @@ static char *type6_decrypt(struct type6_value *t)
     return NULL;
 }
 
-// sym holds the type 6 value
-static void type6_add(struct sym *sym, tac_host *host, enum type6_target kind, void *target)
+// sym holds the type 6 or tacng value
+static void decrypt_add(struct sym *sym, tac_host *host, enum decrypt_target kind, void *target)
 {
-    struct type6_value *n = calloc(1, sizeof(struct type6_value));
-    *n = (struct type6_value) {.filename = strdup(sym->filename),.line = sym->line,.host = host,.kind = kind,.target = target };
-    *type6_values_tail = n;
-    type6_values_tail = &n->next;
+    struct decrypt_value *n = calloc(1, sizeof(struct decrypt_value));
+    *n = (struct decrypt_value) {.filename = strdup(sym->filename),.line = sym->line,.host = host,.kind = kind,.target = target };
+    *decrypt_values_tail = n;
+    decrypt_values_tail = &n->next;
 }
 
-static void type6_free_values(void)
+static void decrypt_free_values(void)
 {
-    while (type6_values) {
-	struct type6_value *t = type6_values;
-	type6_values = t->next;
+    while (decrypt_values) {
+	struct decrypt_value *t = decrypt_values;
+	decrypt_values = t->next;
 	free(t->filename);
 	free(t);
     }
-    type6_values_tail = &type6_values;
+    decrypt_values_tail = &decrypt_values;
 }
 
 // returns -1 after it reports the first value that cannot be decrypted
-static int type6_decrypt_values(void)
+static int get_decrypt_values(void)
 {
     int res = 0;
-    for (struct type6_value * t = type6_values; t && !res; t = t->next) {
-	char *error = type6_decrypt(t);
+    for (struct decrypt_value * t = decrypt_values; t && !res; t = t->next) {
+	char *error = decrypt_value(t);
 	if (error) {
 	    report_cfg_error(LOG_ERR, ~0, "%s:%u: %s", t->filename, t->line, error);
 	    res = -1;
 	}
     }
-    type6_free_values();
+    decrypt_free_values();
     return res;
 }
 #else
-static void type6_free_values(void)
+static void decrypt_free_values(void)
 {
 }
 
-static int type6_decrypt_values(void)
+static int get_decrypt_values(void)
 {
     return 0;
 }
@@ -410,12 +364,19 @@ void complete_realm(tac_realm *r)
 
     r->complete = 1;
 #ifdef WITH_SSL
-    if (r->tls_cert || r->tls_key) {
+    int has_key = r->tls_cert || r->tls_key;
+    if (!has_key && r->tls_cert_chain) {	// without a key the realm takes the SSL_CTX of its parent
+	report(NULL, LOG_ERR, ~0, "realm %s: \"tls cert-chain\" needs \"tls cert-file\" in the same realm", r->name.txt);
+	tac_exit(EX_CONFIG);
+    }
+    if (has_key) {
 	if (!r->tls)
 	    r->tls = ssl_init(r, 0, 0);
 	if (!r->dtls)
 	    r->dtls = ssl_init(r, 1, 0);
     }
+    if (r->tls_pass)	// after the TLS and the DTLS context, which both use it
+	OPENSSL_cleanse(r->tls_pass, strlen(r->tls_pass));
 #ifndef OPENSSL_NO_PSK
     if (r->use_tls_psk) {
 	if (!r->tls_psk)
@@ -450,7 +411,7 @@ void complete_realm(tac_realm *r)
 	RS(enable_user_acl, NULL);
 	RS(password_acl, NULL);
 	RS(mavis_mfa_acl, NULL);
-	RS(haproxy_autodetect, TRISTATE_DUNNO);
+	RS(default_host->haproxy_autodetect, TRISTATE_DUNNO);
 	RS(default_host->authfallback, TRISTATE_DUNNO);
 	RS(allowed_protocol_radius_udp, TRISTATE_DUNNO);
 	RS(allowed_protocol_radius_tcp, TRISTATE_DUNNO);
@@ -472,10 +433,13 @@ void complete_realm(tac_realm *r)
 	RS(alpn_vec_len, 0);
 	RS(tls_accept_expired, TRISTATE_DUNNO);
 	RS(default_host->tls_peer_cert_validation, S_unknown);
+	RS(default_host->tls_peer_cert_cn_validation, TRISTATE_DUNNO);
+	RS(default_host->tls_peer_cert_san_validation, TRISTATE_DUNNO);
 	RS(tls_psk_hint, NULL);
 	RS(tls_cipher_suites, NULL);
 	RS(tls_psk_dhe_groups, NULL);
 	RS(default_host->type6key, NULL);
+	RS(default_host->tacngkey, NULL);
 	RS(tls_psk_key_exchange, S_unknown);
 
 	if (!r->crl_basedir.txt) {
@@ -511,6 +475,7 @@ void complete_realm(tac_realm *r)
 	RS(backend_failure_period);
 #if defined(WITH_SSL)
 	RS(tls_verify_depth);
+	RS(tls_min_version);
 #endif
 #undef RS
 
@@ -538,7 +503,7 @@ void complete_realm(tac_realm *r)
 	for (rb_node_t * rbn = RB_first(r->realms); rbn; rbn = RB_next(rbn))
 	    complete_realm(RB_payload(rbn, tac_realm *));
     }
-    if (!rp && type6_decrypt_values())	// all realms are complete now
+    if (!rp && get_decrypt_values())	// all realms are complete now
 	scm_fatal();		// spawnd exits too
 }
 
@@ -675,7 +640,22 @@ static tac_realm *new_realm(char *name, tac_realm *parent)
 #if defined(WITH_SSL)
     r->tls_verify_depth = -1;
     r->tls_psk_key_exchange = S_unknown;
-    //r->tls_ciphers = "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256";
+    r->tls_ciphers = // TLS1_2, OpenSSL names
+	"ECDHE-ECDSA-AES256-GCM-SHA384" //
+	":ECDHE-RSA-AES256-GCM-SHA384" //
+	":ECDHE-ECDSA-AES256-SHA384" //
+	":ECDHE-RSA-AES256-SHA384" //
+	":ECDHE-ECDSA-CHACHA20-POLY1305" //
+	":ECDHE-RSA-CHACHA20-POLY1305" //
+	":ECDHE-ECDSA-AES128-GCM-SHA256" //
+	":ECDHE-RSA-AES128-GCM-SHA256" //
+	":ECDHE-ECDSA-AES128-SHA256" //
+	":ECDHE-RSA-AES128-SHA256";
+    r->tls_cipher_suites = // TLS1_3
+	"TLS_AES_256_GCM_SHA384" //
+	":TLS_CHACHA20_POLY1305_SHA256" //
+	":TLS_AES_128_GCM_SHA256";
+    r->tls_min_version = -1;	// by aaa.protocol of the listener, see tls_min_version() in main.c
 #endif
 
     if (parent) {
@@ -710,13 +690,22 @@ static tac_realm *new_realm(char *name, tac_realm *parent)
 }
 
 #ifdef WITH_SSL
-static void setenv_not_decrypted(struct mavis_setenv *e, int key_set)
+static void setenv_not_decrypted_type6(struct mavis_setenv *e, int key_set)
 {
     // clear text can have the form of a type 6 value too, so this is no error
     if (type6_form(e->raw))
 	report(NULL, LOG_WARNING, ~0, "%s:%u: setenv %.*s: the value has the form of a type 6 value, but %s. The value is used as written.",
 	       e->file, e->line, (int) (strchr(e->parsed, '=') - e->parsed), e->parsed,
 	       key_set ? "it does not decrypt with the type6-key" : "no type6-key applies");
+}
+
+static void setenv_not_decrypted_tacng(struct mavis_setenv *e, int key_set)
+{
+    // clear text can have the form of a tacng value too, so this is no error
+    if (!strncmp(e->raw, TACNG_CRYPT_PREFIX, sizeof(TACNG_CRYPT_PREFIX) - 1))
+	report(NULL, LOG_WARNING, ~0, "%s:%u: setenv %.*s: the value has the form of a tacng-crypt value, but %s. The value is used as written.",
+	       e->file, e->line, (int) (strchr(e->parsed, '=') - e->parsed), e->parsed,
+	       key_set ? "it does not decrypt with the tacnc-key" : "no tacnc-key applies");
 }
 #endif
 
@@ -725,7 +714,8 @@ void init_mcx(tac_realm *r)
     if (r->mcx) {
 #ifdef WITH_SSL
 	/* the setenv values of the modules use the final type6-key of this realm */
-	mavis_set_type6(decrypt_type6, setenv_not_decrypted, r->default_host->type6key);
+	mavis_set_type6(decrypt_type6, setenv_not_decrypted_type6, r->default_host->type6key);
+	mavis_set_tacng(decrypt_tacng, setenv_not_decrypted_tacng, r->default_host->tacngkey);
 #endif
 	mavis_init(r->mcx, MAVIS_API_VERSION, MAVIS_TOKEN_VERSION);
     } else
@@ -932,7 +922,7 @@ static void parse_key(struct sym *sym, tac_host *host)
     parse(sym, S_equal);
 
 #ifdef WITH_SSL
-    int type6 = 0;
+    int encrypted = 0;
 #endif
 
     if (sym->code == S_clear) {
@@ -945,7 +935,11 @@ static void parse_key(struct sym *sym, tac_host *host)
     else if (sym->code == S_6) {
 	sym->noescape = 1;
 	sym_get(sym);
-	type6 = 1;
+	encrypted = 1;
+    }
+    else if (sym->code == S_tacng) {
+	encrypted = 1;
+	encrypted = 1;
     }
 #endif
 
@@ -957,8 +951,8 @@ static void parse_key(struct sym *sym, tac_host *host)
     (*tk)->key = ((char *) (*tk)) + sizeof(struct tac_key);
     memcpy((*tk)->key, sym->buf, len);
 #ifdef WITH_SSL
-    if (type6)
-	type6_add(sym, host, TYPE6_KEY, *tk);
+    if (encrypted)
+	decrypt_add(sym, host, TYPE6_KEY, *tk);
 #endif
     sym->noescape = 0;
 
@@ -1175,12 +1169,14 @@ static tac_realm *parse_realm(struct sym *sym, char *name, tac_realm *parent, ta
 #if defined(WITH_SSL) && !defined(OPENSSL_NO_PSK)
 static void parse_tls_psk_key(struct sym *sym, tac_host *host)
 {
-    // a new struct: a type 6 value of an earlier definition can still wait for type6_decrypt_values()
+    // a new struct: a type 6 value of an earlier definition can still wait for get_decrypt_values()
     host->tls_psk_key = mem_alloc(host->mem, sizeof(struct tls_psk_key));
     switch (sym->code) {
     case S_clear:
 	sym_get(sym);
 	str_set(&host->tls_psk_key->key, mem_strdup(host->mem, sym->buf), 0);
+	if (host->tls_psk_key->key.len < 16)
+	    parse_error(sym, "PSK is too short, a minimum of 128 bit is required");
 	sym_get(sym);
 	return;
     case S_7:
@@ -1188,14 +1184,22 @@ static void parse_tls_psk_key(struct sym *sym, tac_host *host)
 	if (c7decode(sym->buf))
 	    parse_error(sym, "type 7 psk is malformed");
 	str_set(&host->tls_psk_key->key, mem_strdup(host->mem, sym->buf), 0);
+	if (host->tls_psk_key->key.len < 16)
+	    parse_error(sym, "PSK is too short, a minimum of 128 bit is required");
 	sym_get(sym);
 	return;
     case S_6:
 	sym->noescape = 1;
 	sym_get(sym);
 	str_set(&host->tls_psk_key->key, mem_strdup(host->mem, sym->buf), 0);
-	type6_add(sym, host, TYPE6_PSK, host->tls_psk_key);
+	decrypt_add(sym, host, TYPE6_PSK, host->tls_psk_key);
 	sym->noescape = 0;
+	sym_get(sym);
+	return;
+    case S_tacng:
+	sym_get(sym);
+	str_set(&host->tls_psk_key->key, mem_strdup(host->mem, sym->buf), 0);
+	decrypt_add(sym, host, TYPE6_PSK, host->tls_psk_key);
 	sym_get(sym);
 	return;
     case S_base64:{
@@ -1204,7 +1208,9 @@ static void parse_tls_psk_key(struct sym *sym, tac_host *host)
 	    size_t buflen = len * 3 / 4 + 1;
 	    char buf[buflen];
 	    if (base64dec(sym->buf, len, buf, &buflen))
-		parse_error(sym, "base64 psk is malformed");
+		parse_error(sym, "Base64 PSK is malformed");
+	    if (buflen < 16)
+		parse_error(sym, "PSK is too short, a minimum of 128 bit is required");
 	    host->tls_psk_key->key.txt = mem_alloc(host->mem, buflen);
 	    host->tls_psk_key->key.len = buflen;
 	    memcpy(host->tls_psk_key->key.txt, buf, buflen);
@@ -1217,7 +1223,11 @@ static void parse_tls_psk_key(struct sym *sym, tac_host *host)
     case S_string:
 	break;
     default:
-	parse_error_expect(sym, S_clear, S_6, S_7, S_base64, S_hex, S_unknown);
+	parse_error_expect(sym, S_clear,
+#ifdef WITH_SSL
+			   S_tacng, S_6,
+#endif
+			   S_7, S_base64, S_hex, S_unknown);
     }
     char k[2];
     char *t = sym->buf;
@@ -1226,6 +1236,8 @@ static void parse_tls_psk_key(struct sym *sym, tac_host *host)
 	parse_error(sym, "Illegal hex sequence (odd number of characters)");
     l >>= 1;
     host->tls_psk_key->key.txt = mem_alloc(host->mem, l);
+    if (l < 16)
+	parse_error(sym, "PSK is too short, a minimum of 128 bit is required");
     host->tls_psk_key->key.len = l;
     for (size_t i = 0; i < l; i++) {
 	if (!isxdigit(*t) || !isxdigit(*(t + 1)))
@@ -1401,7 +1413,7 @@ struct sni_list {
 tac_realm *lookup_sni(const char *name, size_t name_len, tac_realm *r, char **txt, size_t *len)
 {
     for (struct sni_list * l = r->sni_list; l; l = l->next)
-	if (name_len == l->name_len && !strcmp(name, l->name)) {
+	if (name_len == l->name_len && !memcmp(name, l->name, name_len)) {
 	    if (txt)
 		*txt = l->name;
 	    if (len)
@@ -1553,7 +1565,7 @@ static void parse_aggregate(struct sym *sym, tac_realm *r)
     sym_get(sym);
 }
 
-void check_aggregate(tac_realm *r, struct in6_addr *addr, enum token token)
+int check_aggregate(tac_realm *r, struct in6_addr *addr, enum token token)
 {
     struct tac_aggregate *agg = r->aggregate_dev;
     if (token == S_net)
@@ -1570,9 +1582,10 @@ void check_aggregate(tac_realm *r, struct in6_addr *addr, enum token token)
 		continue;
 	    for (int j = 0; j < 4; j++)
 		a[j] = aa[j];
-	    return;
+	    return -1;
 	}
     }
+    return 0;
 }
 
 void parse_decls_real(struct sym *sym, tac_realm *r)
@@ -1965,13 +1978,9 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 	    switch (sym->code) {
 	    case S_module:
 #ifdef WITH_SSL
-		{
-		    /* the key known now only selects how to read a value, mavis_init() decides the value */
-		    char *key = NULL;
-		    for (tac_realm * p = r; p && !key; p = p->parent)
-			key = p->default_host->type6key;
-		    mavis_set_type6(decrypt_type6, NULL, key);
-		}
+	        /* the key known now only selects how to read a value, mavis_init() decides the value */
+		mavis_set_type6(decrypt_type6, NULL, r->default_host->type6key);
+		mavis_set_tacng(decrypt_tacng, NULL, r->default_host->tacngkey);
 #endif
 		if (parse_mavismodule(&r->mcx, common_data.io, sym))
 		    scm_fatal();
@@ -2194,11 +2203,14 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 	case S_device:
 #if defined(WITH_SSL)
 	case S_tls_peer_cert_validation:
+	case S_tls_peer_cert_san_validation:
+	case S_tls_peer_cert_cn_validation:
 #if OPENSSL_VERSION_NUMBER >= 0x30200000
 	case S_tls_client_cert_type:
 	case S_tls_server_cert_type:
 #endif
 #if defined(WITH_SSL)
+	case S_tacngkey:
 	case S_type6key:
 #endif
 #endif
@@ -2208,7 +2220,7 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 	    sym_get(sym);
 	    parse(sym, S_autodetect);
 	    parse(sym, S_equal);
-	    r->haproxy_autodetect = parse_tristate(sym);
+	    r->default_host->haproxy_autodetect = parse_tristate(sym);
 	    continue;
 #if defined(WITH_SSL)
 	case S_tls:
@@ -2276,6 +2288,12 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 		r->tls_cert = confdir_strdup(sym->buf);
 		if (!r->tls_key)
 		    r->tls_key = r->tls_cert;
+		sym_get(sym);
+		continue;
+	    case S_cert_chain:
+		sym_get(sym);
+		parse(sym, S_equal);
+		r->tls_cert_chain = confdir_strdup(sym->buf);
 		sym_get(sym);
 		continue;
 	    case S_key_file:
@@ -2347,9 +2365,25 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 		parse(sym, S_equal);
 		r->tls_autodetect = parse_tristate(sym);
 		continue;
+	    case S_min:
+		sym_get(sym);
+		parse(sym, S_version);
+		parse(sym, S_equal);
+		switch (sym->code) {
+		case S_TLS1_2:
+		    r->tls_min_version = TLS1_2_VERSION;
+		    break;
+		case S_TLS1_3:
+		    r->tls_min_version = TLS1_3_VERSION;
+		    break;
+		default:
+		    parse_error_expect(sym, S_TLS1_2, S_TLS1_3, S_unknown);
+		}
+		sym_get(sym);
+		continue;
 	    default:
-		parse_error_expect(sym, S_cert_file, S_key_file, S_cafile, S_passphrase, S_ciphers, S_cipher_suites, S_peer,
-				   S_accept, S_verify_depth, S_alpn, S_autodetect, S_psk, S_sni, S_unknown);
+		parse_error_expect(sym, S_cert_file, S_key_file, S_cafile, S_passphrase, S_ciphers, S_cipher_suites, S_peer, S_haproxy,
+				   S_min, S_accept, S_verify_depth, S_alpn, S_autodetect, S_psk, S_sni, S_unknown);
 	    }
 	    continue;
 #endif
@@ -2927,7 +2961,7 @@ int parse_host_profile(struct sym *sym, tac_realm *r, tac_host *host)
 {
     sym->env_valid = 1;
     if (setjmp(sym->env)) {
-	type6_free_values();
+	decrypt_free_values();
 	return -1;
     }
     sym_init(sym);
@@ -2935,20 +2969,20 @@ int parse_host_profile(struct sym *sym, tac_realm *r, tac_host *host)
     while (sym->code != S_closebra)
 	parse_host_attr(sym, r, host);
     sym_get(sym);
-    return type6_decrypt_values();
+    return get_decrypt_values();
 }
 
 int parse_user_profile(struct sym *sym, tac_user *user)
 {
     sym->env_valid = 1;
     if (setjmp(sym->env)) {
-	type6_free_values();
+	decrypt_free_values();
 	return -1;
     }
     sym_init(sym);
     while (sym->code == S_openbra)
 	parse_user_attr(sym, user);
-    return type6_decrypt_values();
+    return get_decrypt_values();
 }
 
 int parse_user_profile_fmt(struct sym *sym, tac_user *user, char *fmt, ...)
@@ -3007,8 +3041,8 @@ static int c7decode(char *in)
     return 0;
 }
 
-// the type6-key of type6_host, or of one of its parents, decrypts a type 6 password
-static struct pwdat *parse_pw(struct sym *sym, mem_t *mem, int cry, tac_host *type6_host __attribute__((unused)))
+// the type6-key of decrypt_host, or of one of its parents, decrypts a type 6 password
+static struct pwdat *parse_pw(struct sym *sym, mem_t *mem, int cry, tac_host *decrypt_host __attribute__((unused)))
 {
     int c7 = 0;
     parse(sym, S_equal);
@@ -3045,8 +3079,11 @@ static struct pwdat *parse_pw(struct sym *sym, mem_t *mem, int cry, tac_host *ty
 	sym_get(sym);
 	sym_get(sym);
 	return &passwd_deny;
+#ifdef WITH_SSL
     case S_6:
 	sym->noescape = 1;
+    case S_tacng:
+#endif
     case S_clear:
 	break;
     case S_7:
@@ -3073,8 +3110,8 @@ static struct pwdat *parse_pw(struct sym *sym, mem_t *mem, int cry, tac_host *ty
     pp->type = sc;
     memcpy(pp->value, sym->buf, sb_len);
 #ifdef WITH_SSL
-    if (sc == S_6)
-	type6_add(sym, type6_host, TYPE6_PASSWORD, pp);
+    if (sc == S_6 || sc == S_tacng)
+	decrypt_add(sym, decrypt_host, TYPE6_PASSWORD, pp);
 #endif
     sym_get(sym);
     return pp;
@@ -3195,7 +3232,7 @@ static void parse_member(struct sym *sym, tac_groups **groups, mem_t *mem, tac_r
     parse_member_list(sym, groups, mem, r);
 }
 
-static void parse_enable(struct sym *sym, mem_t *mem, struct pwdat **enable, tac_host *type6_host)
+static void parse_enable(struct sym *sym, mem_t *mem, struct pwdat **enable, tac_host *decrypt_host)
 {
     int level = TAC_PLUS_PRIV_LVL_MAX;
 
@@ -3207,7 +3244,7 @@ static void parse_enable(struct sym *sym, mem_t *mem, struct pwdat **enable, tac
 	sym_get(sym);
     }
 
-    enable[level] = parse_pw(sym, mem, 1, type6_host);
+    enable[level] = parse_pw(sym, mem, 1, decrypt_host);
 }
 
 static void parse_profile_attr(struct sym *sym, tac_profile *profile, tac_realm *r, tac_user *user)
@@ -4014,6 +4051,7 @@ static void parse_host_attr(struct sym *sym, tac_realm *r, tac_host *host)
 	case S_script:
 	case S_message:
 	case S_mavis:
+	case S_haproxy:
 #ifdef WITH_DNS
 	case S_dns:
 #endif
@@ -4027,6 +4065,7 @@ static void parse_host_attr(struct sym *sym, tac_realm *r, tac_host *host)
 	case S_tls_peer_cert_sha256:
 	case S_tls_peer_cert_validation:
 	case S_tls_peer_cert_rpk:
+	case S_tacngkey:
 	case S_type6key:
 #if OPENSSL_VERSION_NUMBER >= 0x30200000
 	case S_tls_client_cert_type:
@@ -4039,7 +4078,7 @@ static void parse_host_attr(struct sym *sym, tac_realm *r, tac_host *host)
 			       S_parent, S_authentication, S_permit, S_bug, S_pap, S_key, S_anonenable, S_augmented_enable,
 			       S_singleconnection, S_debug, S_connection, S_password, S_context, S_session, S_target_realm,
 			       S_maxrounds, S_skip, S_tag, S_devicetag, S_name, S_welcome, S_reject, S_failed, S_enable, S_motd,
-			       S_script, S_message, S_mavis, S_radius_key,
+			       S_script, S_message, S_mavis, S_radius_key, S_haproxy,
 #ifdef WITH_DNS
 			       S_dns,
 #endif
@@ -4048,6 +4087,7 @@ static void parse_host_attr(struct sym *sym, tac_realm *r, tac_host *host)
 #endif
 #if defined(WITH_SSL)
 			       S_tls_peer_cert_sha1, S_tls_peer_cert_sha256, S_tls_peer_cert_rpk, S_tls_client_cert_type, S_tls_server_cert_type, S_type6key,
+			       S_tacngkey,
 #endif
 			       S_unknown);
 	}
@@ -4468,6 +4508,11 @@ static void parse_host_attr(struct sym *sym, tac_realm *r, tac_host *host)
 	parse(sym, S_equal);
 	host->tls_peer_cert_san_validation = parse_tristate(sym);
 	break;
+    case S_tls_peer_cert_cn_validation:
+	sym_get(sym);
+	parse(sym, S_equal);
+	host->tls_peer_cert_cn_validation = parse_tristate(sym);
+	break;
     case S_tls_peer_cert_sha1:
     case S_tls_peer_cert_sha256:
     case S_tls_peer_cert_rpk:{
@@ -4600,11 +4645,23 @@ static void parse_host_attr(struct sym *sym, tac_realm *r, tac_host *host)
 	host->type6key = mem_strdup(host->mem, sym->buf);
 	sym_get(sym);
 	break;
+    case S_tacngkey:
+	sym_get(sym);
+	parse(sym, S_equal);
+	host->tacngkey = mem_strdup(host->mem, sym->buf);
+	sym_get(sym);
+	break;
 #endif
+    case S_haproxy:
+	sym_get(sym);
+	parse(sym, S_autodetect);
+	parse(sym, S_equal);
+	host->haproxy_autodetect = parse_tristate(sym);
+	break;
     default:
 	parse_error_expect(sym, S_host, S_device, S_parent, S_authentication, S_permit,
 			   S_bug, S_pap, S_address, S_key, S_motd, S_welcome, S_skip,
-			   S_reject, S_enable, S_anonenable, S_augmented_enable,
+			   S_reject, S_enable, S_anonenable, S_augmented_enable, S_haproxy,
 			   S_singleconnection, S_debug, S_connection, S_context, S_script, S_target_realm,
 #if defined(WITH_SSL) && !defined(OPENSSL_NO_PSK)
 			   S_tls,
@@ -4852,6 +4909,7 @@ static void parse_net(struct sym *sym, tac_realm *r, tac_user *user, tac_net *pa
 	case S_permit:
 	case S_deny:
 	    net->res = sym->code;
+	    sym_get(sym);
 	    continue;
 	case S_address:
 	    sym_get(sym);
@@ -6565,7 +6623,7 @@ static int psk_find_session_cb(SSL *ssl, const unsigned char *identity, size_t i
 {
     struct context *ctx = SSL_get_app_data(ssl);
     if (!ctx) {
-	report(NULL, LOG_ERR, ~0, "%s:%d SSL_get_app_data", __FILE__, __LINE__);
+	report(NULL, LOG_ERR, ~0, "%s:%d SSL_get_app_data: %s", __FILE__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
 	return 0;
     }
     if (!identity || !identity_len) {
@@ -6591,7 +6649,7 @@ static int psk_find_session_cb(SSL *ssl, const unsigned char *identity, size_t i
 
     // FIXME Use PSK session file?
 
-    const SSL_CIPHER *cipher = tls13_psk_cipher_find(ssl, ctx->realm->tls_cipher_suites);
+    const SSL_CIPHER *cipher = SSL_get_pending_cipher(ssl);	// from the ClientHello and "tls cipher-suites"
 
     if (!cipher) {
 	report(NULL, LOG_ERR, ~0, "%s:%d TLS 1.3 PSK cipher suite selection failed", __FILE__, __LINE__);
@@ -6600,18 +6658,18 @@ static int psk_find_session_cb(SSL *ssl, const unsigned char *identity, size_t i
 
     SSL_SESSION *nsession = SSL_SESSION_new();
     if (!nsession) {
-	report(NULL, LOG_ERR, ~0, "%s:%d SSL_SESSION_new() failed", __FILE__, __LINE__);
+	report(NULL, LOG_ERR, ~0, "%s:%d SSL_SESSION_new() failed: %s", __FILE__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
 	return 0;
     }
 
     if (!SSL_SESSION_set1_master_key(nsession, (u_char *) key->txt, key->len)) {
-	report(NULL, LOG_ERR, ~0, "%s:%d SSL_SESSION_set1_master_key() failed", __FILE__, __LINE__);
+	report(NULL, LOG_ERR, ~0, "%s:%d SSL_SESSION_set1_master_key() failed: %s", __FILE__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
 	SSL_SESSION_free(nsession);
 	return 0;
     }
 
     if (!SSL_SESSION_set_cipher(nsession, cipher)) {
-	report(NULL, LOG_ERR, ~0, "%s:%d SSL_SESSION_set_cipher() failed", __FILE__, __LINE__);
+	report(NULL, LOG_ERR, ~0, "%s:%d SSL_SESSION_set_cipher() failed: %s", __FILE__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
 	SSL_SESSION_free(nsession);
 	return 0;
     }
@@ -6621,7 +6679,7 @@ static int psk_find_session_cb(SSL *ssl, const unsigned char *identity, size_t i
 					  ctx->udp ? DTLS1_3_VERSION :
 #endif
 					  TLS1_3_VERSION)) {
-	report(NULL, LOG_ERR, ~0, "%s:%d SSL_SESSION_set_protocol_version() failed", __FILE__, __LINE__);
+	report(NULL, LOG_ERR, ~0, "%s:%d SSL_SESSION_set_protocol_version() failed: %s", __FILE__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
 	SSL_SESSION_free(nsession);
 	return 0;
     }
@@ -6708,12 +6766,141 @@ static int alpn_cb(SSL *ssl, const unsigned char **out, unsigned char *outlen, c
     return SSL_TLSEXT_ERR_OK;
 }
 
+#if OPENSSL_VERSION_NUMBER >= 0x30000000
+static int ui_read_pin(UI *ui, UI_STRING *uis) {
+    if (UI_get_string_type(uis) == UIT_PROMPT) {
+	struct realm *r = (struct realm *) UI_get0_user_data(ui);
+	if (r && r->tls_pass) {
+	    UI_set_result(ui, uis, r->tls_pass);
+	    return 1;
+	}
+    }
+    return 0;
+}
+
+#if 0
+X509 *load_cert_from_token(const char *pkcs11_uri, UI_METHOD *ui_method, struct realm *r)
+{
+    OSSL_STORE_CTX *store_ctx = OSSL_STORE_open(pkcs11_uri, ui_method, r, NULL, NULL);
+    if (!store_ctx) {
+	report(NULL, LOG_ERR, ~0, "%s %d: OSSL_STORE_open(): uri=%s", __func__, __LINE__, pkcs11_uri);
+	tac_exit(EX_CONFIG);
+    }
+
+    X509 *cert = NULL;
+    while (!OSSL_STORE_eof(store_ctx)) {
+	OSSL_STORE_INFO *info = OSSL_STORE_load(store_ctx);
+	if (!info)
+	    continue;
+
+        if (OSSL_STORE_INFO_get_type(info) == OSSL_STORE_INFO_CERT) {
+	    cert = OSSL_STORE_INFO_get1_CERT(info);
+	    OSSL_STORE_INFO_free(info);
+	    break;
+        }
+	OSSL_STORE_INFO_free(info);
+    }
+
+    OSSL_STORE_close(store_ctx);
+    if (!cert) {
+	report(NULL, LOG_ERR, ~0, "%s %d: Certificate not found", __func__, __LINE__);
+	tac_exit(EX_CONFIG);
+    }
+    return cert;
+}
+#endif
+
+static STACK_OF(X509) *load_chain_from_token(const char *uri, UI_METHOD *ui_method, struct realm *r)
+{
+    STACK_OF(X509) *certs = sk_X509_new_null();
+    if (!certs) {
+	return NULL;
+    }
+
+    OSSL_STORE_CTX *store = OSSL_STORE_open(uri, ui_method, r, NULL, NULL);
+    if (!store) {
+	sk_X509_free(certs);
+	return NULL;
+    }
+
+    while (!OSSL_STORE_eof(store) && !OSSL_STORE_error(store)) {
+	OSSL_STORE_INFO *info = OSSL_STORE_load(store);
+	if (!info) {
+	    break;
+	}
+
+	if (OSSL_STORE_INFO_get_type(info) == OSSL_STORE_INFO_CERT) {
+	    X509 *cert = OSSL_STORE_INFO_get1_CERT(info);
+	    if (cert) {
+		if (sk_X509_push(certs, cert) <= 0) {
+		    X509_free(cert);
+		    OSSL_STORE_INFO_free(info);
+		    sk_X509_pop_free(certs, X509_free);
+		    OSSL_STORE_close(store);
+		    return NULL;
+		}
+	    }
+	}
+
+	OSSL_STORE_INFO_free(info);
+    }
+
+    if (OSSL_STORE_error(store)) {
+	OSSL_STORE_close(store);
+	sk_X509_pop_free(certs, X509_free);
+	return NULL;
+    }
+
+    OSSL_STORE_close(store);
+    return certs;
+}
+
+static EVP_PKEY *load_key_from_token(const char *pkcs11_uri, UI_METHOD *ui_method, struct realm *r) {
+    OSSL_STORE_CTX *store_ctx = OSSL_STORE_open(pkcs11_uri, ui_method, r, NULL, NULL);
+    if (!store_ctx) {
+	// no URI: it can hold a "pin-value" (RFC 7512)
+	report(NULL, LOG_ERR, ~0, "%s %d: realm %s: OSSL_STORE_open() of the key URI: %s", __func__, __LINE__, r->name.txt,
+	       ERR_error_string(ERR_get_error(), NULL));
+	tac_exit(EX_CONFIG);
+    }
+
+    EVP_PKEY *pkey = NULL;
+    int logged = 0;
+    while (!OSSL_STORE_eof(store_ctx)) {
+	ERR_clear_error();
+	OSSL_STORE_INFO *info = OSSL_STORE_load(store_ctx);
+	if (!info) {
+	    // e.g. a wrong PIN, or an object that does not decode; the next one can be the key
+	    if (OSSL_STORE_error(store_ctx) && !logged) {
+		report(NULL, LOG_ERR, ~0, "%s %d: OSSL_STORE_load(): %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
+		logged = 1;
+	    }
+	    continue;
+	}
+
+	if (OSSL_STORE_INFO_get_type(info) == OSSL_STORE_INFO_PKEY) {
+	    pkey = OSSL_STORE_INFO_get1_PKEY(info);
+	    OSSL_STORE_INFO_free(info);
+	    break;
+	}
+	OSSL_STORE_INFO_free(info);
+    }
+    OSSL_STORE_close(store_ctx);
+
+    if (!pkey) {
+	report(NULL, LOG_ERR, ~0, "%s %d: Key not found", __func__, __LINE__);
+	tac_exit(EX_CONFIG);
+    }
+    return pkey;
+}
+#endif
+
 static void ssl_apply_options(SSL_CTX *ctx, struct realm *r, int use_tls_psk)
 {
     if (r->tls_cipher_suites) {
 #ifdef TLS1_3_VERSION
 	if (!SSL_CTX_set_ciphersuites(ctx, r->tls_cipher_suites)) {
-	    report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_set_ciphersuites", __func__, __LINE__);
+	    report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_set_ciphersuites: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
 	    tac_exit(EX_CONFIG);
 	}
 #else
@@ -6725,7 +6912,7 @@ static void ssl_apply_options(SSL_CTX *ctx, struct realm *r, int use_tls_psk)
     if (use_tls_psk && r->tls_psk_dhe_groups && r->tls_psk_key_exchange != S_no_dhe) {
 #ifdef SSL_CTRL_SET_GROUPS_LIST
 	if (!SSL_CTX_ctrl(ctx, SSL_CTRL_SET_GROUPS_LIST, 0, r->tls_psk_dhe_groups)) {
-	    report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_set1_groups_list", __func__, __LINE__);
+	    report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_set1_groups_list: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
 	    tac_exit(EX_CONFIG);
 	}
 #else
@@ -6758,7 +6945,14 @@ static void ssl_apply_options(SSL_CTX *ctx, struct realm *r, int use_tls_psk)
 	}
 }
 
-static int sni_cb(SSL *ssl, int *al __attribute__((unused)), void *arg __attribute__((unused)))
+int set_cert_time_check(X509_VERIFY_PARAM *param, const tac_realm *realm)
+{
+    if (realm->tls_accept_expired == TRISTATE_YES)
+	return X509_VERIFY_PARAM_set_flags(param, X509_V_FLAG_NO_CHECK_TIME);
+    return X509_VERIFY_PARAM_clear_flags(param, X509_V_FLAG_NO_CHECK_TIME);
+}
+
+static int sni_cb(SSL *ssl, int *al, void *arg __attribute__((unused)))
 {
     struct context *ctx = SSL_get_app_data(ssl);
     const char *servername = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
@@ -6767,14 +6961,23 @@ static int sni_cb(SSL *ssl, int *al __attribute__((unused)), void *arg __attribu
     if (!r)
 	goto fatal;
 
-    if (r != ctx->realm) {
-	ctx->realm = r;
-	while (r && !r->tls)
-	    r = r->parent;
-	if (!r || !r->tls || !SSL_set_SSL_CTX(ssl, r->tls))
-	    goto fatal;
+    ctx->realm = r;		// client_hello_cb() can have set it already
+    if (!ctx->udp && SSL_version(ssl) < tls_min_version(ctx, r)) {	// for builds without client_hello_cb()
+	ctx->hint = "TLS version";
+	*al = SSL_AD_PROTOCOL_VERSION;
+	return SSL_TLSEXT_ERR_ALERT_FATAL;
     }
+    while (r && !r->tls)
+	r = r->parent;
+    if (!r || !r->tls || !SSL_set_SSL_CTX(ssl, r->tls))
+	goto fatal;
 
+    // The selected realm can share its listener's SSL_CTX.
+    if (!set_cert_time_check(SSL_get0_param(ssl), ctx->realm)) {
+	ctx->hint = "TLS certificate time check";
+	*al = SSL_AD_INTERNAL_ERROR;
+	return SSL_TLSEXT_ERR_ALERT_FATAL;
+    }
     ctx->sni_passed = BISTATE_YES;
 
     return SSL_TLSEXT_ERR_OK;
@@ -6785,19 +6988,106 @@ static int sni_cb(SSL *ssl, int *al __attribute__((unused)), void *arg __attribu
     return SSL_TLSEXT_ERR_ALERT_FATAL;
 }
 
+#if !defined(OPENSSL_IS_BORINGSSL) && !defined(LIBRESSL_VERSION_NUMBER)
+// OpenSSL selects the version before sni_cb(), so select the SNI realm and apply its minimum here.
+static int client_hello_cb(SSL *ssl, int *al, void *arg __attribute__((unused)))
+{
+    struct context *ctx = SSL_get_app_data(ssl);
+    const unsigned char *ext;
+    size_t ext_len;
+
+    if (ctx->udp || !SSL_client_hello_get0_ext(ssl, TLSEXT_TYPE_server_name, &ext, &ext_len))
+	return SSL_CLIENT_HELLO_SUCCESS;
+    // RFC 6066 section 3: one host_name entry, as OpenSSL accepts it. sni_cb() refuses the others.
+    if (ext_len < 5 || ((size_t) ext[0] << 8 | ext[1]) != ext_len - 2 || ext[2] != TLSEXT_NAMETYPE_host_name
+	|| ((size_t) ext[3] << 8 | ext[4]) != ext_len - 5)
+	return SSL_CLIENT_HELLO_SUCCESS;
+    tac_realm *r = lookup_sni((const char *) ext + 5, ext_len - 5, ctx->realm, &ctx->tls_sni.txt, &ctx->tls_sni.len);
+    if (!r)
+	return SSL_CLIENT_HELLO_SUCCESS;
+    ctx->realm = r;		// a refused version is logged in this realm
+    if (!SSL_set_min_proto_version(ssl, tls_lowest_version(ctx, r))) {
+	*al = SSL_AD_INTERNAL_ERROR;
+	return SSL_CLIENT_HELLO_ERROR;
+    }
+    return SSL_CLIENT_HELLO_SUCCESS;
+}
+#endif
+
+static int add_intermediates_from_pem(SSL_CTX *ctx, const char *pem_path) {
+    BIO *bio = BIO_new_file(pem_path, "r");
+    if (!bio)
+	return -1;
+
+    int count = 0;
+    X509 *cert = NULL;
+
+    while ((cert = PEM_read_bio_X509(bio, NULL, NULL, NULL)) != NULL) {
+	if (SSL_CTX_add1_chain_cert(ctx, cert) != 1) {
+	    X509_free(cert);
+	    BIO_free(bio);
+	    return -1;
+	}
+	X509_free(cert);
+	count++;
+    }
+    BIO_free(bio);
+    unsigned long e = ERR_peek_last_error();
+    if (count > 0 && ERR_GET_LIB(e) == ERR_LIB_PEM && ERR_GET_REASON(e) == PEM_R_NO_START_LINE) {	// the end of the file
+	ERR_clear_error();
+	return 0;
+    }
+    return -1;
+}
+
+#if !defined(LIBRESSL_VERSION_NUMBER) && !defined(OPENSSL_IS_BORINGSSL) && OPENSSL_VERSION_NUMBER >= 0x10101000L
+static int enable_server_record_size_limit(SSL_CTX *);
+#endif
 
 static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 {
+    u_int debug_old = common_data.debug;
+    if (common_data.parse_only)
+	common_data.debug |= DEBUG_PARSE_FLAG;
+
     SSL_CTX *ctx = SSL_CTX_new(dtls ? DTLS_server_method() : TLS_server_method());
     if (!ctx) {
-	report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_new", __func__, __LINE__);
-	return ctx;
+	report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_new: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
+	tac_exit(EX_OSERR);
     }
+    SSL_CTX_set_security_level(ctx, 2); // disables SHA-1; before the cipher list, which can set "@SECLEVEL"
     if (r->tls_ciphers && !SSL_CTX_set_cipher_list(ctx, r->tls_ciphers)) {
-	report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_set_cipher_list", __func__, __LINE__);
+	report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_set_cipher_list: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
+	tac_exit(EX_CONFIG);
     }
     ssl_apply_options(ctx, r, use_tls_psk);
-    if (r->tls_pass) {
+
+#if OPENSSL_VERSION_NUMBER >= 0x30000000
+#define PKCS11_PREFIX "pkcs11:"
+#define PKCS11_PREFIX_LEN (sizeof(PKCS11_PREFIX) - 1)
+    int have_pkcs11_cert = r->tls_cert && !strncmp(r->tls_cert, PKCS11_PREFIX, PKCS11_PREFIX_LEN);
+    int have_pkcs11_cert_chain = r->tls_cert_chain && !strncmp(r->tls_cert_chain, PKCS11_PREFIX, PKCS11_PREFIX_LEN);
+    int have_pkcs11_key = r->tls_key && !strncmp(r->tls_key, PKCS11_PREFIX, PKCS11_PREFIX_LEN);
+    int have_pkcs11_ca = r->tls_cafile && !strncmp(r->tls_cafile, PKCS11_PREFIX, PKCS11_PREFIX_LEN);
+    int have_pkcs11 = have_pkcs11_cert || have_pkcs11_cert_chain || have_pkcs11_key || have_pkcs11_ca;
+    if (have_pkcs11 && !ossl_pkcs11) {
+        ossl_pkcs11 = OSSL_PROVIDER_load(NULL, "pkcs11");
+        if (!ossl_pkcs11) {
+            report(NULL, LOG_ERR, ~0, "%s %d: OSSL_PROVIDER_load() failed to load pkcs11: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
+            tac_exit(EX_CONFIG);
+        }
+    }
+    if (have_pkcs11 && !r->tls_pass) {
+	report(NULL, LOG_ERR, ~0, "%s %d: PKCS#11 PIN not set.", __func__, __LINE__);
+	tac_exit(EX_CONFIG);
+    }
+    UI_METHOD *ui_method = NULL;
+    if (have_pkcs11) {
+	ui_method = UI_create_method("pkcs#11"); // name has no relevance
+	UI_method_set_reader(ui_method, ui_read_pin);
+    }
+#endif
+    if (r->tls_pass) {	// for PEM files, also next to a "pkcs11:" URI
 	SSL_CTX_set_default_passwd_cb(ctx, ssl_pem_phrase_cb);
 	SSL_CTX_set_default_passwd_cb_userdata(ctx, r->tls_pass);
     }
@@ -6808,14 +7098,31 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
     } else
 #endif
     {
-	if (r->tls_cert && !SSL_CTX_use_certificate_chain_file(ctx, r->tls_cert))
-	    report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_use_certificate_chain_file", __func__, __LINE__);
-	if ((r->tls_key || r->tls_cert)
-	    && !SSL_CTX_use_PrivateKey_file(ctx, r->tls_key ? r->tls_key : r->tls_cert, SSL_FILETYPE_PEM))
-	    report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_use_PrivateKey_file", __func__, __LINE__);
-	if (r->tls_key && r->tls_cert && !SSL_CTX_check_private_key(ctx))
-	    report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_check_private_key", __func__, __LINE__);
-
+	// CA
+#if OPENSSL_VERSION_NUMBER >= 0x30000000
+	if (have_pkcs11_ca) {
+	    STACK_OF(X509) *certs = load_chain_from_token(r->tls_cafile, ui_method, r);
+	    int num_certs = 0;
+	    if (certs)
+		num_certs = sk_X509_num(certs);
+	    if (!num_certs) {
+		report(NULL, LOG_ERR, ~0, "%s %d: CA Certificate not retrieved from store", __func__, __LINE__);
+		tac_exit(EX_CONFIG);
+	    }
+	    X509_STORE *store = SSL_CTX_get_cert_store(ctx);
+	    for (int i = 0; i < num_certs; i++) {
+		X509 *ca = sk_X509_value(certs, i);
+		if (ca) {
+		    if (X509_STORE_add_cert(store, ca) == 1)
+			SSL_CTX_add_client_CA(ctx, ca);
+		    else {
+			// FIXME -- error out skip for != ERR_R_ALREADY_EXISTS ?
+		    }
+		}
+	    }
+	    sk_X509_pop_free(certs, X509_free);
+	} else
+#endif
 	if (r->tls_cafile && !SSL_CTX_load_verify_locations(ctx, r->tls_cafile, NULL)) {
 	    char buf[256];
 	    const char *terr = ERR_error_string(ERR_get_error(), buf);
@@ -6824,11 +7131,140 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 		   terr ? terr : "");
 	    tac_exit(EX_CONFIG);
 	}
+	if (r->tls_cafile
+#if OPENSSL_VERSION_NUMBER >= 0x30000000
+	    && !have_pkcs11_ca
+#endif
+	)
+	    SSL_CTX_set_client_CA_list(ctx, SSL_load_client_CA_file(r->tls_cafile)); // mTLS
+
+	// Key
+#if OPENSSL_VERSION_NUMBER >= 0x30000000
+	EVP_PKEY *pkey = NULL;
+	if (have_pkcs11_key) {
+	    pkey = load_key_from_token(r->tls_key, ui_method, r);
+	    if (!pkey) {
+		report(NULL, LOG_ERR, ~0, "%s %d: Certificate key not retrieved from store", __func__, __LINE__);
+		tac_exit(EX_CONFIG);
+	    }
+	    if (SSL_CTX_use_PrivateKey(ctx, pkey) <= 0) {
+		report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_use_PrivateKey: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
+		tac_exit(EX_CONFIG);
+	    }
+	} else
+#endif
+	if ((r->tls_key || r->tls_cert) && !SSL_CTX_use_PrivateKey_file(ctx, r->tls_key ? r->tls_key : r->tls_cert, SSL_FILETYPE_PEM)) {
+	    report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_use_PrivateKey_file: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
+	    tac_exit(EX_CONFIG);
+	}
+
+	// Cert
+#if OPENSSL_VERSION_NUMBER >= 0x30000000
+	if (have_pkcs11_cert) {
+	    STACK_OF(X509) *certs = load_chain_from_token(r->tls_cert, ui_method, r);
+	    int num_certs = 0;
+	    if (certs)
+		num_certs = sk_X509_num(certs);
+	    if (!num_certs) {
+		report(NULL, LOG_ERR, ~0, "%s %d: Certificate not retrieved from store", __func__, __LINE__);
+		tac_exit(EX_CONFIG);
+	    }
+	    EVP_PKEY *key = SSL_CTX_get0_privatekey(ctx);	// from a key URI or a key file
+	    X509 *leaf = NULL;
+	    for (int i = 0; i < num_certs; i++) {
+		X509 *candidate = sk_X509_value(certs, i);
+		if (X509_check_private_key(candidate, key) == 1) {
+		    leaf = candidate;
+		    break;
+		}
+	    }
+	    if (!leaf) {
+		report(NULL, LOG_ERR, ~0, "%s %d: Certificate leaf not retrieved from store", __func__, __LINE__);
+		tac_exit(EX_CONFIG);
+	    }
+	    ERR_clear_error();	// older errors, e.g. from the key checks of the other certificates
+	    if (SSL_CTX_use_certificate(ctx, leaf) != 1) {
+		report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_use_certificate: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
+		tac_exit(EX_CONFIG);
+	    }
+
+	    for (int i = 0; i < sk_X509_num(certs); i++) {
+		X509 *candidate = sk_X509_value(certs, i);
+		if (!candidate || candidate == leaf) {
+		    continue;
+		}
+		if (SSL_CTX_add1_chain_cert(ctx, candidate) != 1) {
+		    report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_add1_chain_cert: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
+		    // don't call tac_exit() here
+		}
+	    }
+	    sk_X509_pop_free(certs, X509_free);
+	} else
+#endif
+	if (r->tls_cert && !SSL_CTX_use_certificate_chain_file(ctx, r->tls_cert)) {
+	    report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_use_certificate_chain_file: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
+	    tac_exit(EX_CONFIG);
+	}
+
+	// Cert chain
+#if OPENSSL_VERSION_NUMBER >= 0x30000000
+	if (have_pkcs11_cert_chain) {
+	    STACK_OF(X509) *certs = load_chain_from_token(r->tls_cert_chain, ui_method, r);
+	    int num_certs = 0;
+	    if (certs)
+		num_certs = sk_X509_num(certs);
+	    if (!num_certs) {
+		report(NULL, LOG_ERR, ~0, "%s %d: Certificate chain not retrieved from store", __func__, __LINE__);
+		tac_exit(EX_CONFIG);
+	    }
+	    for (int i = 0; i < num_certs; i++) {
+		X509 *ca = sk_X509_value(certs, i);
+		if (ca) {
+		    if (SSL_CTX_add1_chain_cert(ctx, ca) != 1) {
+			report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_add1_chain_cert: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
+			// don't call tac_exit() here
+		    }
+		}
+	    }
+	    sk_X509_pop_free(certs, X509_free);
+	} else
+#endif
+	if (r->tls_cert_chain && add_intermediates_from_pem(ctx, r->tls_cert_chain)) {
+	    report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_add1_chain_cert: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
+	    tac_exit(EX_CONFIG);
+	}
+
+#if OPENSSL_VERSION_NUMBER >= 0x30000000
+	if ((have_pkcs11_cert || have_pkcs11_cert_chain)
+	    && !SSL_CTX_build_cert_chain(ctx, SSL_BUILD_CHAIN_FLAG_UNTRUSTED | SSL_BUILD_CHAIN_FLAG_IGNORE_ERROR)) {
+	    report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_build_cert_chain: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
+	    tac_exit(EX_CONFIG);
+	}
+#endif
+
+	if (!SSL_CTX_check_private_key(ctx)) {
+	    report(NULL, LOG_ERR, ~0, "%s %d: SSL_CTX_check_private_key: %s", __func__, __LINE__, ERR_error_string(ERR_get_error(), NULL));
+	    tac_exit(EX_CONFIG);
+	}
+
+#if OPENSSL_VERSION_NUMBER >= 0x30000000
+	if (pkey)
+	    EVP_PKEY_free(pkey);
+#endif
 	SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+	X509_VERIFY_PARAM_set_flags(SSL_CTX_get0_param(ctx), X509_V_FLAG_PARTIAL_CHAIN);
 	SSL_CTX_set_alpn_select_cb(ctx, alpn_cb, NULL);
-	if (r->tls_sni_required == TRISTATE_YES)
+	if (r->tls_sni_required == TRISTATE_YES) {
 	    SSL_CTX_set_tlsext_servername_callback(ctx, sni_cb);
+#if !defined(OPENSSL_IS_BORINGSSL) && !defined(LIBRESSL_VERSION_NUMBER)
+	    SSL_CTX_set_client_hello_cb(ctx, client_hello_cb, NULL);
+#endif
+	}
     }
+#if OPENSSL_VERSION_NUMBER >= 0x30000000
+    if (ui_method)		// a PSK context skips the certificate branch
+	UI_destroy_method(ui_method);
+#endif
     SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
 
     char *sslkeylogfile = getenv("SSLKEYLOGFILE");
@@ -6839,21 +7275,146 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 	    SSL_CTX_set_keylog_callback(ctx, keylog_cb);
     }
 
-    unsigned long flags = 0;
-    if (r->tls_accept_expired == TRISTATE_YES)
-	flags |= X509_V_FLAG_NO_CHECK_TIME;
-    if (flags) {
-	X509_VERIFY_PARAM *verify;
-	verify = X509_VERIFY_PARAM_new();
-	X509_VERIFY_PARAM_set_flags(verify, flags);
-	SSL_CTX_set1_param(ctx, verify);
-	X509_VERIFY_PARAM_free(verify);
+    if (!set_cert_time_check(SSL_CTX_get0_param(ctx), r)) {
+	report(NULL, LOG_ERR, ~0, "%s %d: could not set certificate time check", __func__, __LINE__);
+	tac_exit(EX_CONFIG);
     }
     if (r->tls_verify_depth > -1)
 	SSL_CTX_set_verify_depth(ctx, r->tls_verify_depth);
 #ifdef OPENSSL_IS_BORINGSSL
     SSL_CTX_set_options(ctx, SSL_OP_NO_TICKET);
 #endif
+#if !defined(LIBRESSL_VERSION_NUMBER) && !defined(OPENSSL_IS_BORINGSSL) && OPENSSL_VERSION_NUMBER >= 0x10101000L
+    if (!dtls)			// a DTLS record is not split, so a limit would make larger answers fail
+	enable_server_record_size_limit(ctx);
+#endif
+
+    common_data.debug = debug_old;
     return ctx;
 }
+
+#if !defined(LIBRESSL_VERSION_NUMBER) && !defined(OPENSSL_IS_BORINGSSL) && OPENSSL_VERSION_NUMBER >= 0x10101000L
+#ifndef TLSEXT_TYPE_record_size_limit
+#define TLSEXT_TYPE_record_size_limit 28
+#endif
+
+typedef struct {
+    uint16_t server_recv_limit; // our limit
+    uint16_t client_recv_limit; // peer limit (0 = not sent)
+} rsl_state_t;
+
+static int rsl_ex_idx = -1;
+
+static rsl_state_t *get_rsl_state(SSL *s)
+{
+    rsl_state_t *st = (rsl_state_t *)SSL_get_ex_data(s, rsl_ex_idx);
+    if (!st) {
+        st = OPENSSL_zalloc(sizeof(rsl_state_t));
+        if (st) {
+            st->server_recv_limit = 16384; // default limit on the server side
+            if (!SSL_set_ex_data(s, rsl_ex_idx, st)) {
+		OPENSSL_free(st);
+		return NULL;
+	    }
+        }
+    }
+    return st;
+}
+
+static void rsl_ex_free(void *parent __attribute__((unused)), void *ptr, CRYPTO_EX_DATA *ad __attribute__((unused)),
+                        int idx __attribute__((unused)), long argl __attribute__((unused)), void *argp __attribute__((unused)))
+{
+    OPENSSL_free(ptr);
+}
+
+static int rsl_server_parse_cb(SSL *s, unsigned int ext_type __attribute__((unused)), unsigned int context __attribute__((unused)),
+                               const unsigned char *in, size_t inlen, X509 *x __attribute__((unused)),
+			       size_t chainidx __attribute__((unused)), int *al, void *parse_arg __attribute__((unused)))
+{
+    if (inlen != 2) {
+        *al = SSL_AD_DECODE_ERROR;
+        return 0;
+    }
+
+    uint16_t limit;
+    memcpy(&limit, in, sizeof(limit));
+    limit = ntohs(limit);
+
+    if (limit < 64) { // RFC 8449 minimum
+        *al = SSL_AD_ILLEGAL_PARAMETER;
+        return 0;
+    }
+
+    rsl_state_t *st = get_rsl_state(s);
+    if (!st) {
+        *al = SSL_AD_INTERNAL_ERROR;
+        return 0;
+    }
+
+    st->client_recv_limit = limit;
+    return 1;
+}
+
+// TLS 1.3 counts the content type byte in record_size_limit (RFC 8449 section 4)
+static int rsl_type_byte(const SSL *s)
+{
+    return SSL_version(s) == TLS1_3_VERSION;
+}
+
+// server sends own record_size_limit in ServerHello / EncryptedExtensions
+static int rsl_server_add_cb(SSL *s, unsigned int ext_type __attribute__((unused)), unsigned int context __attribute__((unused)),
+                             const unsigned char **out, size_t *outlen, X509 *x __attribute__((unused)),
+			     size_t chainidx __attribute__((unused)), int *al, void *add_arg __attribute__((unused)))
+{
+    rsl_state_t *st = get_rsl_state(s);
+    if (!st || st->client_recv_limit == 0 || st->server_recv_limit < 64)
+        return 0;
+    // OpenSSL always answers max_fragment_length, and a client that gets both extensions aborts (RFC 8449 section 5)
+    uint8_t mfl = SSL_SESSION_get_max_fragment_length(SSL_get_session(s));
+    if (mfl >= TLSEXT_max_fragment_length_512 && mfl <= TLSEXT_max_fragment_length_4096)
+	return 0;
+    // The limit holds from the first encrypted record on (RFC 8449 section 4).
+    size_t max_frag = st->client_recv_limit - rsl_type_byte(s);
+    if (max_frag > 16384)
+	max_frag = 16384;
+    if (!SSL_set_max_send_fragment(s, max_frag))	// below 512
+	return 0;
+
+    uint16_t *net_val = OPENSSL_malloc(sizeof(uint16_t));
+    if (!net_val) {
+        *al = SSL_AD_INTERNAL_ERROR;
+        return -1;
+    }
+
+    *net_val = htons(st->server_recv_limit + rsl_type_byte(s));
+    *out = (const unsigned char *)net_val;
+    *outlen = sizeof(uint16_t);
+    return 1;
+}
+
+static void rsl_server_free_cb(SSL *s __attribute__((unused)), unsigned int ext_type __attribute__((unused)),
+			      unsigned int context __attribute__((unused)), const unsigned char *out,
+			      void *add_arg __attribute__((unused)))
+{
+    OPENSSL_free((void *)out);
+}
+
+static int enable_server_record_size_limit(SSL_CTX *ctx)
+{
+    if (SSL_extension_supported(TLSEXT_TYPE_record_size_limit) == 1) // natively supported
+	return 1;
+
+    if (rsl_ex_idx == -1) {
+        rsl_ex_idx = SSL_get_ex_new_index(0, NULL, NULL, NULL, rsl_ex_free);
+        if (rsl_ex_idx < 0)
+	    return 0;
+    }
+
+    if (!SSL_CTX_add_custom_ext(ctx, TLSEXT_TYPE_record_size_limit,
+				SSL_EXT_CLIENT_HELLO | SSL_EXT_TLS1_2_SERVER_HELLO | SSL_EXT_TLS1_3_ENCRYPTED_EXTENSIONS,
+				rsl_server_add_cb, rsl_server_free_cb, NULL, rsl_server_parse_cb, NULL))
+	return 0;
+    return 1;
+}
+#endif
 #endif
