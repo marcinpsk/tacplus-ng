@@ -609,6 +609,27 @@ class CachedUserRealm(DaemonTestCase):
             self.assertEqual(c.pap("alice", "apw").status_name, "FAIL", "the parent took the password from its cache")
         self.assertEqual(stub.count(type="AUTH"), before + 1)
 
+    def test_password_change_requirement_for_a_static_user_of_the_child(self):
+        """"dev" has a static alice with "password pap = mavis"; the answer must still expire the cached alice of the parent."""
+        d, stub = self.dev("\tmavis cache timeout = 120\n" + BACKEND, "\t\tuser alice {\n\t\t\tpassword pap = mavis\n\t\t}\n")
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
+        stub.set(users={"alice": {"password": "apw", "mustchange": True}})
+        with d.connect(listener="dev") as c:
+            self.assertEqual(c.pap("alice", "apw").status_name, "FAIL")
+        before = stub.count(type="AUTH")
+        with d.connect() as c:
+            c.pap("alice", "apw")
+        self.assertEqual(stub.count(type="AUTH"), before + 1, "the parent took the password from its cache")
+
+    def test_realm_without_a_module_shares_the_cache_with_a_chap_backend(self):
+        """"chap backend = mavis" sets its prefetch, which a child realm does not inherit: the child must still share the cache."""
+        d, stub = self.dev("\tmavis cache timeout = 120\n" + BACKEND + "\tchap backend = mavis\n", "")
+        for listener in (None, "dev"):
+            with d.connect(listener=listener) as c:
+                self.assertEqual(c.pap("alice", "apw").status_name, "PASS", listener)
+        self.assertEqual([e["type"] for e in stub.requests()], ["AUTH"])
+
     def test_pap_prefetch_in_a_realm_without_a_module(self):
         """Only "dev" has "pap backend = mavis prefetch"; its INFO answer must not give the parent a PAP password."""
         d, stub = self.dev("\tmavis cache timeout = 120\n" + BACKEND, "\t\tpap backend = mavis prefetch\n",

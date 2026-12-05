@@ -6625,7 +6625,7 @@ int mavis_cache_shared(tac_realm *r, tac_realm *m)
 	return 0;
 #define SAME(A) ((r->A == TRISTATE_YES) == (m->A == TRISTATE_YES))
     if (!(SAME(mavis_userdb) && SAME(mavis_login) && SAME(mavis_pap) && SAME(mavis_chap) && SAME(mavis_mschap)
-	  && SAME(mavis_login_prefetch) && SAME(mavis_pap_prefetch) && SAME(mavis_chap_prefetch) && SAME(mavis_mschap_prefetch)
+	  && SAME(mavis_login_prefetch) && SAME(mavis_pap_prefetch)	// the chap and mschap prefetch come with their backends
 	  && SAME(mavis_noauthcache) && SAME(chalresp) && SAME(default_host->map_pap_to_login) && r->caching_period == m->caching_period && r->mavis_user_acl == m->mavis_user_acl))
 	return 0;
 #undef SAME
