@@ -166,6 +166,8 @@ struct mem;
 typedef struct mem mem_t;
 
 #ifdef WITH_SSL
+#define ALPN_RADIUS_1_1 "\012radius/1.1"	// RFC 9765, in ALPN wire format
+
 struct fingerprint {
     enum token type;
     union {
@@ -798,6 +800,7 @@ struct context {
 	BISTATE(reset_tcp);
 	BISTATE(udp);
 	BISTATE(radius_1_1);
+	BISTATE(alpn_offered);	/* the ClientHello has ALPN */
 	BISTATE(dtls_retransmitted);	/* the DTLS timer sent the flight again, no datagram of the peer since */
 	BISTATE(use_tls_psk);
 	BISTATE(tacacs_seen);	/* an earlier packet was TACACS+ */
@@ -987,6 +990,7 @@ tac_realm *lookup_sni(const char *, size_t, tac_realm *, char **, size_t *);
 #ifdef WITH_SSL
 int set_cert_time_check(X509_VERIFY_PARAM *, const tac_realm *);
 #endif
+int alpn_radius_1_1_only(tac_realm *);
 
 void eval_args(tac_session *, u_char *, u_char *, size_t);
 
