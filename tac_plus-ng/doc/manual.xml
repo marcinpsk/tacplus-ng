@@ -5003,11 +5003,21 @@ int async 1
           </tbody>
         </tgroup>
       </informaltable>
+      <para>Group searches: the back-end searches for the <literal>memberOf</literal> groups and the <literal>groupOfNames</literal> groups of the user as <literal>LDAP_USER</literal>, for each request type. For a login or a password change, it does these searches only after the check of the password (an INFO request, also the one of <literal>login backend = mavis prefetch</literal>, has no password check). For a password change, the back-end binds as the user only once. The back-end does not send an answer with fewer groups than <literal>LDAP_USER</literal> can see:</para>
+      <itemizedlist>
+        <listitem>
+          <para>A search that stops at a size limit, a <literal>memberOf</literal> value of a group that the server does not have, and a <literal>memberOf</literal> group that <literal>LDAP_USER</literal> cannot see give FAIL and a message on stderr. The back-end searches for a <literal>memberOf</literal> group only below <literal>LDAP_NESTED_GROUP_DEPTH</literal>. These faults come from the data of one user, so they do not let the fallback users log in.</para>
+        </listitem>
+        <listitem>
+          <para>Each other error of a group search is a backend error, for example a time limit, a lost connection, a continuation reference (also with a size limit) or an <literal>LDAP_BASE_GROUP</literal> that the server does not have.</para>
+        </listitem>
+      </itemizedlist>
       <section>
         <title>Multi-threaded LDAP Backend</title>
         <para><literal>ldapmavis-mt</literal> (<emphasis>mt</emphasis> stands for <emphasis>multi-threaded</emphasis>) basically evaluates the same envrionment variables as <literal>mavis_tacplus-ng_ldap.pl</literal>. It needs to be be invoked via the <literal>external-mt</literal> module and is suited for long-lasting authentication session, e.g. due to multi-factor authentication.</para>
         <para><literal>ldapmavis-mt</literal> does not read <literal>TLS_OPTIONS</literal>. It sets the TLS options of libldap from environment variables of the same names, e.g. <literal>LDAP_OPT_X_TLS_CACERTFILE</literal> or <literal>LDAP_OPT_X_TLS_PROTOCOL_MIN</literal>; see the <literal>ldap_set_option</literal> manual page and <literal>ldapmavis-mt -h</literal> for the list. The back-end checks the certificate of the server: <literal>LDAP_OPT_X_TLS_REQUIRE_CERT</literal> defaults to <literal>LDAP_OPT_X_TLS_DEMAND</literal>. Set <literal>LDAP_OPT_X_TLS_CACERTFILE</literal> to the CA of the server, or set <literal>LDAP_OPT_X_TLS_REQUIRE_CERT</literal> to <literal>LDAP_OPT_X_TLS_NEVER</literal> to turn the check off.</para>
         <screen xml:space="preserve">setenv LDAP_OPT_X_TLS_CACERTFILE = "/path/to/ca.pem"</screen>
+        <para><literal>ldapmavis-mt</literal> stops each search at <literal>LDAP_SIZELIMIT</literal> entries (default: <literal>100</literal>). It waits up to <literal>LDAP_TIMEOUT</literal> seconds (default: <literal>30</literal>) for each result of a group search. Set <literal>LDAP_SIZELIMIT</literal> above the number of groups that one search can find.</para>
         <para>StartTLS: on an <literal>ldap://</literal> URL, <literal>ldapmavis-mt</literal> reads the root DSE without a bind. If the server offers StartTLS there, the back-end starts TLS before the first bind. A failed StartTLS is a backend error. Two variables change this:</para>
         <itemizedlist>
           <listitem>
