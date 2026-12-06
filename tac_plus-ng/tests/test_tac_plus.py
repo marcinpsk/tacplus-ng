@@ -14,7 +14,7 @@ import unittest
 from tactest import GROUP_DB, LINUX, DaemonTestCase, Stub, config, prefix, run_with_group_db, sample
 from tactest.daemon import parse_only
 from tactest.tacacs import AUTHEN_SVC_ENABLE, AUTHEN_TYPE_ASCII, Packet
-from test_process import DoneMessagesWaitForSpawnd
+from test_process import DoneMessagesWaitForSpawnd, RetiringWorkerTests
 
 TAC_PLUS = os.access(os.path.join(prefix(), "sbin", "tac_plus"), os.X_OK)
 
@@ -59,6 +59,11 @@ class Smoke(TacPlusTestCase):
 
 @unittest.skipUnless(LINUX, "processes are found through /proc")
 class DoneMessages(DoneMessagesWaitForSpawnd, TacPlusTestCase):
+    CONFIG = "\tuser = alice { pap = clear alicepw }\n"
+
+
+@unittest.skipUnless(LINUX, "processes are found through /proc")
+class RetiringWorker(RetiringWorkerTests, TacPlusTestCase):
     CONFIG = "\tuser = alice { pap = clear alicepw }\n"
 
 
