@@ -102,7 +102,11 @@ LDAP_SKIP_STARTTLS
 	Default: 0
 
 FLAG_CHPW
-	Permit password changes via this backend.
+	Permit password changes via this backend. If unset, the backend
+	refuses a password change with "Password change is not supported.".
+	With FLAG_AUTHORIZE_ONLY, the backend does its account checks, then
+	the next module gets the password change.
+	It also gets it for a user that LDAP_FILTER_CHPW does not find.
 	Default: unset
 
 FLAG_PWPOLICY
@@ -493,7 +497,11 @@ while ($in = <>) {
 				goto fail if ($mesg->code == LDAP_INVALID_CREDENTIALS || $mesg->code == LDAP_CONSTRAINT_VIOLATION);
 				goto fatal;
 			}
-		} elsif (defined ($flag_chpass) && ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_CHPW)){
+		} elsif ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_CHPW){
+			unless (defined($flag_chpass)) {
+				$V[AV_A_USER_RESPONSE] = "Password change is not supported.";
+				goto fail;
+			}
 			if (defined($flag_pwpolicy)) {
 				# Reject passwords that are obviously too weak:
 				if ($V[AV_A_PASSWORD_NEW] =~ /^.?.?.?.?.?.?.?$/ || $V[AV_A_PASSWORD_NEW] !~ /\d/
@@ -659,6 +667,9 @@ while ($in = <>) {
 				$V[AV_A_USER_RESPONSE] = "Password has expired.";
 				goto fail;
 			}
+			# this module does not check CHAP, MS-CHAP or MFA: the next module, if any, does; the result stays
+			goto pass unless grep { $_ eq $V[AV_A_TACTYPE] }
+				(AV_V_TACTYPE_AUTH, AV_V_TACTYPE_CHPW, AV_V_TACTYPE_INFO, AV_V_TACTYPE_CHAL);
 			$V[AV_A_RESULT] = AV_V_RESULT_OK;
 		}
 	} else {
@@ -674,6 +685,7 @@ fail:
 
 down:
 	$V[AV_A_RESULT] = AV_V_RESULT_NOTFOUND;
+pass:
 	$result = MAVIS_DOWN;
 	goto bye;
 
