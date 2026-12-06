@@ -532,7 +532,8 @@ static void getsym(struct sym *sym)
 	    sym->code = S_string;
 	    sym->quoted = 1;
 	    sym_getchar(sym);
-	    substitute_envvar(sym);
+	    if (!sym->flag_prohibit_envvar)
+		substitute_envvar(sym);
 	    return;
 	case '/':
 	    if (sym->flag_parse_pcre) {
@@ -2062,6 +2063,7 @@ int sym_normalize_cond_start(struct sym *sym, mem_t *mem, struct sym **mysym)
 	(*mysym)->line = sym->line;
 	(*mysym)->tlen = (*mysym)->len = (int) (b - buf);
 	(*mysym)->tin = (*mysym)->in = buf;
+	(*mysym)->flag_prohibit_envvar = sym->flag_prohibit_envvar;
 	sym_init(*mysym);
 	return -1;
     }
