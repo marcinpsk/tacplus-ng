@@ -1966,6 +1966,23 @@ class CachedUserRealm(DaemonTestCase):
             self.assertEqual(c.mschap("bob", "bpw").status_name, "FAIL")
 
     @unittest.skipUnless("openssl" in features(), "MS-CHAP needs a build with OpenSSL")
+    def test_mschap_validity_cleanup_keeps_worker_for_user_networks(self):
+        body = "\tmavis cache timeout = 120\n\tms-chap backend = mavis prefetch\n"
+        d = self.start_daemon(body + Stub.module(childs=(1, 1)) + BACKEND + PERMIT)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "apw"}}, result={"MSCH": "ACK"})
+        with d.connect() as c:
+            self.assertEqual(c.mschap("alice", "apw").status_name, "PASS")
+            workers = dict(d.workers())
+            profile = "{ net localnet { address = 198.18.0.0/15 } }"
+            stub.set(users={"alice": {"password": "apw", "profile": profile}}, result={"MSCH": "ACK"})
+            self.assertEqual(c.mschap("alice", "apw").status_name, "PASS")
+            stub.set(users={"alice": {"password": "apw"}}, result={"MSCH": "ACK"})
+            self.assertEqual(c.mschap("alice", "apw").status_name, "PASS")
+            self.assertEqual(dict(d.workers()), workers)
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "MSCH", "MSCH", "MSCH"])
+
+    @unittest.skipUnless("openssl" in features(), "MS-CHAP needs a build with OpenSSL")
     def test_mschap_validity_check_ignores_time_specifications(self):
         module = Stub.module(childs=(1, 1), script="""
         script out {

@@ -5268,8 +5268,9 @@ static void parse_dacl(struct sym *sym, tac_realm *r)
     RB_insert(r->dacls, add_dacl(name, name_len, sym, r, mem_create(M_LIST)));
 }
 
-static void radix_drop1(radixtree_t *t)
+static void radix_drop1(void *payload)
 {
+    radixtree_t *t = payload;
     radix_drop(&t, NULL);
 }
 
