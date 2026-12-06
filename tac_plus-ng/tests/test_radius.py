@@ -419,6 +419,7 @@ class MessageAuthenticatorRequired(DaemonTestCase):
         self.assertEqual(r.code_name, "Accounting-Response", r)
 
 
+@needs_loopback_net
 class DroppedDatagram(DaemonTestCase):
     """The worker drops a UDP datagram that is not RADIUS; it must close the socket that spawnd passed with it.
 
@@ -539,6 +540,32 @@ class DroppedDatagram(DaemonTestCase):
     def test_datagram_without_a_dictionary_keeps_the_least_recently_used_connection(self):
         self.assertLruConnectionKept("", radius.Packet(radius.ACCESS_REQUEST).encode())
 
+    @unittest.skipUnless(LINUX, "the user count of spawnd from its process title")
+    def test_datagram_shorter_than_the_header_gets_no_context(self):
+        """A datagram with a RADIUS length field equal to its size, but shorter than the RADIUS header, is dropped.
+
+        It made a context that waited for the rest of the header, with a user.
+        """
+        d = self.start_daemon(POLICY, udp=True)
+        for datagram in (b"\x01\x00\x00\x04", b"\x01\x00\x00\x13" + bytes(15)):
+            with self.subTest(len(datagram)):
+                self.radius(SECRET, daemon=d, source=NAS).send_raw(datagram)
+                self.wait_udp_listener_read(d)
+                deadline = time.monotonic() + 3.0
+                while d.users() and time.monotonic() < deadline:
+                    select.select([], [], [], 0.05)
+                self.assertEqual(d.users(), 0, "users of spawnd")
+
+    def test_request_after_a_header_only_request(self):
+        """A request of only a RADIUS header has no data to read: the context must not take the next request for it.
+
+        The read of the empty data waited for the next datagram, took it, and ended the context.
+        """
+        c = self.radius(SECRET, source=NAS)
+        c.send_raw(radius.Packet(radius.ACCESS_REQUEST).encode())
+        r = c.access_request("alice", "alicepw", message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Accept", r)
+
     @unittest.skipUnless(LINUX, "sockets through /proc")
     @needs_loopback_net
     def test_bad_datagrams_do_not_use_up_the_user_limit(self):
@@ -551,6 +578,61 @@ class DroppedDatagram(DaemonTestCase):
         self.assertReplySocketsClosed(before, d)
         r = self.radius(SECRET, daemon=d, source=NAS).access_request("alice", "alicepw", message_authenticator=True)
         self.assertEqual(r.code_name, "Access-Accept", r)
+
+
+@needs_loopback_net
+class ClientBurst(DaemonTestCase):
+    """Many new RADIUS/UDP clients at once: each request goes to the context of its own client.
+
+    spawnd binds a socket for a new client to the address and port of the
+    listener, and then connects it to the client. A datagram of another client
+    that came between the two stayed on that socket, and the worker read it
+    in the wrong context: the Message-Authenticator check failed, and that
+    client got no reply.
+    """
+
+    CLIENTS = 200
+
+    def burst(self, d):
+        """Every client sends its request before any reply is read; the failures, as text."""
+        clients = []
+        try:
+            for _ in range(self.CLIENTS):
+                clients.append(d.radius(SECRET, source=NAS))
+            requests = [c.pap_request("alice", "alicepw") for c in clients]
+            for c, req in zip(clients, requests):
+                c.send_raw(req.encode(c.secret, message_authenticator=True))
+            deadline = time.monotonic() + 10.0
+            failed = []
+            for c, req in zip(clients, requests):
+                c.sock.settimeout(max(0.1, deadline - time.monotonic()))
+                try:
+                    r = c.reply(req)
+                    if r.code_name != "Access-Accept":
+                        failed.append(r.code_name)
+                except (TimeoutError, radius.ProtocolError) as e:
+                    failed.append(type(e).__name__)
+            return failed
+        finally:
+            for c in clients:
+                c.close()
+
+    @unittest.skipUnless("openssl" in features(), "the Message-Authenticator needs a build with OpenSSL")
+    def test_many_clients_at_once(self):
+        d = self.start_daemon(POLICY, udp=True, spawnd="\tspawn { users max = %d }\n" % (4 * self.CLIENTS))
+        for _ in range(3):
+            failed = self.burst(d)
+            self.assertEqual(failed, [], "%d of %d clients got no Access-Accept" % (len(failed), self.CLIENTS))
+
+    @unittest.skipUnless("openssl" in features(), "the Message-Authenticator needs a build with OpenSSL")
+    @unittest.skipUnless(LINUX, "workers through /proc")
+    def test_many_clients_at_once_with_two_workers(self):
+        d = self.start_daemon(POLICY, udp=True,
+                              spawnd="\tspawn { instances min = 2 instances max = 2 users max = %d }\n" % (2 * self.CLIENTS))
+        self.assertEqual(len(d.workers()), 2)
+        for _ in range(3):
+            failed = self.burst(d)
+            self.assertEqual(failed, [], "%d of %d clients got no Access-Accept" % (len(failed), self.CLIENTS))
 
 
 @needs_loopback_net

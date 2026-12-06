@@ -426,6 +426,7 @@ struct common_data {
     int (*scm_recv_msg)(int, struct scm_data_accept *, size_t, int *);
     void (*scm_accept)(int, struct scm_data_accept *);
     void (*scm_udpdata)(int, struct scm_data_udp *);
+    void (*scm_udpreturn)(struct scm_data_udpreturn *);
 };
 
 extern struct common_data common_data;

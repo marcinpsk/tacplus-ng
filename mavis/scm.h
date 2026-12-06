@@ -11,8 +11,10 @@
 #ifndef __SCM_H__
 #define __SCM_H__
 
+#include "misc/net.h"
+
 enum scm_token { SCM_DONE = 0, SCM_KEEPALIVE, SCM_MAY_DIE, SCM_DYING, SCM_BAD_CFG, SCM_MAX,
-    SCM_ACCEPT, SCM_UDPDATA,
+    SCM_ACCEPT, SCM_UDPDATA, SCM_UDPRETURN,
 };
 
 struct scm_data {
@@ -41,6 +43,20 @@ struct scm_data_udp {
     int aaa_protocol;
     u_int flags;
     char realm[SCM_REALM_SIZE];
+    short data_len;
+    u_char data[] __attribute__((aligned(8)));
+};
+
+#define SCM_UDP_DATA_MAX 4096	// the largest datagram that spawnd passes
+
+#define SCM_SECRET "SPAWND_SECRET"	// environment of a worker: the random secret of its spawnd, in hex
+#define SCM_SECRET_LEN 32
+
+// To spawnd: a datagram of another client that the socket of a UDP client got (spawnd_udp_return()).
+struct scm_data_udpreturn {
+    enum scm_token type;
+    sockaddr_union peer;	// the client that sent it
+    sockaddr_union local;	// the address and port that it came to
     short data_len;
     u_char data[] __attribute__((aligned(8)));
 };

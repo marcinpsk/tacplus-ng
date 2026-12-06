@@ -66,6 +66,7 @@
 OSSL_PROVIDER *ossl_legacy = NULL;
 OSSL_PROVIDER *ossl_default = NULL;
 #endif
+#include <openssl/hmac.h>
 #endif
 
 static const char rcsid[] __attribute__((used)) = "$Id$";
@@ -353,6 +354,7 @@ static void accept_control_final(struct context *);
 static void accept_control_common(int, struct scm_data_accept_ext *, sockaddr_union *, u_char *, size_t);
 static void accept_control_singleprocess(int, struct scm_data_accept *);
 static void accept_control_udp_singleprocess(int s, struct scm_data_udp *sd);
+static void accept_control_udp(int s, struct scm_data_udp *sd);
 static void accept_control_raw(int, struct scm_data_accept_ext *);
 static void accept_control_px(int, struct scm_data_accept_ext *);
 #if defined(WITH_SSL)
@@ -361,9 +363,16 @@ static void accept_control_tls(struct context *, int);
 #endif
 static void setup_signals(void);
 
+#if defined(WITH_SSL) && !defined(OPENSSL_IS_BORINGSSL)
+static void dtls_secret_init(void);
+#endif
+
 int main(int argc, char **argv, char **envp)
 {
     scm_main(argc, argv, envp);
+#if defined(WITH_SSL) && !defined(OPENSSL_IS_BORINGSSL)
+    dtls_secret_init();
+#endif
 
     cfg_init();
 
@@ -428,12 +437,68 @@ int main(int argc, char **argv, char **envp)
     io_main(common_data.io);
 }
 
+// spawnd binds the socket of a UDP client before connect(), so a datagram of another client can wait on it: spawnd gets it back.
+static void udp_return(int s, sockaddr_union *from, void *data, size_t len)
+{
+    struct scm_data_udpreturn *sd = alloca(sizeof(struct scm_data_udpreturn) + SCM_UDP_DATA_MAX);
+    socklen_t local_len = (socklen_t) sizeof(sd->local);
+    char buf[INET6_ADDRSTRLEN];
+    if (len < 1 || len > SCM_UDP_DATA_MAX || getsockname(s, &sd->local.sa, &local_len) || (!ctx_spawnd && !common_data.singleprocess)) {
+	report(NULL, LOG_INFO, ~0, "datagram from %s on the socket of another UDP client dropped", su_ntoa(from, buf, sizeof(buf)) ? buf : "<unknown>");
+	return;
+    }
+    sd->type = SCM_UDPRETURN;
+    sd->peer = *from;
+    sd->data_len = (short) len;
+    memcpy(sd->data, data, len);
+    if (common_data.scm_send_msg(ctx_spawnd ? ctx_spawnd->sock : -1, (struct scm_data *) sd, -1))
+	report(NULL, LOG_INFO, ~0, "datagram from %s on the socket of another UDP client not given back to spawnd", su_ntoa(from, buf, sizeof(buf)) ? buf : "<unknown>");
+}
+
+// recv() on the socket of the UDP client peer
+static ssize_t udp_recv(int s, sockaddr_union *peer, void *buf, size_t len)
+{
+    for (;;) {
+	sockaddr_union from = { 0 };
+	socklen_t from_len = (socklen_t) sizeof(from);
+	ssize_t res;
+	do
+	    res = recvfrom(s, buf, len, 0, &from.sa, &from_len);
+	while (res < 0 && errno == EINTR);
+	if (res < 0 || (su_equal(&from, peer) && (from.sa.sa_family != AF_INET6 || from.sin6.sin6_scope_id == peer->sin6.sin6_scope_id)))
+	    return res;
+	udp_return(s, &from, buf, (size_t) res);
+    }
+}
+
+// Close the socket of a UDP client. No context reads the datagrams that wait on it, also those of the client
+// (the second ClientHello after a HelloVerifyRequest): they go back to spawnd.
+static void udp_close(struct io_context *io, int s)
+{
+    for (int i = 0; i < 64; i++) {	// a client that keeps sending does not hold the worker
+	u_char buf[SCM_UDP_DATA_MAX];
+	sockaddr_union from = { 0 };
+	socklen_t from_len = (socklen_t) sizeof(from);
+	ssize_t res;
+	do
+	    res = recvfrom(s, buf, sizeof(buf), MSG_DONTWAIT, &from.sa, &from_len);
+	while (res < 0 && errno == EINTR);
+	if (res < 0)
+	    break;
+	udp_return(s, &from, buf, (size_t) res);
+    }
+    if (io)
+	io_close(io, s);
+    else
+	close(s);
+}
+
 #ifdef WITH_SSL
 void update_bio(struct context *ctx)
 {
     if (ctx->rbio) {
 	char buf[8192];
-	ssize_t len = Read(ctx->sock, buf, sizeof(buf));
+	ssize_t len = udp_recv(ctx->sock, &ctx->udp_peer, buf, sizeof(buf));
 	if (len > 0)
 	    BIO_write(ctx->rbio, buf, len);
     }
@@ -468,7 +533,11 @@ static str_t msgid_ ## A = { .txt = B, .len = sizeof(B) - 1 }
 	struct linger linger = {.l_onoff = 1 };;
 	setsockopt(ctx->sock, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger));
     }
-    io_close(ctx->io, ctx->sock);
+    int udp_sock = -1;		// closed after SCM_DONE: spawnd then has room for the datagrams that go back
+    if (ctx->udp)
+	udp_sock = ctx->sock;
+    else
+	io_close(ctx->io, ctx->sock);
     ctx->sock = -1;
 
     for (rb_node_t * u, *t = RB_first(ctx->sessions); t; t = u) {
@@ -499,6 +568,8 @@ static str_t msgid_ ## A = { .txt = B, .len = sizeof(B) - 1 }
 
     users_dec();
     context_lru_remove(ctx);
+    if (udp_sock > -1)
+	udp_close(ctx->io, udp_sock);
     mem_destroy(ctx->mem);
 
     if (common_data.debug & DEBUG_TACTRACE_FLAG)
@@ -631,10 +702,7 @@ static void accept_control_singleprocess(int s, struct scm_data_accept *sd)
 
 static void accept_control_udp_singleprocess(int s, struct scm_data_udp *sd)
 {
-    struct scm_data_accept_ext sd_ext = {.sd_udp = *sd };
-    set_sd_realm(-1, &sd_ext);
-    users_inc();
-    accept_control_common(s, &sd_ext, NULL, sd->data, sd->data_len);
+    accept_control_udp(s, sd);
 }
 
 static void accept_control_raw(int s, struct scm_data_accept_ext *sd)
@@ -1906,6 +1974,7 @@ static void accept_control_common(int s, struct scm_data_accept_ext *sd_ext, soc
 #endif
     if (inject_buf) {
 	ctx->udp = BISTATE_YES;
+	ctx->udp_peer = peer;
 	ctx->inject_buf = mem_alloc(ctx->mem, INJECT_BUF_SIZE);
 	memcpy(ctx->inject_buf, inject_buf, inject_len);
 	ctx->inject_len = inject_len;
@@ -1987,13 +2056,19 @@ ssize_t recv_inject(struct context *ctx, void *buf, size_t len, int flags, enum 
     ssize_t res = -1;
     errno = 0;
 
+    if (ctx->inject_buf && !len) {
+	*status = io_status_ok;	// a RADIUS packet of only a header: no more to read
+	return 0;
+    }
     if (ctx->inject_buf) {
 	if (!ctx->inject_len) {
-	    res = Recv(ctx->sock, ctx->inject_buf, INJECT_BUF_SIZE, 0);
+	    res = udp_recv(ctx->sock, &ctx->udp_peer, ctx->inject_buf, INJECT_BUF_SIZE);
 	    if (res > -1)
 		ctx->inject_len = res;
 	}
-	if (ctx->inject_len == ctx->inject_off)
+	if (res < 0 && !ctx->inject_len)
+	    ;			// no datagram of the client: retry, or an error
+	else if (ctx->inject_len == ctx->inject_off)
 	    res = 0;
 	else if (ctx->inject_len > ctx->inject_off) {
 	    if (ctx->inject_len - ctx->inject_off < len)
@@ -2021,6 +2096,211 @@ ssize_t recv_inject(struct context *ctx, void *buf, size_t len, int flags, enum 
 
     return res;
 }
+
+#if defined(WITH_SSL) && !defined(OPENSSL_IS_BORINGSSL)
+#define DTLS_COOKIE_LEN 32	// HMAC-SHA256
+#define DTLS_COOKIE_PERIOD 60	// seconds: the cookie key changes, and the key before stays valid for one more period
+#define DTLS_HVR_LEN (DTLS1_RT_HEADER_LENGTH + DTLS1_HM_HEADER_LENGTH + 3 + DTLS_COOKIE_LEN)
+
+static u_char dtls_secret[SCM_SECRET_LEN];
+static int dtls_secret_ok = 0;
+
+// spawnd sends a client to any worker, so all workers of one spawnd make the same cookies.
+static void dtls_secret_init(void)
+{
+    char *e = getenv(SCM_SECRET);
+    if (e && strlen(e) == 2 * SCM_SECRET_LEN) {
+	dtls_secret_ok = 1;
+	for (int i = 0; i < SCM_SECRET_LEN; i++) {
+	    unsigned int b = 0;
+	    if (sscanf(e + 2 * i, "%2x", &b) != 1)
+		dtls_secret_ok = 0;
+	    dtls_secret[i] = (u_char) b;
+	}
+    }
+    unsetenv(SCM_SECRET);	// MAVIS backends and other children do not get it
+}
+
+static size_t dtls_cookie_address(const sockaddr_union *su, u_char *p)
+{
+    switch (su->sa.sa_family) {
+    case AF_INET:
+	memcpy(p, &su->sin.sin_addr, 4);
+	memcpy(p + 4, &su->sin.sin_port, 2);
+	return 6;
+    case AF_INET6:
+	memcpy(p, &su->sin6.sin6_addr, 16);
+	memcpy(p + 16, &su->sin6.sin6_port, 2);
+	memcpy(p + 18, &su->sin6.sin6_scope_id, 4);
+	return 22;
+    }
+    return 0;
+}
+
+// The cookie for the UDP client socket s: HMAC of the peer and local address and port. Its key comes from the
+// secret of spawnd and the current period (age 0) or the period before (age 1).
+static int dtls_cookie(int s, int age, u_char *cookie)
+{
+    static int reported = 0;
+    if (!dtls_secret_ok) {
+	if (!reported++)
+	    report(NULL, LOG_ERR, ~0, "no secret from spawnd for DTLS cookies: RADIUS/DTLS clients are dropped");
+	return 0;
+    }
+    sockaddr_union peer = { 0 }, local = { 0 };
+    socklen_t peer_len = (socklen_t) sizeof(peer), local_len = (socklen_t) sizeof(local);
+    if (getpeername(s, &peer.sa, &peer_len) || getsockname(s, &local.sa, &local_len))
+	return 0;
+
+    uint64_t period = (uint64_t) io_now.tv_sec / DTLS_COOKIE_PERIOD - (uint64_t) age;
+    u_char p[8];
+    for (int i = 0; i < 8; i++)
+	p[i] = (u_char) (period >> (56 - 8 * i));
+    u_char key[EVP_MAX_MD_SIZE];
+    unsigned int key_len = 0;
+    if (!HMAC(EVP_sha256(), dtls_secret, (int) sizeof(dtls_secret), p, sizeof(p), key, &key_len))
+	return 0;
+
+    u_char data[44];
+    size_t len = dtls_cookie_address(&peer, data);
+    len += dtls_cookie_address(&local, data + len);
+    unsigned int cookie_len = 0;
+    return HMAC(EVP_sha256(), key, (int) key_len, data, len, cookie, &cookie_len) && cookie_len == DTLS_COOKIE_LEN;
+}
+
+static int dtls_cookie_valid(int s, const u_char *cookie, size_t len)
+{
+    u_char c[DTLS_COOKIE_LEN];
+    for (int age = 0; age < 2; age++)
+	if (len == DTLS_COOKIE_LEN && dtls_cookie(s, age, c) && !CRYPTO_memcmp(c, cookie, DTLS_COOKIE_LEN))
+	    return 1;
+    return 0;
+}
+
+struct dtls_hello {
+    const u_char *cookie;
+    size_t cookie_len;
+};
+
+// A ClientHello in one record of epoch 0, not fragmented (DTLSv1_listen() takes no fragments). 0: none
+static int dtls_hello_parse(const u_char *data, size_t len, struct dtls_hello *hello)
+{
+    const u_char *h = data + DTLS1_RT_HEADER_LENGTH;
+    if (len < DTLS1_RT_HEADER_LENGTH + DTLS1_HM_HEADER_LENGTH || data[0] != SSL3_RT_HANDSHAKE || data[1] != 0xfe || data[3] || data[4]
+	|| h[0] != SSL3_MT_CLIENT_HELLO)
+	return 0;
+    size_t record_len = ((size_t) data[11] << 8) | data[12];
+    size_t msg_len = ((size_t) h[1] << 16) | ((size_t) h[2] << 8) | h[3];
+    size_t frag_off = ((size_t) h[6] << 16) | ((size_t) h[7] << 8) | h[8];
+    size_t frag_len = ((size_t) h[9] << 16) | ((size_t) h[10] << 8) | h[11];
+    if (DTLS1_RT_HEADER_LENGTH + record_len > len || frag_off || frag_len != msg_len || DTLS1_HM_HEADER_LENGTH + msg_len > record_len)
+	return 0;
+    const u_char *p = h + DTLS1_HM_HEADER_LENGTH, *end = p + msg_len;
+    if (end - p < 2 + SSL3_RANDOM_SIZE + 1)
+	return 0;
+    p += 2 + SSL3_RANDOM_SIZE;
+    if (p + 1 + *p >= end)	// session id
+	return 0;
+    p += 1 + *p;
+    if (p + 1 + *p > end)	// cookie
+	return 0;
+    hello->cookie = p + 1;
+    hello->cookie_len = *p;
+    p += 1 + *p;
+    if (p + 2 > end || ((p[0] << 8) | p[1]) < 2 || p + 2 + ((p[0] << 8) | p[1]) > end)	// cipher suites
+	return 0;
+    p += 2 + ((p[0] << 8) | p[1]);
+    if (p >= end || !*p || p + 1 + *p > end)	// compression methods
+	return 0;
+    p += 1 + *p;
+    if (p == end)		// no extensions
+	return 1;
+    if (p + 2 > end || p + 2 + ((p[0] << 8) | p[1]) != end)
+	return 0;
+    for (p += 2; p < end; p += 4 + ((p[2] << 8) | p[3]))
+	if (p + 4 > end || p + 4 + ((p[2] << 8) | p[3]) > end)
+	    return 0;
+    return 1;
+}
+
+// RFC 6347 4.2.1: the HelloVerifyRequest for the ClientHello data, with the cookie of the client socket s.
+static int dtls_send_hvr(int s, const u_char *data)
+{
+    u_char hvr[DTLS_HVR_LEN] = { 0 };
+    u_char cookie[DTLS_COOKIE_LEN];
+    if (!dtls_cookie(s, 0, cookie))
+	return 0;
+    const u_char *h = data + DTLS1_RT_HEADER_LENGTH;
+    // DTLS 1.0 in the record and the message; the epoch, record sequence and message sequence of the ClientHello
+    hvr[0] = SSL3_RT_HANDSHAKE;
+    hvr[1] = DTLS1_VERSION >> 8;
+    hvr[2] = DTLS1_VERSION & 0xff;
+    memcpy(hvr + 3, data + 3, 8);
+    hvr[12] = DTLS1_HM_HEADER_LENGTH + 3 + DTLS_COOKIE_LEN;
+    u_char *m = hvr + DTLS1_RT_HEADER_LENGTH;
+    m[0] = DTLS1_MT_HELLO_VERIFY_REQUEST;
+    m[3] = m[11] = 3 + DTLS_COOKIE_LEN;	// length and fragment length
+    m[4] = h[4];
+    m[5] = h[5];
+    m[12] = DTLS1_VERSION >> 8;
+    m[13] = DTLS1_VERSION & 0xff;
+    m[14] = DTLS_COOKIE_LEN;
+    memcpy(m + 15, cookie, DTLS_COOKIE_LEN);
+    return send(s, hvr, sizeof(hvr), 0) == (ssize_t) sizeof(hvr);
+}
+
+// The first datagram of a DTLS client, before it gets a context: only a ClientHello with a valid cookie goes on.
+// Without one, it gets a HelloVerifyRequest (RFC 6347 4.2.1), and nothing stays. This also applies to a ClientHello
+// that offers DTLS 1.3: OpenSSL has no stateless HelloRetryRequest for a ClientHello that comes to another SSL_CTX
+// (RFC 9147 5.1), so the client continues with DTLS 1.2 (DTLSv1_listen()). 1: go on; 0: drop
+static int dtls_hello_check(int s, const u_char *data, size_t len)
+{
+    struct dtls_hello hello;
+    if (!dtls_hello_parse(data, len, &hello))
+	return 0;
+    if (hello.cookie_len && dtls_cookie_valid(s, hello.cookie, hello.cookie_len))
+	return 1;
+    if (!dtls_send_hvr(s, data))
+	report(NULL, LOG_DEBUG, DEBUG_PACKET_FLAG, "HelloVerifyRequest not sent: %s", strerror(errno));
+    return 0;
+}
+
+// The cookie callbacks of the DTLS SSL_CTX, for DTLSv1_listen().
+static int dtls_cookie_generate(SSL *ssl, unsigned char *cookie, unsigned int *cookie_len)
+{
+    struct context *ctx = SSL_get_app_data(ssl);
+    if (!ctx || !dtls_cookie(ctx->sock, 0, cookie))
+	return 0;
+    *cookie_len = DTLS_COOKIE_LEN;
+    return 1;
+}
+
+static int dtls_cookie_verify(SSL *ssl, const unsigned char *cookie, unsigned int cookie_len)
+{
+    struct context *ctx = SSL_get_app_data(ssl);
+    return ctx && dtls_cookie_valid(ctx->sock, cookie, cookie_len);
+}
+
+void dtls_cookie_callbacks(SSL_CTX *ctx)
+{
+    SSL_CTX_set_cookie_generate_cb(ctx, dtls_cookie_generate);
+    SSL_CTX_set_cookie_verify_cb(ctx, dtls_cookie_verify);
+}
+
+// The first datagram is a ClientHello with a cookie: DTLSv1_listen() checks it and takes it as the second message.
+static int dtls_listen(SSL *ssl)
+{
+#ifdef LIBRESSL_VERSION_NUMBER
+    sockaddr_union peer;
+    return (int) DTLSv1_listen(ssl, &peer);
+#else
+    BIO_ADDR *peer = BIO_ADDR_new();
+    int r = peer ? DTLSv1_listen(ssl, peer) : -1;
+    BIO_ADDR_free(peer);
+    return r;
+#endif
+}
+#endif
 
 #ifdef WITH_SSL
 static int dtls_ver_ok(u_int ver, u_char v)
@@ -2174,14 +2454,6 @@ static void accept_control_check_tls(struct context *ctx, int cur __attribute__(
     u_char tmp[TLS_PEEK_LEN];
     if (recv_inject(ctx, tmp, sizeof(tmp), MSG_PEEK, NULL) == (ssize_t) sizeof(tmp)) {
 	int dtls = ctx->udp ? dtls_record_type(ctx->tls_versions, tmp, sizeof(tmp)) : 0;
-	if (dtls == 0x17) {
-	    // DTLS Application Data, but we haven't seen the handshake, possibly due to a daemon
-	    // restart. Just return some junk data back , the peer is likely to retry with a new handshake.
-	    char junk[128] = { 0 };
-	    UNUSED_RESULT(Write(ctx->sock, junk, sizeof(junk)));
-	    cleanup(ctx, ctx->sock);
-	    return;
-	}
 	if (ctx->tls_autodetect == TRISTATE_YES && tmp[0] == 0x16) {
 	    if (ctx->udp)
 		ctx->use_dtls = (dtls == 0x16) ? BISTATE_YES : BISTATE_NO;
@@ -2317,6 +2589,13 @@ static void accept_control_check_tls_final(struct context *ctx)
 		SSL_set0_rbio(ctx->tls, ctx->rbio);
 		BIO_write(ctx->rbio, ctx->inject_buf, ctx->inject_len);
 		mem_free(ctx->mem, &ctx->inject_buf);
+#ifndef OPENSSL_IS_BORINGSSL
+		// dtls_hello_check() passed the first datagram: a ClientHello with a valid cookie
+		if (dtls_listen(ctx->tls) != 1) {
+		    reject_conn(ctx, "DTLS cookie", __func__, __LINE__);
+		    return;
+		}
+#endif
 	    }
 	}
 	if (!ctx->tls) {	// "tls psk = yes" without a certificate, and no PSK in the handshake
@@ -2392,6 +2671,16 @@ static void accept_control_final(struct context *ctx)
     tac_read(ctx, ctx->sock);
 }
 
+// A DTLS listener without auto-detection takes no plain RADIUS: accept_control_common() would set use_dtls.
+static int udp_takes_plain(struct scm_data_udp *sd __attribute__((unused)), tac_realm *r __attribute__((unused)))
+{
+#ifdef WITH_SSL
+    return !sd->tls_versions || tls_autodetect_on(r, sd->flags);
+#else
+    return 1;
+#endif
+}
+
 // A DTLS record has no RADIUS length field: decide as accept_control_common() and accept_control_check_tls() do.
 static int udp_is_dtls(struct scm_data_udp *sd __attribute__((unused)), tac_realm *r __attribute__((unused)))
 {
@@ -2414,6 +2703,63 @@ static int udp_dtls_after_tls_error(struct scm_data_udp *sd, tac_realm *r)
 	&& dtls_record_type(sd->tls_versions ? sd->tls_versions : dtls_default_versions(), sd->data, sd->data_len) == 0x16;
 }
 #endif
+
+// The realm that accept_control_common() takes for the client of the UDP socket s: that of the device, with its target-realm.
+static tac_realm *udp_realm(int s, struct scm_data_accept_ext *sd_ext)
+{
+    tac_realm *r = set_sd_realm(s, sd_ext);
+    sockaddr_union peer = { 0 };
+    socklen_t peer_len = (socklen_t) sizeof(peer);
+    radixtree_t *rxt = lookup_hosttree(r);
+    if (!rxt || getpeername(s, &peer.sa, &peer_len))
+	return r;
+    struct in6_addr addr;
+    su_convert(&peer, AF_INET);
+    su_ptoh(&peer, &addr);
+    check_aggregate(r, &addr, S_device);
+    tac_host *h = radix_lookup(rxt, &addr, NULL);
+    if (h) {
+	complete_host(h);
+	if (h->target_realm)
+	    r = h->target_realm;
+    }
+    return r;
+}
+
+// The first datagram of a new UDP client: a RADIUS packet, or a DTLS ClientHello with a valid cookie, makes a context.
+static void accept_control_udp(int s, struct scm_data_udp *sd)
+{
+    struct scm_data_accept_ext sd_ext = {.sd_udp = *sd };
+    if (s > -1 && rad_dict_initialized()) {
+	tac_realm *r = udp_realm(s, &sd_ext);
+	size_t len = (size_t) sd->data_len;
+	int plain = len >= RADIUS_HDR_SIZE && len == ntohs(((rad_pak_hdr *) sd->data)->length) && udp_takes_plain(sd, r);
+	int dtls = !plain && udp_is_dtls(sd, r);
+#if defined(WITH_SSL) && !defined(OPENSSL_IS_BORINGSSL)
+	if (dtls)
+	    dtls = dtls_hello_check(s, sd->data, len);
+#elif defined(WITH_SSL)
+	// no DTLSv1_listen(), so no cookie: only a ClientHello in a record of epoch 0 (also a fragment)
+	if (dtls)
+	    dtls = len > DTLS1_RT_HEADER_LENGTH && sd->data[0] == SSL3_RT_HANDSHAKE && sd->data[1] == 0xfe && !sd->data[3] && !sd->data[4]
+		&& sd->data[DTLS1_RT_HEADER_LENGTH] == SSL3_MT_CLIENT_HELLO;
+#endif
+	if (plain || dtls) {
+	    users_inc();
+	    accept_control_common(s, &sd_ext, NULL, sd->data, len);
+	    return;
+	}
+#ifdef WITH_SSL
+	if (udp_dtls_after_tls_error(sd, r))
+	    report_tls_refused_as("DTLS detected", r);
+#endif
+    }
+    // not users_inc(): at "last-recently-used limit" it evicts a context
+    users_done();
+    // Dropped: later datagrams of this source must not go to a socket nobody reads.
+    if (s > -1)
+	udp_close(NULL, s);
+}
 
 static void accept_control(struct context *ctx, int cur)
 {
@@ -2447,25 +2793,7 @@ static void accept_control(struct context *ctx, int cur)
 	cleanup_spawnd(ctx, cur);
 	return;
     case SCM_UDPDATA:
-	if (rad_dict_initialized()) {
-	    rad_pak_hdr *hdr = (rad_pak_hdr *) (&u.sd_udp.data);
-	    sd_ext.sd_udp = u.sd_udp;
-	    set_sd_realm(s, &sd_ext);
-	    if (u.sd_udp.data_len == ntohs(hdr->length) || udp_is_dtls(&u.sd_udp, sd_ext.realm)) {
-		users_inc();
-		accept_control_common(s, &sd_ext, NULL, u.sd_udp.data, u.sd_udp.data_len);
-		return;
-	    }
-#ifdef WITH_SSL
-	    if (udp_dtls_after_tls_error(&u.sd_udp, sd_ext.realm))
-		report_tls_refused_as("DTLS detected", sd_ext.realm);
-#endif
-	}
-	// Dropped: later datagrams of this source must not go to a socket nobody reads.
-	if (s > -1)
-	    close(s);
-	// not users_inc(): at "last-recently-used limit" it evicts a context
-	users_done();
+	accept_control_udp(s, &u.sd_udp);
 	return;
     case SCM_ACCEPT:
 	sd_ext.sd = u.sd;
