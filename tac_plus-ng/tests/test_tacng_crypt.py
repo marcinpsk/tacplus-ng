@@ -60,6 +60,7 @@ class TacngCryptConfiguration(DaemonTestCase):
     def test_login(self):
         self.assertEqual(self.connect().ascii_login("alice", "alicepw").status_name, "PASS")
 
+    @unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
     def test_short_psk_value_is_a_configuration_error(self):
         for value in SHORT_VALUES:
             with self.subTest(value=value), tempfile.TemporaryDirectory() as tmp:
