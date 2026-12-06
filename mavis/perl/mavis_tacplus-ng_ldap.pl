@@ -330,6 +330,12 @@ while ($in = <>) {
 		$V[AV_A_USER_RESPONSE] = "User not set.";
 		goto fatal;
 	}
+	my $tactype = $V[AV_A_TACTYPE] // "";
+	# this module checks only AUTH and CHPW and answers INFO: the next module, if any, decides; the result stays
+	unless (grep { $_ eq $tactype } (AV_V_TACTYPE_AUTH, AV_V_TACTYPE_CHPW, AV_V_TACTYPE_INFO)) {
+		$result = MAVIS_DOWN;
+		goto bye;
+	}
 	if ($V[AV_A_USER] =~ /\(|\)|,|\||&|=|\*/){
 		$V[AV_A_USER_RESPONSE] = "Username not valid.";
 		goto fail;
