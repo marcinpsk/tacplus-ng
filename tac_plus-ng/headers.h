@@ -663,7 +663,8 @@ struct tac_session {
 	    u_char *challenge;
 	    size_t challenge_len;
 	    u_char *nt_response;
-	    char *nt_key; // plain hex text, mavis only
+	    char *nt_key; // Hexadecimal NT hash or PasswordHashHash, MAVIS only
+	    u_char key_is_hashhash;
 	    u_char version;
 	    u_char ident;
 	} mschap;
@@ -679,6 +680,7 @@ struct tac_session {
 	BISTATE(flag_mavis_auth);
 	BISTATE(flag_chalresp);
 	BISTATE(challenge_not_required);
+	BISTATE(passwd_oneshot);
 	BISTATE(flag_mavis_mfa);
 	BISTATE(mavis_pending);
 	BISTATE(revmap_pending);

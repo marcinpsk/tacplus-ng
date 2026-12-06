@@ -74,8 +74,31 @@ static void mavis_unlink_user_request(tac_session *session)
     }
 }
 
+static void mavis_mark_user_requests_stale(tac_session *session)
+{
+    tac_realm *r = session->ctx->realm;
+    for (tac_session *s = r->mavis_user_requests; s; s = s->mavis_data->next)
+	if (s->username.len == session->username.len && !memcmp(s->username.txt, session->username.txt, session->username.len))
+	    s->mavis_data->stale = 1;
+}
+
+static void mavis_expire_user(tac_session *session)
+{
+    tac_realm *r = session->ctx->realm;
+    if (r->usertable) {
+	tac_user user = {.name = session->username };
+	tac_user *u = RB_lookup(r->usertable, &user);
+	if (u && u->dynamic)
+	    u->dynamic = 1;
+    }
+}
+
 void mavis_session_cancel(tac_session *session)
 {
+    if (!strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_CHPW)) {
+	mavis_mark_user_requests_stale(session);
+	mavis_expire_user(session);
+    }
     mavis_unlink_user_request(session);
     mavis_ctx *mcx = lookup_mcx(session->ctx->realm);
     if (mcx)
@@ -374,14 +397,12 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
     int is_mfa = !strcmp(type, AV_V_TACTYPE_MFA);
     int stale = session->mavis_data->stale;
     int mustchange = av_get(avc, AV_A_PASSWORD_MUSTCHANGE) || (session->passwd_mustchange && !is_chpw);
+    if (result && !strcmp(result, AV_V_RESULT_OK) && mustchange && !stale)
+	mavis_mark_user_requests_stale(session);
     // INFO still supplies the profile. MFA occurs after the password change check.
     if (result && !strcmp(result, AV_V_RESULT_OK) && mustchange && !is_info && (!session->passwd_changeable || is_mfa)) {
-	if (!stale && r->usertable) {
-	    tac_user user = {.name = session->username };
-	    tac_user *u = RB_lookup(r->usertable, &user);
-	    if (u && u->dynamic)
-		u->dynamic = 1;
-	}
+	if (!stale)
+	    mavis_expire_user(session);
 	result = AV_V_RESULT_FAIL;
     }
 
@@ -400,6 +421,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 		}
 		RB_search_and_delete(r->usertable, u);
 	    }
+	    session->passwd_oneshot = av_get(avc, AV_A_PASSWORD_ONESHOT) != NULL;
 	    session->passwd_mustchange = mustchange;
 	    t = av_get(avc, AV_A_PASSWORD_EXPIRY);
 	    if (t)
@@ -439,7 +461,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 	    if (verdict && !r->caching_period && !strcmp(verdict, AV_V_BOOL_TRUE))
 		session->authorized = 1;
 
-	    if (!u || (u->dynamic && (is_info || is_auth || is_chpw))) {
+	    if (!u || (u->dynamic && (is_info || is_auth || is_chpw || (session->user_is_session_specific && !strcmp(type, AV_V_TACTYPE_MSCHAP))))) {
 		struct sym sym = {.filename = session->username.txt,.line = 1,.flag_prohibit_include = 1 };
 
 		// a session-specific user before stays held until the end of the session
@@ -483,12 +505,14 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 		session->user = u;
 		hold_session_user(session);
 
-		if (is_auth) {
+		if (is_auth || is_chpw) {
 		    enum pw_ix pw_ix = session->mavis_data->pw_ix;
 		    struct pwdat *pwdat = u->passwd[pw_ix];
 		    if (pw_ix == PW_PAP && pwdat && pwdat->type == S_login)
 			pwdat = u->passwd[PW_LOGIN];
-		    if ((pw_ix == PW_PAP || pw_ix == PW_LOGIN) && pwdat && pwdat->type != S_mavis) {
+		    if ((pw_ix == PW_PAP || pw_ix == PW_LOGIN) && pwdat && pwdat->type != S_mavis
+			&& !(is_chpw && session->passwd_mustchange && pwdat->type == S_clear
+			     && session->password_new && !strcmp(pwdat->value, session->password_new))) {
 			const char *method = pw_ix == PW_PAP ? "pap" : "login";
 			report(session, LOG_ERR, ~0, "profile for user %s conflicts with MAVIS authentication", session->username.txt);
 			report(session, LOG_ERR, ~0,
@@ -530,8 +554,12 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 	} else if (!strcmp(type, AV_V_TACTYPE_MSCHAP)) {
 	    session->mavisauth_res = S_permit;
 	    char *s = av_get(avc, AV_A_PASSWORD);
-	    if (s)
+	    if (s) {
+		session->mschap.key_is_hashhash = !strncmp(s, "hashhash:", 9);
+		if (session->mschap.key_is_hashhash)
+		    s += 9;
 	        session->mschap.nt_key = mem_strdup(session->mem, s);
+	    }
 	}
 
 	session->passwd_mustchange = mustchange;
@@ -541,7 +569,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 	    session->password_expiry = (time_t) strtol(t, NULL, 10);
 
 	if (u->dynamic)
-	    u->passwd_oneshot = (r->mavis_noauthcache == TRISTATE_YES) || av_get(avc, AV_A_PASSWORD_ONESHOT) || mustchange;
+	    u->passwd_oneshot = (r->mavis_noauthcache == TRISTATE_YES) || av_get(avc, AV_A_PASSWORD_ONESHOT) || session->passwd_oneshot || mustchange;
 
 	if (is_auth || is_chpw) {
 	    session->mavisauth_res = S_permit;
@@ -549,6 +577,8 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 	    if (u->dynamic && session->challenge)
 		u->chalresp = TRISTATE_YES;
 	    int cache_password = r->chalresp != TRISTATE_YES || session->mavis_data->pw_ix != PW_LOGIN || session->challenge_not_required;
+	    if (is_chpw && u->passwd[PW_LOGIN]->type != S_mavis)
+		cache_password = 0;
 	    if (u->dynamic && (TRISTATE_YES != u->chalresp) && session->password && !u->passwd_oneshot && cache_password) {
 		char *pass = session->password_new ? session->password_new : session->password;
 
