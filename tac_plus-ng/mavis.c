@@ -423,6 +423,8 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
     int is_chpw = !strcmp(type, AV_V_TACTYPE_CHPW);
     int is_chal = !strcmp(type, AV_V_TACTYPE_CHAL);
     int is_mfa = !strcmp(type, AV_V_TACTYPE_MFA);
+    if (is_auth && (session->challenge || session->passwd_oneshot))
+	session->mavisauth_res = S_deny;
     int stale = session->mavis_data->stale;
     int mustchange = av_get(avc, AV_A_PASSWORD_MUSTCHANGE) || (session->passwd_mustchange && !is_chpw);
     if (result && !strcmp(result, AV_V_RESULT_OK) && mustchange && !stale)
