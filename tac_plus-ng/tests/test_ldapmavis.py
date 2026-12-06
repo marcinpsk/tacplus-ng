@@ -1650,6 +1650,28 @@ class LdapPerl(LdapTests, DaemonTestCase):
             env.setdefault("LDAP_SKIP_STARTTLS", "1")
         return super().start(ldif, policy, tls, starttls, root_dse, module_config=module_config, **env)
 
+    def test_authorize_only_passes_credentials_to_the_next_backend(self):
+        slapd, d = self.start(policy=Stub.module(childs=(1, 1)), FLAG_AUTHORIZE_ONLY="1")
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "otherpw"}, "carol": {"password": "otherpw", "new_password": "Newpass1"}})
+        for password, status in (("otherpw", "PASS"), ("alicepw", "FAIL"), ("wrong", "FAIL")):
+            with self.subTest(password=password), d.connect() as c:
+                r = c.pap("alice", password)
+                self.assertEqual(r.status_name, status, r)
+        with d.connect() as c:
+            r = c.ascii_login("alice", "otherpw")
+        self.assertEqual((r.status_name, r.server_msg), ("PASS", "netadmins in staff\n"), r)
+        with d.connect() as c:
+            r = c.ascii_login("carol", "", data=["otherpw", "Newpass1", "Newpass1"])
+        self.assertEqual(r.status_name, "PASS", r)
+        self.assertEqual([entry["result"] for entry in stub.requests("CHPW", "carol")], ["ACK"])
+        self.assertEqual({dn for dn, _ in slapd.binds()}, {READER})
+
+    def test_authorize_only_requires_an_authenticating_backend(self):
+        slapd, d = self.start(FLAG_AUTHORIZE_ONLY="1")
+        self.assertEqual(self.login(d), "FAIL")
+        self.assertEqual({dn for dn, _ in slapd.binds()}, {READER})
+
     @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
     def test_starttls_by_default(self):
         """ldap://: StartTLS before all binds, also if the root DSE does not show StartTLS.
@@ -2437,6 +2459,22 @@ class LdapPython(LdapTests, DaemonTestCase):
         with d.connect() as c:
             self.assertEqual(c.pap("rescue", "rescuepw").status_name, "FAIL")
         self.assertNotIn(ALICE, [dn for dn, _ in slapd.binds()])
+
+    def test_krb_password_expiration_format(self):
+        """A krbPasswordExpiration that is not YYYYMMDDHHMMSSZ gives no expiry; the back-end continues."""
+        schema = ("attributetype ( 2.16.840.1.113719.1.301.4.6.1 NAME 'krbPasswordExpiration' "
+                  "EQUALITY generalizedTimeMatch SYNTAX 1.3.6.1.4.1.1466.115.121.1.24 SINGLE-VALUE )")
+        # generalized times with a time zone offset; the one of karl is in the past, but gives no expiry too
+        ldif = "".join(person(uid, f"objectClass: extensibleObject\nkrbPasswordExpiration: {value}\n")
+                       for uid, value in (("kurt", "20991231235959+0100"), ("karl", "20000101000000+0100")))
+        _, d = self.start(access=ACCESS + "\n" + schema, ldif=ldif)
+        for user in ("kurt", "karl"):
+            for password, status in ((user + "pw", "PASS"), ("wrong", "FAIL")):
+                with self.subTest(user=user, password=password), d.connect() as c:
+                    self.assertEqual(c.pap(user, password).status_name, status)
+        # no backend error: the fallback-only user cannot log in
+        with d.connect() as c:
+            self.assertEqual(c.pap("rescue", "rescuepw").status_name, "FAIL")
 
     def test_starttls_settings_invalid(self):
         """A LDAP_SKIP_STARTTLS that is not 0 or 1 stops the back-end."""
