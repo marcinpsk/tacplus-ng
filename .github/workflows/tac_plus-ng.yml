@@ -321,11 +321,9 @@ jobs:
 
   # FreeBSD and OpenBSD run in a QEMU VM on the Linux runner (vmactions), as
   # root. tests/loopback-aliases adds the 127.0.0.0/8 addresses of the tests.
-  # The jobs do not block a pull request until the first BSD findings are fixed.
   freebsd:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    continue-on-error: true
     env:
       TACTEST_TIMEOUT: 2400
     steps:
@@ -364,7 +362,6 @@ jobs:
     # the LibreSSL of the base system
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    continue-on-error: true
     env:
       TACTEST_TIMEOUT: 2400
     steps:
