@@ -678,6 +678,15 @@ struct alias {
 
 static rb_tree_t *aliastable = NULL;
 
+void sym_free_alias_cursors(struct sym *sym)
+{
+    while (sym->token_chain) {
+	struct token_chain *next = sym->token_chain->next;
+	free(sym->token_chain);
+	sym->token_chain = next;
+    }
+}
+
 void sym_get(struct sym *sym)
 {
     if (sym->token_chain) {
@@ -2001,11 +2010,7 @@ static struct sym *sym_child_new(struct sym *parent, char *in, size_t len)
 
 void sym_child_free(struct sym *sym)
 {
-    while (sym->token_chain) {
-	struct token_chain *chain = sym->token_chain->next;
-	free(sym->token_chain);
-	sym->token_chain = chain;
-    }
+    sym_free_alias_cursors(sym);
     free(sym->filename);
     free(sym->in);
     free(sym);
