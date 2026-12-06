@@ -5498,10 +5498,10 @@ static struct mavis_cond *tac_script_cond_parse_r(struct sym *sym, mem_t *mem, t
 static struct mavis_cond *tac_script_cond_parse(struct sym *sym, mem_t *mem, tac_realm *realm, tac_user *user)
 {
     struct sym *cond_sym = NULL;
-    if (sym_normalize_cond_start(sym, mem, &cond_sym)) {
+    if (sym_normalize_cond_start(sym, &cond_sym)) {
 	struct mavis_cond *m = tac_script_cond_parse_r(cond_sym, mem, realm, user);
 	report(NULL, LOG_DEBUG, DEBUG_PARSE_FLAG, "normalized condition: %s", cond_sym->in);
-	sym_normalize_cond_end(&cond_sym, mem);
+	sym_child_free(cond_sym);
 	mavis_cond_optimize(&m, mem);	//FIXME
 	return m;
     }
