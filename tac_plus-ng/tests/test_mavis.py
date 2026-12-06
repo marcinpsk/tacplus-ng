@@ -1984,22 +1984,20 @@ class CachedUserRealm(DaemonTestCase):
 
     @unittest.skipUnless("openssl" in features(), "MS-CHAP needs a build with OpenSSL")
     def test_mschap_validity_check_ignores_time_specifications(self):
-        module = Stub.module(childs=(1, 1), script="""
-        script out {
-            if ($$TACTYPE == MSCH) {
-                set $$TACPROFILE = "{ time morning { \\"* * * * *\\" } time evening { \\"* * * * *\\" } }"
-            }
-        }
-""")
-        body = "\tmavis cache timeout = 120\n\tms-chap backend = mavis prefetch\n" + module + BACKEND + PERMIT
-        d = self.start_daemon(body)
+        body = "\tmavis cache timeout = 120\n\tms-chap backend = mavis prefetch\n"
+        d = self.start_daemon(body + Stub.module(childs=(1, 1)) + BACKEND + PERMIT)
         stub = Stub(d)
         stub.set(users={"alice": {"password": "apw"}}, result={"MSCH": "ACK"})
         with d.connect() as c:
+            self.assertEqual(c.mschap("alice", "apw").status_name, "PASS")
             workers = dict(d.workers())
-            for _ in range(2):
-                self.assertEqual(c.mschap("alice", "apw").status_name, "PASS")
-                self.assertEqual(dict(d.workers()), workers)
+            profile = '{ time morning { "* * * * *" } time evening { "* * * * *" } }'
+            stub.set(users={"alice": {"password": "apw", "profile": profile}}, result={"MSCH": "ACK"})
+            self.assertEqual(c.mschap("alice", "apw").status_name, "PASS")
+            stub.set(users={"alice": {"password": "apw"}}, result={"MSCH": "ACK"})
+            self.assertEqual(c.mschap("alice", "apw").status_name, "PASS")
+            self.assertEqual(dict(d.workers()), workers)
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "MSCH", "MSCH", "MSCH"])
 
     @unittest.skipUnless("openssl" in features(), "MS-CHAP needs a build with OpenSSL")
     def test_mschap_validity_check_ignores_group_conditions_and_tags(self):
