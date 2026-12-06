@@ -40,6 +40,9 @@ has the few socket methods tacacs.Connection uses. The ssl module has no
 DTLS at all, so DtlsSocket does the same with "openssl s_client -dtls"
 for radius.Client.
 
+RecordVersionRelay changes the record version of a ClientHello on its way
+to the daemon.
+
 openssl_available() and dtls_client_available() let a test skip when the
 command or its DTLS client is missing.
 """
@@ -53,6 +56,7 @@ import socket
 import ssl
 import subprocess
 import tempfile
+import threading
 
 from .daemon import scratch_dir
 
@@ -101,8 +105,11 @@ class CA:
     def path(self, name):
         return os.path.join(self.dir, name)
 
-    def _newkey(self, path):
-        _openssl("genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", path)
+    def _newkey(self, path, rsa_bits=None):
+        if rsa_bits:
+            _openssl("genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:%d" % rsa_bits, "-out", path)
+        else:
+            _openssl("genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", path)
 
     def _ext(self, name, text):
         with open(self.path(name), "w") as f:
@@ -116,7 +123,8 @@ class CA:
                                     "keyUsage = critical, keyCertSign, cRLSign\n"
                                     "subjectKeyIdentifier = hash\n")
 
-    def issue(self, name, subject, server=False, san=None, days=2, expired=False, aki="keyid"):
+    def issue(self, name, subject, server=False, san=None, days=2, expired=False, aki="keyid", issuer=None, ca=False,
+              rsa_bits=None):
         """(certificate, key) for subject, e.g. "/CN=nas1"; san e.g. "DNS:nas1, IP:127.0.0.5".
 
         expired: valid for one day in 2020. "openssl x509 -req" takes no
@@ -127,16 +135,25 @@ class CA:
         serial without a keyIdentifier, None no AuthorityKeyIdentifier at
         all. The last two are how a certificate reaches the daemon with
         aki->keyid == NULL or no AKI.
+
+        issuer: (certificate, key) of an intermediate CA to sign with
+        instead of the root. ca: make an intermediate CA certificate.
+        rsa_bits: an RSA key of this size instead of EC P-256, e.g. 1024.
         """
         key, csr, crt = self.path(name + ".key"), self.path(name + ".csr"), self.path(name + ".crt")
-        self._newkey(key)
+        self._newkey(key, rsa_bits)
         _openssl("req", "-batch", "-new", "-key", key, "-subj", subject, "-config", self._config(), "-out", csr)
-        ext = "basicConstraints = CA:false\nkeyUsage = critical, digitalSignature\n"
-        ext += "extendedKeyUsage = %s\n" % ("serverAuth" if server else "clientAuth")
+        if ca:
+            ext = "basicConstraints = critical, CA:true\nkeyUsage = critical, keyCertSign, cRLSign\n"
+            ext += "subjectKeyIdentifier = hash\n"
+        else:
+            ext = "basicConstraints = CA:false\nkeyUsage = critical, digitalSignature\n"
+            ext += "extendedKeyUsage = %s\n" % ("serverAuth" if server else "clientAuth")
         ext += "authorityKeyIdentifier = %s\n" % (aki if aki else "none")
         if san:
             ext += "subjectAltName = %s\n" % san
         ext = self._ext(name + ".ext", ext)
+        ca_cert, ca_key = issuer or (self.cert, self.key)
         if expired:
             db = self.path(name + ".db")
             os.mkdir(db)
@@ -146,11 +163,11 @@ class CA:
             cnf = self._ext(name + ".ca.cnf", "[ca]\ndefault_ca = c\n[c]\ndatabase = %s/index.txt\nserial = %s/serial\n"
                                               "new_certs_dir = %s\ndefault_md = sha256\npolicy = p\n"
                                               "unique_subject = no\n[p]\ncommonName = optional\n" % (db, db, db))
-            _openssl("ca", "-batch", "-notext", "-config", cnf, "-cert", self.cert, "-keyfile", self.key,
+            _openssl("ca", "-batch", "-notext", "-config", cnf, "-cert", ca_cert, "-keyfile", ca_key,
                      "-in", csr, "-extfile", ext, "-startdate", "20200101000000Z", "-enddate", "20200102000000Z",
                      "-out", crt)
         else:
-            _openssl("x509", "-req", "-in", csr, "-CA", self.cert, "-CAkey", self.key, "-CAcreateserial",
+            _openssl("x509", "-req", "-in", csr, "-CA", ca_cert, "-CAkey", ca_key, "-CAcreateserial",
                      "-days", str(days), "-sha256", "-extfile", ext, "-out", crt)
         return crt, key
 
@@ -178,6 +195,60 @@ def self_signed(directory, name, subject):
     _openssl("req", "-batch", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-sha256",
              "-days", "2", "-subj", subject, "-config", cnf, "-keyout", key, "-out", crt)
     return crt, key
+
+
+def _recv_exact(sock, n):
+    data = b""
+    while len(data) < n:
+        chunk = sock.recv(n - len(data))
+        if not chunk:
+            raise ConnectionError("peer closed after %d of %d bytes" % (len(data), n))
+        data += chunk
+    return data
+
+
+class RecordVersionRelay:
+    """A TCP relay for one connection that sets the record version of the first TLS record the client sends.
+
+    The record header is not part of the handshake transcript, so the
+    handshake still completes. The relay forwards the first record in one
+    piece, as the daemon peeks at it before the handshake. Connect to addr.
+    """
+
+    def __init__(self, target, version, timeout=10.0):
+        family = socket.AF_INET6 if ":" in target[0] else socket.AF_INET
+        self.listener = socket.socket(family, socket.SOCK_STREAM)
+        self.listener.bind((target[0], 0))
+        self.listener.listen(1)
+        self.listener.settimeout(timeout)
+        self.addr = self.listener.getsockname()[:2]
+        self.thread = threading.Thread(target=self._run, args=(target, version.to_bytes(2, "big"), timeout),
+                                       daemon=True)
+        self.thread.start()
+
+    def _run(self, target, version, timeout):
+        with self.listener, self.listener.accept()[0] as client, \
+                socket.create_connection(target, timeout=timeout) as server:
+            header = _recv_exact(client, 5)
+            if header[0] != 0x16:
+                raise ValueError("the first record is no TLS handshake: %r" % header)
+            server.sendall(header[:1] + version + header[3:] + _recv_exact(client, int.from_bytes(header[3:], "big")))
+            peer = {client: server, server: client}
+            try:
+                while True:
+                    readable, _, _ = select.select(list(peer), [], [], timeout)
+                    if not readable:
+                        return
+                    for s in readable:
+                        data = s.recv(65536)
+                        if not data:
+                            return
+                        peer[s].sendall(data)
+            except ConnectionResetError:
+                pass    # the client sees the relay close the connection
+
+    def close(self):
+        self.thread.join(15)
 
 
 class SClientSocket:
@@ -245,11 +316,11 @@ class SClientSocket:
 
 
 class PskSocket(SClientSocket):
-    """TLS 1.3 with a pre-shared key, for tacacs.Connection(sock=...)."""
+    """TLS 1.3 with a pre-shared key, for tacacs.Connection(sock=...). groups: the key exchange groups ("-groups")."""
 
-    def __init__(self, addr, identity, key_hex, timeout=5.0, cipher="TLS_AES_128_GCM_SHA256"):
-        super().__init__(addr, ["-tls1_3", "-ciphersuites", cipher, "-psk_identity", identity, "-psk", key_hex],
-                         timeout)
+    def __init__(self, addr, identity, key_hex, timeout=5.0, cipher="TLS_AES_128_GCM_SHA256", groups=None):
+        super().__init__(addr, ["-tls1_3", "-ciphersuites", cipher, "-psk_identity", identity, "-psk", key_hex]
+                         + (["-groups", groups] if groups else []), timeout)
 
 
 class DtlsSocket(SClientSocket):

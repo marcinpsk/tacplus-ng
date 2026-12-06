@@ -11,7 +11,6 @@ The password of grace does not expire (shadowExpire -1), that of heidi expired.
 """
 
 import base64
-import contextlib
 import ctypes
 import ctypes.util
 import glob
@@ -1651,6 +1650,28 @@ class LdapPerl(LdapTests, DaemonTestCase):
             env.setdefault("LDAP_SKIP_STARTTLS", "1")
         return super().start(ldif, policy, tls, starttls, root_dse, module_config=module_config, **env)
 
+    def test_authorize_only_passes_credentials_to_the_next_backend(self):
+        slapd, d = self.start(policy=Stub.module(childs=(1, 1)), FLAG_AUTHORIZE_ONLY="1")
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "otherpw"}, "carol": {"password": "otherpw", "new_password": "Newpass1"}})
+        for password, status in (("otherpw", "PASS"), ("alicepw", "FAIL"), ("wrong", "FAIL")):
+            with self.subTest(password=password), d.connect() as c:
+                r = c.pap("alice", password)
+                self.assertEqual(r.status_name, status, r)
+        with d.connect() as c:
+            r = c.ascii_login("alice", "otherpw")
+        self.assertEqual((r.status_name, r.server_msg), ("PASS", "netadmins in staff\n"), r)
+        with d.connect() as c:
+            r = c.ascii_login("carol", "", data=["otherpw", "Newpass1", "Newpass1"])
+        self.assertEqual(r.status_name, "PASS", r)
+        self.assertEqual([entry["result"] for entry in stub.requests("CHPW", "carol")], ["ACK"])
+        self.assertEqual({dn for dn, _ in slapd.binds()}, {READER})
+
+    def test_authorize_only_requires_an_authenticating_backend(self):
+        slapd, d = self.start(FLAG_AUTHORIZE_ONLY="1")
+        self.assertEqual(self.login(d), "FAIL")
+        self.assertEqual({dn for dn, _ in slapd.binds()}, {READER})
+
     @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
     def test_starttls_by_default(self):
         """ldap://: StartTLS before all binds, also if the root DSE does not show StartTLS.
@@ -2098,6 +2119,7 @@ class LdapPython(LdapTests, DaemonTestCase):
     STARTTLS = {"LDAP_SKIP_STARTTLS": None}
     exe = None
     SCOPES = ("SUBTREE", "LEVEL", "BASE")
+    LITERAL_STAR_USER = "PASS"
 
     def module(self, url, extra):
         command = f'"{self.exe}" "python3"' if self.exe else f'"{PYTHON}" "python3" "{LDAP_PYTHON}"'
@@ -2115,15 +2137,6 @@ class LdapPython(LdapTests, DaemonTestCase):
     @unittest.skip("without the root DSE the Python back-end does not use the generic server type")
     def test_no_root_dse(self):
         pass
-
-    def test_filter_characters_in_the_user_name(self):
-        """As in LdapTests, with the user name "*" last: this back-end answers ERROR for it (fallback period)."""
-        _, d = self.start(ldif=person("alic*"), policy="\tacl any-user { permit }\n\tmavis user filter = any-user\n")
-        # "*" last: its ERROR starts the fallback period
-        logins = (("alic*", "alicepw", "FAIL"), ("alic*", "alic*pw", "PASS"), ("*", "alicepw", "FAIL"))
-        for user, password, status in logins:
-            with self.subTest(user=user, password=password), d.connect() as c:
-                self.assertEqual(c.pap(user, password).status_name, status)
 
     @staticmethod
     def TRUST(cafile):
@@ -2353,12 +2366,30 @@ class LdapPython(LdapTests, DaemonTestCase):
         with d.connect() as c:
             self.assertEqual(c.pap("rescue", "rescuepw").status_name, "FAIL")
 
+    def test_group_search_error(self):
+        """A group search that fails after a good password is a backend error; the next request gets an answer."""
+        log = self.capture_stderr("group-search")
+        # after a backend error, only fallback-only users can log in for this period; the FAIL reply comes 1 s late
+        slapd, d = self.start(settings="authentication fallback period = 3\n", LDAP_FILTER_GROUP="(member={}")
+        self.assert_login(d, "FAIL")
+        self.assertIn("invalid filter", self.stderr(log, "invalid filter"))
+        before = len(slapd.binds())
+        select.select([], [], [], 4)
+        # not a backend error: the back-end binds as LDAP_USER again, finds bob and checks the password
+        for user, password in (("bob", "wrong"), ("rescue", "rescuepw")):
+            with self.subTest(user=user), d.connect() as c:
+                self.assertEqual(c.pap(user, password).status_name, "FAIL")
+        self.assertEqual([dn for dn, _ in slapd.binds()[before:]], [READER, BOB])
+
     def test_password_change_after_group_walk(self):
         """The password change comes after the group walk: if a group search fails, the password does not change."""
-        # check=False: the back-end stops at the exception of the group search, and the client gets no answer
-        slapd, d = self.start(check=False, LDAP_FILTER_GROUP="(member={}")
-        with d.connect() as c, contextlib.suppress(TimeoutError):
-            c.ascii_login("carol", "", data=["carolpw", "newpw", "newpw"])
+        slapd, d = self.start(LDAP_FILTER_GROUP="(member={}")
+        with d.connect() as c:
+            r = c.ascii_login("carol", "", data=["carolpw", "newpw", "newpw"])
+        self.assertEqual(r.statuses[-1], "FAIL", r)
+        # a backend error: the fallback-only user can log in
+        with d.connect() as c:
+            self.assertEqual(c.pap("rescue", "rescuepw").status_name, "PASS")
         # slapd -d 256 logs each extended operation with its OID: this one is the password modify (RFC 3062)
         with open(slapd.log, errors="replace") as f:
             self.assertNotIn("oid=1.3.6.1.4.1.4203.1.11.1", f.read())
@@ -2420,6 +2451,18 @@ class LdapPython(LdapTests, DaemonTestCase):
         with d.connect() as c:
             self.assertEqual(c.pap("rescue", "rescuepw").status_name, "FAIL")
         self.assertNotIn(ALICE, [dn for dn, _ in slapd.binds()])
+
+    def test_invalid_user_name(self):
+        """A user name with a filter character: FAIL, not a back-end error, so no fallback for the next logins."""
+        _, d = self.start()
+        # the daemon refuses "(", "*" and others before MAVIS; valid() checks the first character only
+        for user in ("x,y", "x&y", ",x", "&x"):
+            with self.subTest(user=user), d.connect() as c:
+                self.assertEqual(c.pap(user, "alicepw").status_name, "FAIL")
+        with d.connect() as c:
+            self.assertEqual(c.pap("rescue", "rescuepw").status_name, "FAIL")
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
 
     def test_starttls_settings_invalid(self):
         """A LDAP_SKIP_STARTTLS that is not 0 or 1 stops the back-end."""
