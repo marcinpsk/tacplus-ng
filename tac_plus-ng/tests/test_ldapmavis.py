@@ -8,6 +8,8 @@ search. alice is a member of netadmins, and netadmins is a member of
 staff; dave is a direct member of staff; bob is in no group. erin and
 frank have the tacacs schema of mavis/perl; the password of frank expired.
 The password of grace does not expire (shadowExpire -1), that of heidi expired.
+mike, nora and ivan have directory values with the characters of the
+list format of TACMEMBER and SSHKEY.
 """
 
 import base64
@@ -33,7 +35,7 @@ import unittest
 import unittest.mock
 
 from tactest import LINUX, DaemonTestCase, Stub, prefix, tls
-from tactest.daemon import free_port, sanitizer_env, sanitizers
+from tactest.daemon import features, free_port, sanitizer_env, sanitizers
 
 SLAPD = shutil.which("slapd") or "/usr/sbin/slapd"
 SCHEMA_DIRS = ("/etc/ldap/schema", "/etc/openldap/schema")
@@ -57,9 +59,15 @@ READER = "cn=reader," + BASE
 STAFF = "cn=staff,ou=groups," + BASE
 NETADMINS = "cn=netadmins,ou=groups," + BASE
 WIDE = 2000                 # groups of one user, above the 1024 of the old fixed array
-# memberOf as a plain attribute, the way Active Directory has it; no overlay needed
-MEMBEROF_SCHEMA = "attributetype ( 1.2.840.113556.1.2.102 NAME 'memberOf' SUP distinguishedName )\n"
 ALICE, BOB, DAVE = (f"uid={uid},ou=people,{BASE}" for uid in ("alice", "bob", "dave"))
+COMMA_GROUP = 'cn=a\\,b,ou=groups,' + BASE
+BLOCKED_GROUP = 'cn=c\\,d,ou=groups,' + BASE
+# memberOf as in Active Directory (OpenLDAP has it only with the memberof overlay), sshPublicKey as in openssh-lpk
+EXTRA_SCHEMA = """\
+attributetype ( 1.2.840.113556.1.2.102 NAME 'memberOf' SUP distinguishedName )
+attributetype ( 1.3.6.1.4.1.24552.500.1.1.1.13 NAME 'sshPublicKey' EQUALITY octetStringMatch
+	SYNTAX 1.3.6.1.4.1.1466.115.121.1.40 )
+"""
 # slapd -d 256 logs 'conn=1000 fd=12 TLS established ...' and 'conn=1000 op=1 BIND dn="..." method=128' (simple)
 CLEAR_TEXT_WARNING = "the connection to the LDAP server has no TLS: the binds send the passwords in clear text"
 # runs the back-end argv[1]; on SIGUSR1 it writes the number of its ldap3.Connection objects to argv[2]
@@ -101,7 +109,7 @@ include $cosine
 include $inetorgperson
 include $nis
 include $tacacs
-include $memberof
+include $extra
 $modules
 sizelimit unlimited
 $tls
@@ -116,6 +124,20 @@ database mdb
 suffix "$base"
 directory $db
 """)
+
+
+
+def ssh_ed25519_key(comment):
+    """An OpenSSH public key line ("ssh-ed25519 <base64> comment"), the key itself made up."""
+    def string(b):
+        return struct.pack("!I", len(b)) + b
+    blob = string(b"ssh-ed25519") + string(bytes(range(32)))
+    return "ssh-ed25519 %s %s" % (base64.b64encode(blob).decode(), comment)
+
+
+# values that contain the quote, the separator or a line break of the list format
+NORA_KEY = ssh_ed25519_key('nora "laptop", 2026')
+IVAN_KEY = ssh_ed25519_key("ivan") + "\nmore"
 
 LDIF = string.Template("""\
 dn: $base
@@ -212,7 +234,76 @@ cn: Heidi
 sn: Heidi
 userPassword: heidipw
 shadowExpire: 1
-""").substitute(base=BASE, reader=READER, staff=STAFF)
+
+dn: uid=mike,ou=people,$base
+objectClass: inetOrgPerson
+objectClass: posixAccount
+uid: mike
+cn: Mike
+sn: Mike
+uidNumber: 5001
+gidNumber: 5000
+homeDirectory: /home/mike
+userPassword: mikepw
+
+dn: cn=users,ou=groups,$base
+objectClass: posixGroup
+cn: users
+gidNumber: 5000
+
+dn: cn=x\\"\\,\\"admins,ou=groups,$base
+objectClass: posixGroup
+cn: x","admins
+gidNumber: 5001
+memberUid: mike
+
+dn: uid=nora,ou=people,$base
+objectClass: inetOrgPerson
+objectClass: extensibleObject
+uid: nora
+cn: Nora
+sn: Nora
+userPassword: norapw
+sshPublicKey: $nora_key
+
+dn: $comma_group
+objectClass: organizationalRole
+cn: a,b
+
+dn: uid=kim,ou=people,$base
+objectClass: inetOrgPerson
+objectClass: extensibleObject
+uid: kim
+cn: Kim
+sn: Kim
+userPassword: kimpw
+memberOf: $comma_group
+
+dn: $blocked_group
+objectClass: organizationalRole
+cn: c,d
+
+dn: uid=lee,ou=people,$base
+objectClass: inetOrgPerson
+objectClass: extensibleObject
+uid: lee
+cn: Lee
+sn: Lee
+userPassword: leepw
+memberOf: $staff
+memberOf: $blocked_group
+
+dn: uid=ivan,ou=people,$base
+objectClass: inetOrgPerson
+objectClass: extensibleObject
+uid: ivan
+cn: Ivan
+sn: Ivan
+userPassword: ivanpw
+sshPublicKey:: $ivan_key
+""").substitute(base=BASE, reader=READER, staff=STAFF, comma_group=COMMA_GROUP, blocked_group=BLOCKED_GROUP,
+               nora_key=NORA_KEY,
+               ivan_key=base64.b64encode(IVAN_KEY.encode()).decode())
 
 
 def match_error(name, dn):
@@ -378,12 +469,12 @@ class Slapd:
         paths = {n: os.path.join(schema, n + ".schema") for n in ("core", "cosine", "inetorgperson", "nis")}
         paths.update(tacacs=TACACS_SCHEMA)
         paths.update(pidfile=os.path.join(directory, "slapd.pid"), argsfile=os.path.join(directory, "slapd.args"),
-                     db=os.path.join(directory, "db"), memberof=os.path.join(directory, "memberof.schema"))
+                     db=os.path.join(directory, "db"), extra=os.path.join(directory, "extra.schema"))
+        with open(paths["extra"], "w") as f:
+            f.write(EXTRA_SCHEMA)
         with open(self.conf, "w") as f:
             f.write(SLAPD_CONF.substitute({k: slapd_arg(v) for k, v in paths.items()}, modules=modules(), tls=tls,
                                           root_dse=root_dse, access=access, base=BASE))
-        with open(paths["memberof"], "w") as f:
-            f.write(MEMBEROF_SCHEMA)
         os.mkdir(os.path.join(directory, "db"))
         ldif = os.path.join(directory, "data.ldif")
         with open(ldif, "w") as f:
@@ -797,9 +888,15 @@ $module
 	group staff { }
 	group ops { }
 	group people { }
+	group admins { }
+	group a { }
+	group "a\\\\" { }
 	ruleset {
 		rule ou {
 			script { if (member == ops && member == people) { motd banner = "ops in people\\n" permit } }
+		}
+		rule blocked {
+			script { if (memberof == $blocked_group) { deny } }
 		}
 		rule wide {
 			script { if (memberof == "cn=wide-$last,ou=groups,$base") { motd banner = "wide\\n" permit } }
@@ -826,11 +923,26 @@ $module
 				}
 			}
 		}
+		rule admins {
+			script { if (member == admins) { motd banner = "admins\\n" permit } }
+		}
 		rule nested {
 			script { if (member == netadmins && memberof == "$staff") { motd banner = "netadmins in staff\\n" permit } }
 		}
 		rule netadmins {
 			script { if (member == netadmins) { motd banner = "netadmins only\\n" permit } }
+		}
+		rule comma_a {
+			script { if (memberof == $comma_group && member == a) { motd banner = "comma, member a\\n" permit } }
+		}
+		rule comma_backslash {
+			script { if (memberof == $comma_group && member == "a\\\\") { motd banner = "comma, member a\\\\\\n" permit } }
+		}
+		rule comma {
+			script { if (memberof == $comma_group) { motd banner = "comma\\n" permit } }
+		}
+		rule empty {
+			script { if (memberof == "") { motd banner = "empty\\n" permit } }
 		}
 		rule staff {
 			script { if (memberof == "$staff") { motd banner = "staff\\n" permit } }
@@ -889,7 +1001,8 @@ class LdapTests:
         self.addCleanup(peer.stop)
         extra = setenv({"LDAP_USER": READER, "LDAP_PASSWD": "readerpw", **self.STARTTLS})
         d = self.start_daemon(POLICY.substitute(module=self.module(peer.url, extra), staff=STAFF, base=BASE,
-                                                last=WIDE - 1))
+                                                last=WIDE - 1, comma_group=slapd_arg(COMMA_GROUP),
+                                                blocked_group=slapd_arg(BLOCKED_GROUP)))
         for _ in range(2):
             self.assertEqual(self.login(d), "FAIL")
             with d.connect() as c:
@@ -940,8 +1053,9 @@ class LdapTests:
         slapd = self.slapd(ldif, tls, starttls, root_dse, access)
         env = {"LDAP_USER": READER, "LDAP_PASSWD": "readerpw", **env}
         extra = setenv(env) + module_config
-        body = settings + POLICY.substitute(module=self.module(slapd.url, extra), staff=STAFF,
-                                            base=BASE, last=WIDE - 1) + policy
+        body = settings + POLICY.substitute(module=self.module(slapd.url, extra), staff=STAFF, base=BASE,
+                                            last=WIDE - 1, comma_group=slapd_arg(COMMA_GROUP),
+                                            blocked_group=slapd_arg(BLOCKED_GROUP)) + policy
         return slapd, self.start_daemon(body, check=check)
 
     def test_pap(self):
@@ -1037,11 +1151,11 @@ class LdapTests:
 
     def test_group_cycle(self):
         """cyc-a and cyc-b are members of each other: the walk ends, and both groups count."""
-        ldif = person("ivan") + string.Template("""
+        ldif = person("cade") + string.Template("""
 dn: cn=cyc-a,ou=groups,$base
 objectClass: groupOfNames
 cn: cyc-a
-member: uid=ivan,ou=people,$base
+member: uid=cade,ou=people,$base
 member: cn=cyc-b,ou=groups,$base
 
 dn: cn=cyc-b,ou=groups,$base
@@ -1051,7 +1165,7 @@ member: cn=cyc-a,ou=groups,$base
 """).substitute(base=BASE)
         _, d = self.start(ldif=ldif)
         with d.connect() as c:
-            r = c.ascii_login("ivan", "ivanpw")
+            r = c.ascii_login("cade", "cadepw")
         self.assertEqual((r.status_name, r.server_msg), ("PASS", "cycle\n"), r)
 
     def test_filter_characters_in_a_group_dn(self):
@@ -1320,7 +1434,9 @@ class LdapMt(LdapTests, DaemonTestCase):
                 self.addCleanup(proxy.close)
                 module = self.module(proxy.url, setenv({"LDAP_USER": READER, "LDAP_PASSWD": "readerpw",
                                                         "LDAP_TIMEOUT": str(timeout)}))
-                d = self.start_daemon(POLICY.substitute(module=module, staff=STAFF, base=BASE, last=WIDE - 1))
+                d = self.start_daemon(POLICY.substitute(module=module, staff=STAFF, base=BASE, last=WIDE - 1,
+                                                        comma_group=slapd_arg(COMMA_GROUP),
+                                                        blocked_group=slapd_arg(BLOCKED_GROUP)))
                 with d.connect(timeout=30.0) as c:
                     r = c.ascii_login("late", "latepw")
                 self.assertEqual((r.status_name, r.server_msg), ("PASS", "l3\n"), r)
@@ -1569,7 +1685,9 @@ echo $? >status.$$ && mv status.$$ exited.$$
                 module = MODULE.substitute(module="external-mt", url=slapd.url, base=base, uid="%s",
                                            extra=setenv({"LDAP_USER": reader, "LDAP_PASSWD": "readerpw"}),
                                            exec=f'"{LDAPMAVIS}" "ldapmavis-mt"')
-                d = self.start_daemon(POLICY.substitute(module=module, staff=STAFF, base=BASE, last=WIDE - 1),
+                d = self.start_daemon(POLICY.substitute(module=module, staff=STAFF, base=BASE, last=WIDE - 1,
+                                                        comma_group=slapd_arg(COMMA_GROUP),
+                                                        blocked_group=slapd_arg(BLOCKED_GROUP)),
                                       name=self.id().split(".")[-1] + "-" + name)
                 self.assert_connections_closed(slapd, d)
 
@@ -1598,7 +1716,9 @@ echo $? >status.$$ && mv status.$$ exited.$$
                 line = f'setenv {name} = "{value}"'
                 module = module.replace(good, line if name == "LDAP_FILTER" else good + "\n\t\t" + line)
                 # the worker starts the back-end when it starts; check=False: the back-end exits on purpose
-                d = self.start_daemon(POLICY.substitute(module=module, staff=STAFF, base=BASE, last=WIDE - 1),
+                d = self.start_daemon(POLICY.substitute(module=module, staff=STAFF, base=BASE, last=WIDE - 1,
+                                                        comma_group=slapd_arg(COMMA_GROUP),
+                                                        blocked_group=slapd_arg(BLOCKED_GROUP)),
                                       check=ok, name=f"{self.id().split('.')[-1]}-{i}")
                 if ok:
                     with d.connect() as c:
@@ -1719,7 +1839,9 @@ class LdapPerl(LdapTests, DaemonTestCase):
         extra = setenv({"LDAP_USER": READER, "LDAP_PASSWD": "readerpw", **self.TRUST(ca.cert)})
         d = self.start_daemon(POLICY.substitute(module=self.module(slapd.url, extra + "\t\tchilds min = 1\n"
                                                                    "\t\tchilds max = 1\n"),
-                                                staff=STAFF, base=BASE, last=WIDE - 1))
+                                                staff=STAFF, base=BASE, last=WIDE - 1,
+                                                comma_group=slapd_arg(COMMA_GROUP),
+                                                blocked_group=slapd_arg(BLOCKED_GROUP)))
         self.assertEqual(self.login(d), "PASS")
         wait_for_idle_close(slapd)
         self.assertEqual(self.login(d), "PASS")
@@ -2073,14 +2195,15 @@ class LdapPythonServerName(DaemonTestCase):
     """mavis_tacplus_ldap.py, through its standard input and output: the certificate check for an IP address URL."""
 
     CONFIG = None
-    ENTRY = ("\ndn: uid=ivan,ou=people,$base\nobjectClass: inetOrgPerson\nobjectClass: posixAccount\nuid: ivan\n"
-             "cn: Ivan\nsn: Ivan\nuidNumber: 1005\ngidNumber: 1005\nhomeDirectory: /home/ivan\nuserPassword: ivanpw\n")
+    ENTRY = ("\ndn: uid=quinn,ou=people,$base\nobjectClass: inetOrgPerson\nobjectClass: posixAccount\n"
+             "uid: quinn\ncn: Quinn\nsn: Quinn\nuidNumber: 1005\ngidNumber: 1005\nhomeDirectory: /home/quinn\n"
+             "userPassword: quinnpw\n")
 
     def result(self, url, tls_options):
-        """The AV_A_RESULT of a login of ivan, and the stderr of the back-end."""
+        """The AV_A_RESULT of a login of quinn, and the stderr of the back-end."""
         env = {k: v for k, v in os.environ.items() if not k.startswith(("LDAP_", "TLS_", "FLAG_"))}
         env.update(LDAP_HOSTS=url, LDAP_BASE=BASE, LDAP_USER=READER, LDAP_PASSWD="readerpw", TLS_OPTIONS=tls_options)
-        p = subprocess.run([PYTHON, LDAP_PYTHON], input=b"0 TACPLUS\n4 ivan\n8 ivanpw\n49 AUTH\n=\n",
+        p = subprocess.run([PYTHON, LDAP_PYTHON], input=b"0 TACPLUS\n4 quinn\n8 quinnpw\n49 AUTH\n=\n",
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=60, check=False)
         return dict(re.findall(r"(?m)^(\d+) (.*)$", p.stdout.decode())).get("6"), p.stderr.decode()
 
@@ -2201,6 +2324,109 @@ class LdapPython(LdapTests, DaemonTestCase):
                 return content
             time.sleep(0.1)
 
+    def test_list_values(self):
+        """A quote, a comma or a line break in a directory value stays in that one value of TACMEMBER or SSHKEY.
+
+        mike is in the posixGroup x","admins, nora has a quote in the
+        comment of her SSH key, ivan has a line break in his. None of them
+        is a member of admins, and all can log in. The back-end logs the
+        value it cannot send.
+        """
+        log = self.capture_stderr("list")
+        _, d = self.start()
+        # without OpenSSL the daemon has no ssh-key, so the SSH keys fail the profile
+        for user in ("mike", "nora", "ivan") if "openssl" in features() else ("mike",):
+            with self.subTest(user=user), d.connect() as c:
+                r = c.ascii_login(user, user + "pw")
+                self.assertEqual((r.status_name, r.server_msg), ("PASS", ""), r)
+        if "openssl" in features():
+            message = "user ivan: SSHKEY value skipped: the list cannot carry it"
+            self.assertIn(message, self.stderr(log, message))
+
+    def test_memberof_with_an_escaped_comma(self):
+        """A group DN with an escaped comma is one MEMBEROF value, as the server sent it.
+
+        The default LDAP_MEMBEROF_REGEX gives the TACMEMBER value a\\ (up
+        to the escaped comma); a quoted value cannot end with a backslash, so
+        the back-end sends it without quotes. The other regex gives a. The
+        motd shows the TACMEMBER value.
+        """
+        for i, (regex, motd) in enumerate(((None, "comma, member a\\\n"), ("^cn=([a-z]+).*", "comma, member a\n"))):
+            with self.subTest(regex=regex):
+                log = self.capture_stderr(f"comma-{i}")
+                _, d = self.start(**({"LDAP_MEMBEROF_REGEX": regex} if regex else {}))
+                with d.connect() as c:
+                    r = c.ascii_login("kim", "kimpw")
+                self.assertEqual((r.status_name, r.server_msg), ("PASS", motd), r)
+                self.assertNotIn("TACMEMBER value", self.stderr(log))
+
+    def test_list_value_refused(self):
+        """A TACMEMBER or MEMBEROF value that the list cannot carry, quoted or not, makes the answer a FAIL.
+
+        The back-end does not drop the group: a rule that denies by it
+        cannot miss it. uma is in a posixGroup with a line break in a cn,
+        una has a memberOf with a line break, uta is in a posixGroup with a
+        cn that has a comma and ends with a backslash.
+        """
+        lines = base64.b64encode(b"two\nlines").decode()
+        dn = base64.b64encode(f"cn=two\nlines,ou=groups,{BASE}".encode()).decode()
+        ldif = (f"\ndn: uid=uma,ou=people,{BASE}\nobjectClass: inetOrgPerson\nobjectClass: posixAccount\n"
+                "uid: uma\ncn: uma\nsn: uma\nuidNumber: 5002\ngidNumber: 5000\nhomeDirectory: /home/uma\n"
+                f"userPassword: umapw\n\ndn: cn=two-lines,ou=groups,{BASE}\nobjectClass: posixGroup\n"
+                f"cn: two-lines\ncn:: {lines}\ngidNumber: 5003\nmemberUid: uma\n"
+                + person("una", f"objectClass: extensibleObject\nmemberOf:: {dn}\n")
+                + f"\ndn: uid=uta,ou=people,{BASE}\nobjectClass: inetOrgPerson\nobjectClass: posixAccount\n"
+                "uid: uta\ncn: uta\nsn: uta\nuidNumber: 5004\ngidNumber: 5000\nhomeDirectory: /home/uta\n"
+                f"userPassword: utapw\n\ndn: cn=comma-backslash,ou=groups,{BASE}\nobjectClass: posixGroup\n"
+                "cn: comma-backslash\ncn: b,c\\\ngidNumber: 5004\nmemberUid: uta\n")
+        log = self.capture_stderr("refused")
+        # an unknown user gets PASS_ADD on this device, a user with a malformed list does not
+        trusting = ("\tdevice trusting {\n\t\taddress = 127.0.11.5\n\t\tkey = tactest\n"
+                    "\t\tpermit if-authenticated = yes\n\t}\n")
+        _, d = self.start(ldif=ldif, settings=trusting if LINUX else "")
+        for user, attribute in (("uma", "TACMEMBER"), ("una", "MEMBEROF"), ("uta", "TACMEMBER")):
+            with self.subTest(user=user), d.connect() as c:
+                self.assertEqual(c.ascii_login(user, user + "pw").status_name, "FAIL")
+                message = f"user {user}: {attribute} value refused: the list cannot carry it"
+                self.assertIn(message, self.stderr(log, message))
+            if LINUX:
+                with self.subTest(user=user, request="authorization"), d.connect(source="127.0.11.5") as c:
+                    self.assertEqual(c.author(user, ["service=shell", "cmd="]).status_name, "FAIL")
+
+    def test_ssh_key_not_utf8(self):
+        """A sshPublicKey that is not UTF-8 is skipped with a message; as TACMEMBER (LDAP_TACMEMBER) it is refused."""
+        key = base64.b64encode(b"ssh-ed25519 \xff\xfe").decode()
+        ldif = person("vic", f"objectClass: extensibleObject\nsshPublicKey:: {key}\n")
+        # LDAP_SKIP_GROUPOFNAMES=0: TACMEMBER comes from the LDAP_TACMEMBER attribute
+        for i, (env, status, message) in enumerate((
+                ({}, "PASS", "user vic: SSHKEY value skipped: the list cannot carry it"),
+                ({"LDAP_TACMEMBER": "sshPublicKey", "LDAP_SKIP_GROUPOFNAMES": "0"}, "FAIL",
+                 "user vic: TACMEMBER value refused: the list cannot carry it"))):
+            with self.subTest(env=env):
+                log = self.capture_stderr(f"not-utf8-{i}")
+                _, d = self.start(ldif=ldif, **env)
+                with d.connect() as c:
+                    self.assertEqual(c.ascii_login("vic", "vicpw").status_name, status)
+                self.assertIn(message, self.stderr(log, message))
+
+    def test_no_memberof_without_groups(self):
+        """A memberOf that LDAP_MEMBEROF_FILTER takes away completely gives no MEMBEROF, not one empty value."""
+        _, d = self.start(LDAP_MEMBEROF_FILTER="^cn=nothing,")
+        with d.connect() as c:
+            r = c.ascii_login("kim", "kimpw")
+        self.assertEqual((r.status_name, r.server_msg), ("PASS", ""), r)
+
+    def test_memberof_deny_rule_with_an_escaped_comma(self):
+        """A memberof deny rule matches a group DN with an escaped comma; lee is also in staff."""
+        for regex in (None, "^cn=([a-z]+)"):
+            with self.subTest(regex=regex):
+                _, d = self.start(**({"LDAP_MEMBEROF_REGEX": regex} if regex else {}))
+                with d.connect() as c:
+                    r = c.ascii_login("lee", "leepw")
+                self.assertEqual(r.status_name, "FAIL", r)
+                # the rule denies it, not a profile parse error
+                d.wait_log("authentication", "\tlee\ttty0\t127.0.0.1\tshell login denied by ACL")
+
     @unittest.skipUnless(tls.openssl_available(), "the certificates need the openssl command")
     def test_starttls_default(self):
         """ldap://: StartTLS before all binds, also if the root DSE does not offer it; a failure is a backend error."""
@@ -2261,7 +2487,8 @@ class LdapPython(LdapTests, DaemonTestCase):
                 # with LDAP_USER: a bind as LDAP_USER before StartTLS would show in peer.ops
                 extra = setenv({"LDAP_USER": READER, "LDAP_PASSWD": "readerpw"})
                 d = self.start_daemon(POLICY.substitute(module=self.module(url, extra), staff=STAFF, base=BASE,
-                                                        last=WIDE - 1))
+                                                        last=WIDE - 1, comma_group=slapd_arg(COMMA_GROUP),
+                                                        blocked_group=slapd_arg(BLOCKED_GROUP)))
                 for _ in range(2):
                     self.assert_login(d, "FAIL")
                 self.assertGreaterEqual(peer.hellos, 2)
