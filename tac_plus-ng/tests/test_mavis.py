@@ -50,6 +50,8 @@ from unittest import mock
 from tactest import (GROUP_DB, LINUX, SOURCE, DaemonTestCase, Stub, config, detect, features, needs_loopback_net,
                      prefix, run_with_group_db, tacacs)
 from tactest.daemon import alive as daemon_alive, parse_only, sanitizer_env, sanitizers
+from test_radius import DICTIONARY, NAS, SECRET
+from test_random import mschapv2_request
 
 BACKEND = """
 	user backend = mavis
@@ -408,13 +410,7 @@ SHELL_PROFILES = """
 
 
 class CachedUserRealm(DaemonTestCase):
-    """A cached MAVIS user is valid only in the realm of the module that answers (lookup_mcx() of the session realm).
-
-    The parent realm has module A and caches its users. Realm "lab" has
-    module B, and the group "admins" exists only in "lab". Before, a session
-    in "lab" took the cached user of the parent, and a new answer of B was
-    parsed in the parent and replaced the cached user of the parent.
-    """
+    """Each session realm keeps its own cached MAVIS users."""
 
     CONFIG = None
     LISTEN = {"lab": "realm = lab"}
@@ -486,18 +482,57 @@ class CachedUserRealm(DaemonTestCase):
             self.assertEqual(c.pap("admin", "adminpw").status_name, "PASS")
         self.assertEqual(stub2.requests(type="AUTH"), [])
 
-    def test_realm_without_a_module_shares_the_cache_of_the_parent(self):
-        """One query of module A for logins through the parent and through a child without a module, in both orders."""
-        body = "\tmavis cache timeout = 120\n" + Stub.module(childs=(1, 1)) + BACKEND + PERMIT + "\trealm dev {\n\t}\n"
+    def test_inherited_module_returns_a_group_for_each_realm(self):
+        body = "\tmavis cache timeout = 120\n" + Stub.module(childs=(1, 1)) + BACKEND + SHELL_PROFILES + """
+	group staff { }
+	group operators { }
+	ruleset {
+		rule { script {
+			if (member == staff) { profile = shell1 permit }
+			if (member == operators) { profile = shell15 permit }
+			deny
+		} }
+	}
+	realm dev { }
+"""
+        d = self.start_daemon(body, listen={"dev": "realm = dev"})
+        stub = Stub(d)
+        stub.set(realm_users={
+            "default": {"alice": {"password": "apw", "member": ["staff"]}},
+            "dev": {"alice": {"password": "apw", "member": ["operators"]}},
+        })
+        for listener, level in ((None, 1), ("dev", 15), (None, 1), ("dev", 15)):
+            with d.connect(listener=listener) as c:
+                self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
+            self.assertEqual(self.shell(d, listener), ("PASS_ADD", ["priv-lvl=%d" % level]))
+        self.assertEqual([(e["type"], e["realm"]) for e in stub.requests()], [("AUTH", "default"), ("AUTH", "dev")])
+
+    def test_inherited_module_returns_a_group_defined_in_the_child(self):
+        body = "\tmavis cache timeout = 120\n" + Stub.module(childs=(1, 1)) + BACKEND + SHELL_PROFILES + """
+	realm dev {
+		group operators { }
+		ruleset {
+			rule { script { if (member == operators) { profile = shell15 permit } deny } }
+		}
+	}
+"""
+        d = self.start_daemon(body, listen={"dev": "realm = dev"})
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "apw", "member": ["operators"]}})
+        with d.connect(listener="dev") as c:
+            self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
+        self.assertEqual(self.shell(d, "dev"), ("PASS_ADD", ["priv-lvl=15"]))
+        self.assertEqual([(e["type"], e["realm"]) for e in stub.requests()], [("AUTH", "dev")])
+
+    def test_parent_and_child_cache_their_own_logins(self):
         for order in ((None, "dev"), ("dev", None)):
             with self.subTest(order=order):
-                d = self.start_daemon(body, listen={"dev": "realm = dev"})
-                stub = Stub(d)
-                stub.set(users={"alice": {"password": "apw"}})
-                for listener in order:
+                d, stub = self.dev("\tmavis cache timeout = 120\n" + BACKEND, "")
+                for listener in order * 2:
                     with d.connect(listener=listener) as c:
                         self.assertEqual(c.pap("alice", "apw").status_name, "PASS", listener)
-                self.assertEqual([e["type"] for e in stub.requests()], ["AUTH"])
+                self.assertEqual([(e["type"], e["realm"]) for e in stub.requests()],
+                                 [("AUTH", listener or "default") for listener in order])
 
     def dev(self, top, dev_settings, users=None):
         """The default realm with module A and the settings top; realm "dev" without a module, with dev_settings."""
@@ -518,10 +553,11 @@ class CachedUserRealm(DaemonTestCase):
 
     def test_realm_without_a_module_with_mavis_noauthcache(self):
         d, stub = self.dev("\tmavis cache timeout = 120\n" + BACKEND, "\t\tmavis noauthcache\n")
-        for _ in range(2):
-            with d.connect(listener="dev") as c:
+        for listener in (None, "dev", None, "dev"):
+            with d.connect(listener=listener) as c:
                 self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
-        self.assertEqual([e["type"] for e in stub.requests()], ["AUTH", "AUTH"])
+        self.assertEqual([(e["type"], e["realm"]) for e in stub.requests()],
+                         [("AUTH", "default"), ("AUTH", "dev"), ("AUTH", "dev")])
 
     def test_realm_without_a_module_without_a_cache(self):
         d, stub = self.dev("\tmavis cache timeout = 120\n" + BACKEND, "\t\tmavis cache timeout = 0\n")
@@ -544,36 +580,119 @@ class CachedUserRealm(DaemonTestCase):
         with d.connect(listener="dev") as c:
             self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
 
-    def test_cached_fallback_user_of_the_parent_does_not_stop_the_answer_of_the_child(self):
-        d, stub, stub2 = self.start(self.policy())
-        stub.set(users={"alice": {"password": "apw", "member": ["staff"], "profile": "{ fallback-only }"}})
-        with d.connect() as c:
-            c.pap("alice", "apw")
+    def test_inherited_module_ignores_the_parent_cached_fallback_user(self):
+        d, stub = self.dev("\tmavis cache timeout = 120\n" + BACKEND, "",
+                           users={"alice": {"password": "apw", "profile": "{ fallback-only }"}})
+        for _ in range(2):
+            with d.connect() as c:
+                self.assertEqual(c.pap("alice", "apw").status_name, "FAIL")
         self.assertEqual(stub.count(type="AUTH"), 1)
-        with d.connect(listener="lab") as c:
-            self.assertEqual(c.pap("alice", "bpw").status_name, "PASS")
+        for result, status in (("ERROR", "ERROR"), ("ACK", "PASS")):
+            with self.subTest(result=result):
+                stub.set(users={"alice": {"password": "bpw"}}, result={"alice:AUTH": result})
+                with d.connect(listener="dev") as c:
+                    self.assertEqual(c.pap("alice", "bpw").status_name, status)
+                answer = stub.requests()[-1]
+                self.assertEqual((answer["type"], answer["realm"], answer["result"]), ("AUTH", "dev", result))
 
-    def test_answer_through_a_realm_without_the_cache_replaces_the_cached_user(self):
-        """"dev" has another cache timeout, so it does not share the cache; a fresh answer must still end the older entry."""
-        d, stub = self.dev("\tmavis cache timeout = 120\n" + BACKEND, "\t\tmavis cache timeout = 60\n")
+    def test_child_user_preserves_backend_error_with_a_parent_fallback_user(self):
+        d, stub = self.dev(BACKEND + """
+	user alice { fallback-only password pap = clear localpw }
+""", """
+		user alice { password pap = mavis }
+""")
+        stub.set(result={"AUTH": "ERROR"})
+        with d.connect(listener="dev") as c:
+            self.assertEqual(c.pap("alice", "apw").status_name, "ERROR")
+        self.assertEqual([(e["type"], e["realm"], e["result"]) for e in stub.requests()],
+                         [("AUTH", "dev", "ERROR")])
+
+    def test_child_cache_expires_before_parent_cache(self):
+        d, stub = self.dev("\tmavis cache timeout = 120\n" + BACKEND, "\t\tmavis cache timeout = 11\n")
         with d.connect() as c:
             self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
         stub.set(users={"alice": {"password": "new"}})
         with d.connect(listener="dev") as c:
             self.assertEqual(c.pap("alice", "new").status_name, "PASS")
+        for listener, password in ((None, "apw"), ("dev", "new")):
+            with d.connect(listener=listener) as c:
+                self.assertEqual(c.pap("alice", password).status_name, "PASS")
+        self.assertEqual(stub.count(), 2)
+        time.sleep(12)
+        stub.set(users={"alice": {"password": "newer"}})
         with d.connect() as c:
-            self.assertEqual(c.pap("alice", "apw").status_name, "FAIL", "the parent took the old password from its cache")
+            self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
+        with d.connect(listener="dev") as c:
+            self.assertEqual(c.pap("alice", "newer").status_name, "PASS")
+        self.assertEqual([(e["type"], e["realm"]) for e in stub.requests()],
+                         [("AUTH", "default"), ("AUTH", "dev"), ("AUTH", "dev")])
 
-    def test_challenge_in_a_realm_without_a_module(self):
-        """Only "dev" has "login backend = mavis chalresp"; the cached password of the parent skipped the challenge."""
+    def test_challenge_response_is_not_cached_in_a_realm_without_a_module(self):
         d, stub = self.dev("\tmavis cache timeout = 120\n" + BACKEND, "\t\tlogin backend = mavis chalresp\n",
                            users={"alice": {"password": "apw", "challenge": "otp 1"}})
         with d.connect() as c:
             self.assertEqual(c.ascii_login("alice", "apw").status_name, "PASS")
         with d.connect(listener="dev") as c:
-            r = c.ascii_login("alice", "apw")
-        self.assertEqual(r.status_name, "PASS", r)
-        self.assertEqual(stub.count(type="CHAL"), 1)
+            self.assertEqual(c.ascii_login("alice", "apw").status_name, "PASS")
+        stub.set(users={"alice": {"password": "new", "challenge": "otp 2"}})
+        with d.connect(listener="dev") as c:
+            s = c.session()
+            prompt = s.start(user="alice", authen_type=tacacs.AUTHEN_TYPE_ASCII)
+            self.assertEqual(prompt.status_name, "GETPASS")
+            self.assertIn("otp 2", prompt.server_msg)
+            self.assertEqual(s.cont("new").status_name, "PASS")
+        self.assertEqual([(e["type"], e["realm"]) for e in stub.requests()],
+                         [("AUTH", "default"), ("CHAL", "dev"), ("AUTH", "dev"), ("CHAL", "dev"), ("AUTH", "dev")])
+
+    def test_challenge_response_is_not_cached_after_a_retry(self):
+        d, stub = self.dev("\tmavis cache timeout = 120\n\tpassword max-attempts = 2\n" + BACKEND,
+                           "\t\tlogin backend = mavis chalresp\n",
+                           users={"alice": {"password": "apw", "challenge": "otp 1"}})
+        with d.connect(listener="dev") as c:
+            s = c.session()
+            prompt = s.start(user="alice")
+            self.assertEqual(prompt.status_name, "GETPASS")
+            self.assertIn("otp 1", prompt.server_msg)
+            self.assertEqual(s.cont("wrong").status_name, "GETPASS")
+            self.assertEqual(s.cont("apw").status_name, "PASS")
+
+        stub.set(users={"alice": {"password": "new", "challenge": "otp 2"}})
+        with d.connect(listener="dev") as c:
+            s = c.session()
+            prompt = s.start(user="alice")
+            self.assertEqual(prompt.status_name, "GETPASS")
+            self.assertIn("otp 2", prompt.server_msg)
+            self.assertEqual(s.cont("new").status_name, "PASS")
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()],
+                         [("CHAL", "ACK"), ("AUTH", "NAK"), ("AUTH", "ACK"), ("CHAL", "ACK"), ("AUTH", "ACK")])
+
+    def test_mapped_pap_in_a_challenge_realm_does_not_cache_the_login_password(self):
+        d, stub = self.dev("\tmavis cache timeout = 120\n" + BACKEND, """
+		login backend = mavis chalresp
+		device mapped-pap {
+			address = 127.0.0.1
+			key = tactest
+			pap password mapping = login
+		}
+""", users={"alice": {"password": "used"}})
+        with d.connect(listener="dev") as c:
+            self.assertEqual(c.pap("alice", "used").status_name, "PASS")
+
+        stub.set(users={"alice": {"password": "fresh", "challenge": "next response"}})
+        with d.connect(listener="dev") as c:
+            s = c.session()
+            prompt = s.start(user="alice")
+            self.assertEqual(prompt.status_name, "GETPASS")
+            self.assertIn("next response", prompt.server_msg)
+            self.assertEqual(s.cont("used").status_name, "FAIL")
+        self.assertEqual([(e["type"], e["realm"], e["result"]) for e in stub.requests()],
+                         [("AUTH", "dev", "ACK"), ("CHAL", "dev", "ACK"), ("AUTH", "dev", "NAK")])
+
+        stub.set(users={"bob": {"password": "reusable"}})
+        for _ in range(2):
+            with d.connect(listener="dev") as c:
+                self.assertEqual(c.ascii_login("bob", "reusable").status_name, "PASS")
+        self.assertEqual([e["type"] for e in stub.requests(user="bob")], ["CHAL", "AUTH"])
 
     @unittest.skipUnless("openssl" in features(), "type 6 needs a build with OpenSSL")
     def test_type6_key_of_a_realm_without_a_module(self):
@@ -596,21 +715,39 @@ class CachedUserRealm(DaemonTestCase):
         with d.connect(listener="dev") as c:
             self.assertEqual(c.enable("enablepw", user="alice").status_name, "PASS")
 
-    def test_password_change_requirement_through_a_realm_without_the_cache(self):
-        """The answer through "dev" (another cache timeout) says that the password must change: the parent must not keep it."""
+    def test_password_change_requirement_expires_the_child_cache(self):
         d, stub = self.dev("\tmavis cache timeout = 120\n" + BACKEND, "\t\tmavis cache timeout = 60\n")
-        with d.connect() as c:
-            self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
+        for listener in (None, "dev"):
+            with d.connect(listener=listener) as c:
+                self.assertEqual(c.ascii_login("alice", "apw").status_name, "PASS")
         stub.set(users={"alice": {"password": "apw", "mustchange": True}})
         with d.connect(listener="dev") as c:
             self.assertEqual(c.pap("alice", "apw").status_name, "FAIL")
-        before = stub.count(type="AUTH")
+        stub.set(users={"alice": {"password": "new"}})
         with d.connect() as c:
-            self.assertEqual(c.pap("alice", "apw").status_name, "FAIL", "the parent took the password from its cache")
-        self.assertEqual(stub.count(type="AUTH"), before + 1)
+            self.assertEqual(c.ascii_login("alice", "apw").status_name, "PASS")
+        before = stub.count()
+        with d.connect(listener="dev") as c:
+            self.assertEqual(c.ascii_login("alice", "new").status_name, "PASS")
+        self.assertEqual(stub.count(), before + 1)
+
+    def test_password_change_updates_only_the_child_cache(self):
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
+        d, stub = self.dev("\tmavis cache timeout = 120\n" + backend, "")
+        stub.set(users={"alice": {"password": "apw", "new_password": "new"}})
+        for listener in (None, "dev"):
+            with d.connect(listener=listener) as c:
+                self.assertEqual(c.ascii_login("alice", "apw").status_name, "PASS")
+        with d.connect(listener="dev") as c:
+            self.assertEqual(c.ascii_login("alice", "", data=["apw", "new", "new"]).status_name, "PASS")
+        for listener, password in ((None, "apw"), ("dev", "new")):
+            with d.connect(listener=listener) as c:
+                self.assertEqual(c.ascii_login("alice", password).status_name, "PASS")
+        self.assertEqual([(e["type"], e["realm"]) for e in stub.requests()],
+                         [("AUTH", "default"), ("AUTH", "dev"), ("CHPW", "dev")])
 
     def test_password_change_requirement_for_a_static_user_of_the_child(self):
-        """"dev" has a static alice with "password pap = mavis"; the answer must still expire the cached alice of the parent."""
+        """A password change requirement for a static user leaves the parent cache intact."""
         d, stub = self.dev("\tmavis cache timeout = 120\n" + BACKEND, "\t\tuser alice {\n\t\t\tpassword pap = mavis\n\t\t}\n")
         with d.connect() as c:
             self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
@@ -619,52 +756,450 @@ class CachedUserRealm(DaemonTestCase):
             self.assertEqual(c.pap("alice", "apw").status_name, "FAIL")
         before = stub.count(type="AUTH")
         with d.connect() as c:
-            c.pap("alice", "apw")
-        self.assertEqual(stub.count(type="AUTH"), before + 1, "the parent took the password from its cache")
-
-    def test_realm_without_a_module_shares_the_cache_with_a_chap_backend(self):
-        """"chap backend = mavis" sets its prefetch, which a child realm does not inherit: the child must still share the cache."""
-        d, stub = self.dev("\tmavis cache timeout = 120\n" + BACKEND + "\tchap backend = mavis\n", "")
-        for listener in (None, "dev"):
-            with d.connect(listener=listener) as c:
-                self.assertEqual(c.pap("alice", "apw").status_name, "PASS", listener)
-        self.assertEqual([e["type"] for e in stub.requests()], ["AUTH"])
+            self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
+        self.assertEqual(stub.count(type="AUTH"), before)
 
     def test_pap_prefetch_in_a_realm_without_a_module(self):
         """Only "dev" has "pap backend = mavis prefetch"; its INFO answer must not give the parent a PAP password."""
         d, stub = self.dev("\tmavis cache timeout = 120\n" + BACKEND, "\t\tpap backend = mavis prefetch\n",
                            users={"alice": {"password": "apw", "profile": "{ password pap = clear apw }"}})
         stub.set(users={"alice": {"password": "apw", "profile": "{ password pap = clear apw }"}}, result={"alice:AUTH": "NAK"})
+        for _ in range(2):
+            with d.connect(listener="dev") as c:
+                self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "apw").status_name, "FAIL")
+        self.assertEqual([(e["type"], e["realm"]) for e in stub.requests()],
+                         [("INFO", "dev"), ("AUTH", "default")])
+
+    def test_prefetch_requires_password_change_again_after_abort(self):
+        d, stub = self.dev("\tmavis cache timeout = 120\n" + BACKEND, "\t\tlogin backend = mavis prefetch\n",
+                           users={"alice": {"profile": "{ password login = clear old }", "mustchange": True}})
+        for _ in range(2):
+            with d.connect(listener="dev") as c:
+                s = c.session()
+                self.assertEqual(s.start(user="alice").status_name, "GETPASS")
+                self.assertEqual(s.cont("old").status_name, "GETDATA")
+                s.cont(abort=True)
+        self.assertEqual([(e["type"], e["realm"]) for e in stub.requests()], [("INFO", "dev"), ("INFO", "dev")])
+
+    def test_prefetched_local_password_is_changed_by_the_backend(self):
+        module = Stub.module(childs=(1, 1), script="""
+		script out {
+			if ($$TACTYPE == CHPW) {
+				set $$TACPROFILE = "{ password login = clear new }"
+				unset $$PASSWORD_MUSTCHANGE
+			}
+		}
+""")
+        body = "\tmavis cache timeout = 120\n" + module + BACKEND + PERMIT + """
+	realm dev { login backend = mavis prefetch }
+"""
+        d = self.start_daemon(body, listen={"dev": "realm = dev"})
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "old", "new_password": "new", "mustchange": True,
+                                  "profile": "{ password login = clear old }"}})
+        with d.connect(listener="dev") as c:
+            self.assertEqual(c.ascii_login("alice", "old", data=["new", "new"]).status_name, "PASS")
+        with d.connect(listener="dev") as c:
+            self.assertEqual(c.ascii_login("alice", "new").status_name, "PASS")
+        with d.connect(listener="dev") as c:
+            self.assertEqual(c.ascii_login("alice", "old").status_name, "FAIL")
+        self.assertEqual([(e["type"], e["realm"]) for e in stub.requests()][:2], [("INFO", "dev"), ("CHPW", "dev")])
+        self.assertTrue(stub.requests(type="CHPW")[0]["new_password"])
+
+    def test_mandatory_password_change_requires_backend_confirmation(self):
+        d, stub = self.dev(BACKEND, "\t\tlogin backend = mavis prefetch\n")
+        stub.set(users={"alice": {"profile": "{ password login = clear old }", "mustchange": True}},
+                 result={"CHPW": "NOTFOUND"})
+        with d.connect(listener="dev") as c:
+            reply = c.ascii_login("alice", "old", data=["old", "old"])
+            self.assertEqual(reply.status_name, "FAIL")
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()],
+                         [("INFO", "ACK"), ("CHPW", "NOTFOUND")])
+
+    def test_delayed_login_preserves_the_changed_password_in_the_cache(self):
+        body = Stub.module(childs=(2, 2)) + BACKEND + PERMIT + """
+	mavis cache timeout = 120
+	realm dev { login backend = mavis chpass }
+"""
+        d = self.start_daemon(body, listen={"dev": "realm = dev"})
+        stub = Stub(d)
+        users = {"alice": {"password": "old", "new_password": "new"}}
+        stub.set(users=users, hold=1)
+        with d.connect(listener="dev") as c:
+            s = c.session()
+            self.assertEqual(s.start(user="alice").status_name, "GETPASS")
+            s.send(tacacs.Packet.authen_continue("old"))
+            deadline = time.monotonic() + 5
+            while not stub.count() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("AUTH", "ACK")])
+            stub.set(users=users)
+            with d.connect(listener="dev") as other:
+                self.assertEqual(other.ascii_login("alice", "", data=["old", "new", "new"]).status_name, "PASS")
+            stub.set(users={"alice": {"password": "new"}})
+            stub.release(1)
+            self.assertEqual(tacacs.AuthenReply(s.recv()).status_name, "PASS")
+        with d.connect(listener="dev") as c:
+            self.assertEqual(c.ascii_login("alice", "new").status_name, "PASS")
+        self.assertEqual([(e["type"], e["realm"]) for e in stub.requests()], [("AUTH", "dev"), ("CHPW", "dev")])
+
+    def test_expired_fallback_profile_does_not_discard_auth_reply(self):
+        body = Stub.module(childs=(1, 1)) + BACKEND + PERMIT + """
+	realm dev {
+		login backend = mavis prefetch
+		mavis cache timeout = 11
+	}
+"""
+        d = self.start_daemon(body, listen={"dev": "realm = dev"}, top="cleanup interval = 120\n")
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "old", "mustchange": True}})
+        with d.connect(listener="dev") as c:
+            s = c.session()
+            self.assertEqual(s.start(user="alice").status_name, "GETPASS")
+            stub.set(users={"alice": {"password": "old", "profile": "{ fallback-only }"}})
+            with d.connect(listener="dev") as other:
+                self.assertEqual(other.pap("alice", "old").status_name, "FAIL")
+            time.sleep(12)
+            stub.set(users={"alice": {"password": "old"}})
+            self.assertEqual(s.cont("old").status_name, "GETDATA")
+            s.cont(abort=True)
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()],
+                         [("INFO", "ACK"), ("AUTH", "ACK"), ("AUTH", "ACK")])
+
+    def test_mfa_reply_can_require_a_password_change(self):
+        module = Stub.module(childs=(1, 1), script="""
+		script out {
+			if ($$TACTYPE != MFA) {
+				unset $$PASSWORD_MUSTCHANGE
+			}
+		}
+""")
+        body = module + BACKEND + PERMIT + """
+	mavis mfa = yes
+	realm dev { mavis noauthcache }
+"""
+        d = self.start_daemon(body, listen={"dev": "realm = dev"})
+        stub = Stub(d)
+        for mustchange, status in ((False, "PASS"), (True, "FAIL")):
+            with self.subTest(mustchange=mustchange):
+                stub.set(users={"alice": {"password": "apw", "mustchange": mustchange}}, result={"MFA": "ACK"})
+                with d.connect(listener="dev") as c:
+                    self.assertEqual(c.ascii_login("alice", "apw").status_name, status)
+        self.assertEqual([(e["type"], e["realm"]) for e in stub.requests()], [("AUTH", "dev"), ("MFA", "dev")] * 2)
+
+    def test_inherited_static_user_asks_for_challenge_in_each_realm(self):
+        body = Stub.module(childs=(1, 1)) + BACKEND + PERMIT + """
+	login backend = mavis chalresp
+	user alice { password login = mavis }
+	realm dev { login backend = mavis chalresp }
+"""
+        d = self.start_daemon(body, listen={"dev": "realm = dev"})
+        stub = Stub(d)
+        stub.set(realm_users={"default": {"alice": {"password": "apw"}},
+                              "dev": {"alice": {"password": "bpw", "challenge": "next response"}}})
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "apw").status_name, "PASS")
+        with d.connect(listener="dev") as c:
+            s = c.session()
+            prompt = s.start(user="alice")
+            self.assertEqual(prompt.status_name, "GETPASS")
+            self.assertIn("next response", prompt.server_msg)
+            self.assertEqual(s.cont("bpw").status_name, "PASS")
+        self.assertEqual([(e["type"], e["realm"]) for e in stub.requests()],
+                         [("CHAL", "default"), ("AUTH", "default"), ("CHAL", "dev"), ("AUTH", "dev")])
+
+    def test_inherited_static_user_can_change_password_after_child_oneshot_login(self):
+        module = Stub.module(childs=(1, 1), script="""
+		script out {
+			if ($$TACTYPE == AUTH && $$REALM == dev) {
+				set $$PASSWORD_ONESHOT = 1
+			}
+		}
+""")
+        body = module + BACKEND + PERMIT + """
+	login backend = mavis chpass
+	user alice { password login = mavis }
+	realm dev { }
+"""
+        d = self.start_daemon(body, listen={"dev": "realm = dev"})
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "old", "new_password": "new"}})
+        with d.connect(listener="dev") as c:
+            self.assertEqual(c.ascii_login("alice", "old").status_name, "PASS")
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "", data=["old", "new", "new"]).status_name, "PASS")
+        self.assertEqual([(e["type"], e["realm"]) for e in stub.requests()], [("AUTH", "dev"), ("CHPW", "default")])
+
+    def test_pap_reply_does_not_change_the_sibling_login_password_mapping(self):
+        body = Stub.module(childs=(1, 1)) + BACKEND + PERMIT + """
+	mavis cache timeout = 120
+	realm dev { }
+	realm local {
+		user alice { password login = clear localpw password pap = login }
+	}
+"""
+        d = self.start_daemon(body, listen={"dev": "realm = dev", "local": "realm = local"})
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "apw", "profile": "{ password login = mavis password pap = login }"}})
         with d.connect(listener="dev") as c:
             self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
-        self.assertEqual([e["type"] for e in stub.requests()], ["INFO"])
-        with d.connect() as c:
-            self.assertEqual(c.pap("alice", "apw").status_name, "FAIL", "the parent took the PAP password of the INFO answer")
+        with d.connect(listener="local") as c:
+            self.assertEqual(c.pap("alice", "localpw").status_name, "PASS")
+        self.assertEqual([(e["type"], e["realm"]) for e in stub.requests()], [("AUTH", "dev")])
 
-    def test_user_filter_of_the_parent(self):
-        """Only "dev" lets alice through; its answer must not go into the cache of the parent, which filters alice out."""
-        top = "\tmavis cache timeout = 120\n\tacl no_alice { if (user == alice) deny permit }\n\tmavis user filter = no_alice\n" + BACKEND
-        d, stub = self.dev(top, "\t\tacl any_user { permit }\n\t\tmavis user filter = any_user\n")
+    def test_aborted_challenge_without_prefetch_leaves_authorization_to_info(self):
+        module = Stub.module(childs=(1, 1), script="""
+		script out {
+			if ($$TACTYPE == CHAL) {
+				unset $$TACMEMBER
+			}
+		}
+""")
+        body = "\tmavis cache timeout = 120\n" + module + BACKEND + SHELL_PROFILES + """
+	realm dev {
+		login backend = mavis chalresp
+		group operators { }
+		ruleset {
+			rule { script { if (member == operators) { profile = shell15 permit } deny } }
+		}
+	}
+"""
+        d = self.start_daemon(body, listen={"dev": "realm = dev"})
+        stub = Stub(d)
+        stub.set(users={"alice": {"member": ["operators"], "challenge": "next response"}})
         with d.connect(listener="dev") as c:
-            self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
-        with d.connect() as c:
-            self.assertEqual(c.pap("alice", "apw").status_name, "FAIL", "the parent took alice from the cache")
+            s = c.session()
+            self.assertIn("next response", s.start(user="alice").server_msg)
+            s.cont(abort=True)
+        self.assertEqual(self.shell(d, "dev"), ("PASS_ADD", ["priv-lvl=15"]))
+        self.assertEqual([e["type"] for e in stub.requests()], ["CHAL", "INFO"])
 
-    def test_cached_fallback_user_of_the_parent_does_not_start_the_emergency_mode_of_the_child(self):
-        d = self.start_daemon(self.policy(), listen=self.LISTEN, debug=1 << 2)
-        stub, stub2 = Stub(d), Stub2(d)
-        stub.set(users={"alice": {"password": "apw", "profile": "{ fallback-only }"}})
-        stub2.set(users={"alice": {"password": "bpw"}}, result={"alice": "ERROR"})
+    def test_mandatory_challenge_evicts_a_cache_filled_during_prefetch_login(self):
+        body = Stub.module(childs=(2, 2)) + BACKEND + SHELL_PROFILES + """
+	mavis cache timeout = 120
+	realm dev {
+		login backend = mavis prefetch chalresp
+		ruleset { rule { script { profile = shell1 permit } } }
+	}
+"""
+        d = self.start_daemon(body, listen={"dev": "realm = dev"})
+        stub = Stub(d)
+        stub.set(users={"alice": {"mustchange": True, "challenge": "next response"}}, hold=2)
+        with d.connect(listener="dev") as c:
+            s = c.session()
+            s.send(tacacs.Packet.authen_start(user="alice"))
+            deadline = time.monotonic() + 5
+            while not stub.count(type="CHAL") and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "CHAL"])
+            stub.set(users={"alice": {"password": "apw"}})
+            with d.connect(listener="dev") as other:
+                self.assertEqual(other.pap("alice", "apw").status_name, "PASS")
+            stub.release(2)
+            self.assertIn("next response", tacacs.AuthenReply(s.recv()).server_msg)
+            s.cont(abort=True)
+        self.assertEqual(self.shell(d, "dev"), ("PASS_ADD", ["priv-lvl=1"]))
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "CHAL", "AUTH", "INFO"])
+
+    def test_aborted_challenge_does_not_cache_a_profile_without_groups(self):
+        module = Stub.module(childs=(1, 1), script="""
+		script out {
+			if ($$TACTYPE == CHAL) {
+				unset $$TACMEMBER
+			}
+			if ($$TACTYPE != INFO) {
+				unset $$PASSWORD_MUSTCHANGE
+			}
+		}
+""")
+        body = "\tmavis cache timeout = 120\n" + module + BACKEND + SHELL_PROFILES + """
+	realm dev {
+		login backend = mavis prefetch chalresp
+		group operators { }
+		ruleset {
+			rule { script { if (member == operators) { profile = shell15 permit } deny } }
+		}
+	}
+"""
+        d = self.start_daemon(body, listen={"dev": "realm = dev"})
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "apw", "member": ["operators"], "mustchange": True,
+                                  "challenge": "next response"}})
+        with d.connect(listener="dev") as c:
+            s = c.session()
+            prompt = s.start(user="alice")
+            self.assertEqual(prompt.status_name, "GETPASS")
+            self.assertIn("next response", prompt.server_msg)
+            s.cont(abort=True)
+
+        self.assertEqual(self.shell(d, "dev"), ("PASS_ADD", ["priv-lvl=15"]))
+        with d.connect(listener="dev") as c:
+            s = c.session()
+            self.assertIn("next response", s.start(user="alice").server_msg)
+            self.assertEqual(s.cont("apw").status_name, "GETDATA")
+            s.cont(abort=True)
+        self.assertEqual([(e["type"], e["realm"]) for e in stub.requests()],
+                         [("INFO", "dev"), ("CHAL", "dev"), ("INFO", "dev"),
+                          ("INFO", "dev"), ("CHAL", "dev"), ("AUTH", "dev")])
+
+    def test_inherited_chap_prefetch_requires_password_change_for_a_local_password(self):
+        d, stub = self.dev("\tmavis cache timeout = 120\n\tchap backend = mavis\n", "")
+        profile = "{ password chap = clear apw }"
+        stub.set(users={"alice": {"profile": profile, "mustchange": True}})
+        with d.connect(listener="dev") as c:
+            self.assertEqual(c.chap("alice", "apw").status_name, "FAIL")
+
+        stub.set(users={"alice": {"profile": profile}})
+        with d.connect(listener="dev") as c:
+            self.assertEqual(c.chap("alice", "apw").status_name, "PASS")
+        self.assertEqual([(e["type"], e["realm"]) for e in stub.requests()], [("INFO", "dev"), ("INFO", "dev")])
+
+    def test_inherited_chap_checks_child_rules_and_account_validity(self):
+        top = "\tmavis cache timeout = 120\n\tchap backend = mavis\n"
+        for child, profile in (("\t\truleset { rule { script { deny } } }\n", "{ }"),
+                               ("", "{ valid until = 2001-01-01 }")):
+            with self.subTest(child=child, profile=profile):
+                d, stub = self.dev(top, child)
+                stub.set(realm_users={"default": {"alice": {"password": "apw"}},
+                                      "dev": {"alice": {"password": "apw", "profile": profile}}})
+                with d.connect() as c:
+                    self.assertEqual(c.chap("alice", "apw").status_name, "PASS")
+                with d.connect(listener="dev") as c:
+                    self.assertEqual(c.chap("alice", "apw").status_name, "FAIL")
+                self.assertEqual([(e["type"], e["realm"], e["result"]) for e in stub.requests()],
+                                 [("INFO", "default", "ACK"), ("CHAP", "default", "ACK"),
+                                  ("INFO", "dev", "ACK"), ("CHAP", "dev", "ACK")])
+
+    def test_inherited_chap_backends_report_errors(self):
+        backends = [("chap", "chap", "CHAP")]
+        if "openssl" in features():
+            backends.append(("ms-chap", "mschap", "MSCH"))
+        for backend, method, auth_request in backends:
+            for request in ("INFO", auth_request):
+                with self.subTest(backend=backend, request=request):
+                    d, stub = self.dev(f"\t{backend} backend = mavis\n", "")
+                    stub.set(users={"alice": {"password": "apw"}}, result={request: "ERROR"})
+                    with d.connect(listener="dev") as c:
+                        self.assertEqual(getattr(c, method)("alice", "apw").status_name, "ERROR")
+                    self.assertEqual([(e["realm"], e["result"]) for e in stub.requests(type=request)], [("dev", "ERROR")])
+
+    def test_chap_rejects_an_empty_challenge_for_a_local_password(self):
+        d, _ = self.dev("\tuser alice { password chap = clear apw }\n", "")
+        with d.connect(listener="dev") as c:
+            self.assertEqual(c.chap("alice", "apw", challenge=b"test challenge").status_name, "PASS")
+            self.assertEqual(c.chap("alice", "apw", challenge=b"").status_name, "FAIL")
+
+    def test_inherited_chap_prefetch_in_the_child_realm(self):
+        d, stub = self.dev("\tmavis cache timeout = 120\n\tchap backend = mavis\n", "")
+        for listener in (None, "dev", "dev", None):
+            with d.connect(listener=listener) as c:
+                self.assertEqual(c.chap("alice", "apw").status_name, "PASS", listener)
+        with d.connect(listener="dev") as c:
+            self.assertEqual(c.chap("alice", "wrong").status_name, "FAIL")
+        self.assertEqual([(e["type"], e["realm"], e["result"]) for e in stub.requests()],
+                         [("INFO", "default", "ACK"), ("CHAP", "default", "ACK"),
+                          ("INFO", "dev", "ACK"), ("CHAP", "dev", "ACK"), ("CHAP", "dev", "ACK"),
+                          ("CHAP", "default", "ACK"), ("CHAP", "dev", "NAK")])
+
+    @needs_loopback_net
+    def test_inherited_mschap_uses_the_ntlm_backend(self):
+        perl = shutil.which("perl")
+        if not perl or "openssl" not in features():
+            self.skipTest("The MS-CHAP backend needs Perl and a build with OpenSSL")
+        tests = os.path.dirname(os.path.dirname(tacacs.__file__))
+        helper = self.scratch_file("ntlm_auth", f"#!{sys.executable}\n" + """
+import sys
+
+sys.path.insert(0, %r)
+from tactest import crypto
+
+fields = dict(line.rstrip().split(": ", 1) for line in sys.stdin if ": " in line)
+challenge = bytes.fromhex(fields["LANMAN-Challenge"])
+response = bytes.fromhex(fields["NT-Response"])
+password = {"alice": "apw"}.get(fields["Username"])
+ok = password and len(challenge) == 8 and response == crypto.challenge_response(challenge, crypto.nt_hash(password))
+print("Authenticated: Yes" if ok else "Authenticated: No")
+if ok:
+    print("NT_KEY:", crypto.nt_hash(password).hex())
+""" % tests)
+        os.chmod(helper, 0o755)
+        lib = os.path.join(prefix(), "lib", "mavis")
+        backend = os.path.join(lib, "mavis_tacplus-ng_ntlmauth.pl")
+        body = Stub.module(childs=(1, 1)) + f"""
+	include = "{DICTIONARY}"
+	device radius-nas {{
+		address = {NAS}
+		radius.key = {SECRET}
+	}}
+	mavis module ntlm = external {{
+		exec = "{perl}" "{perl}" "-I{lib}" "{backend}"
+		setenv NTLM_AUTH = "{helper}"
+		childs min = 1
+		childs max = 1
+	}}
+	mavis cache timeout = 120
+	ms-chap backend = mavis
+	realm dev {{ }}
+""" + PERMIT
+        d = self.start_daemon(body, listen={"dev": "realm = dev", "radius": "realm = dev protocol = UDP"})
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "apw"}})
+        for listener, version in ((None, 2), ("dev", 2), ("dev", 1), (None, 1)):
+            with self.subTest(listener=listener, version=version), d.connect(listener=listener) as c:
+                self.assertEqual(c.mschap("alice", "apw", version=version).status_name, "PASS")
+        with d.connect(listener="dev") as c:
+            self.assertEqual(c.mschap("alice", "wrong").status_name, "FAIL")
+        with d.radius(SECRET, listener="radius", source=NAS) as client:
+            r = client.exchange(mschapv2_request("alice", "apw"), message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        self.assertEqual([e["realm"] for e in stub.requests(type="INFO")], ["default", "dev"])
+
+    def test_inherited_user_filter_checks_the_session_realm(self):
+        body = "\tmavis cache timeout = 120\n" + Stub.module(childs=(1, 1)) + BACKEND + PERMIT + """
+	realm dev { }
+	acl filter_user { if (realm == dev) deny permit }
+	mavis user filter = filter_user
+"""
+        d = self.start_daemon(body, listen={"dev": "realm = dev"})
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "apw"}})
         with d.connect() as c:
-            c.pap("alice", "apw")
-        with d.connect(listener="lab") as c:
-            # the backend error of B, not the emergency mode (FAIL)
-            self.assertEqual(c.pap("alice", "bpw").status_name, "ERROR")
-        self.assertEqual(stub2.count(type="AUTH"), 1)
-        self.assertNotIn("Entering emergency mode", startup_messages(d))
+            self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
+        with d.connect(listener="dev") as c:
+            self.assertEqual(c.pap("alice", "apw").status_name, "FAIL")
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
+        self.assertEqual([(e["type"], e["realm"]) for e in stub.requests()], [("AUTH", "default")])
+
+    def test_expired_cached_fallback_user_does_not_hide_backend_error(self):
+        body = Stub.module(childs=(2, 2)) + BACKEND + PERMIT + """
+	realm dev {
+		mavis cache timeout = 11
+	}
+"""
+        d = self.start_daemon(body, listen={"dev": "realm = dev"}, top="cleanup interval = 120\n")
+        stub = Stub(d)
+        stub.set(result={"alice:AUTH": "ERROR"}, hold=1)
+        with d.connect(listener="dev") as c:
+            s = c.session()
+            s.send(tacacs.Packet.authen_start(user="alice", data="apw", authen_type=tacacs.AUTHEN_TYPE_PAP,
+                                             version=tacacs.VERSION_ONE))
+            deadline = time.monotonic() + 5
+            while not stub.count() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual([e["result"] for e in stub.requests()], ["ERROR"])
+            stub.set(users={"alice": {"password": "apw", "profile": "{ fallback-only }"}})
+            with d.connect(listener="dev") as other:
+                self.assertEqual(other.pap("alice", "apw").status_name, "FAIL")
+            self.assertEqual([e["result"] for e in stub.requests()], ["ERROR", "ACK"])
+            time.sleep(12)
+            stub.release(1)
+            self.assertEqual(tacacs.AuthenReply(s.recv()).status_name, "ERROR")
 
     def test_realm_without_a_module_under_a_child_with_a_module(self):
-        """Realm "leaf" (no module) is in "lab": module B answers, and its answer is cached in lab."""
+        """Lab supplies the module to leaf. Each realm caches its own answer."""
         body = self.policy().replace("\t\truleset {\n\t\t\trule", "\t\trealm leaf {\n\t\t}\n\t\truleset {\n\t\t\trule", 1)
         self.assertIn("realm leaf", body)
         d, stub, stub2 = self.start(body, {"lab": "realm = lab", "leaf": "realm = leaf"})
@@ -672,8 +1207,11 @@ class CachedUserRealm(DaemonTestCase):
             self.assertEqual(c.pap("alice", "apw").status_name, "PASS")
         with d.connect(listener="leaf") as c:
             self.assertEqual(c.pap("alice", "bpw").status_name, "PASS")
+        self.assertEqual(self.shell(d, "leaf"), ("PASS_ADD", ["priv-lvl=15"]))
+        with d.connect(listener="lab") as c:
+            self.assertEqual(c.pap("alice", "bpw").status_name, "PASS")
         self.assertEqual(self.shell(d, "lab"), ("PASS_ADD", ["priv-lvl=15"]))
-        self.assertEqual([e["type"] for e in stub2.requests()], ["AUTH"])
+        self.assertEqual([(e["type"], e["realm"]) for e in stub2.requests()], [("AUTH", "leaf"), ("AUTH", "lab")])
         self.assert_parent_cache_unchanged(d, stub)
 
 

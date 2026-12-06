@@ -2355,20 +2355,15 @@ backend backendtacplus
             </row>
             <row>
               <entry>user</entry>
-              <entry>if not found in current realm (a static user); a cached MAVIS user only in the realm of its module, see below</entry>
+              <entry>for static users only, if the current realm has no matching user</entry>
             </row>
           </tbody>
         </tgroup>
       </informaltable>
       <para>A realm without a <literal>mavis module</literal> uses the module of the nearest parent realm that has one.
-        A user that this module returns (a cached MAVIS user) stays in the realm of the module.
-        The daemon finds this user only for sessions in realms that use this module.
-        A realm that uses the module of a parent realm shares these cached users only if its user settings are the same as in the realm of the module:
-        <literal>user backend</literal>, <literal>login backend</literal> (also <literal>chalresp</literal>), <literal>pap backend</literal>, <literal>chap backend</literal>, <literal>ms-chap backend</literal>, the <literal>prefetch</literal> of the login and pap backends, <literal>mavis noauthcache</literal>, <literal>mavis cache timeout</literal>, <literal>mavis user filter</literal>, <literal>pap password mapping</literal>, <literal>type6-key</literal> and <literal>tacng-key</literal>.
-        If one of them is different, the realm does not keep the users of the module in a cache: each answer is for one session only. A positive answer (or a request to change the password) for such a realm ends the cached user of the same name in the realm of the module.
-        A child realm with its own module asks its own module and keeps its own cached users, also if a parent realm has a cached user with the same name.
-        The answer of the module of a child realm does not change the cached users of the parent realms.
-        Static users (<literal>user</literal> declarations in the configuration) are found by name in the current realm, then in each parent realm.</para>
+        A cached MAVIS user belongs to the realm of the session that sent the query.
+        The daemon parses the answer in that realm. Each realm caches its own MAVIS users.
+        The daemon looks for static users (<literal>user</literal> declarations in the configuration) by name in the current realm, then in each parent realm.</para>
     </section>
     <section>
       <title>Railroad Diagrams</title>

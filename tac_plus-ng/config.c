@@ -816,9 +816,6 @@ tac_user *lookup_user(tac_session *session)
     if (!session->username.len)
 	return NULL;
     tac_user user = {.name = session->username };
-    tac_realm *mavis_realm = lookup_mavis_realm(session->ctx->realm);
-    if (!mavis_cache_shared(session->ctx->realm, mavis_realm))
-	mavis_realm = NULL;
     for (tac_realm * r = session->ctx->realm; r && !res; r = r->parent) {
 	if (r->usertable)
 	    res = RB_lookup(r->usertable, &user);
@@ -827,13 +824,14 @@ tac_user *lookup_user(tac_session *session)
 	    if (a)
 		res = a->user;
 	}
-	if (res && res->dynamic && (res->dynamic < io_now.tv_sec)) {
-	    RB_search_and_delete(r->usertable, res);
-	    res = NULL;
+	if (res && res->dynamic) {
+	    if (r != session->ctx->realm)
+		res = NULL;
+	    else if (res->dynamic < io_now.tv_sec) {
+		RB_search_and_delete(r->usertable, res);
+		res = NULL;
+	    }
 	}
-	// a cached MAVIS user is valid only in the realm of the module that answered it
-	if (res && res->dynamic && r != mavis_realm)
-	    res = NULL;
     }
     return res;
 }
@@ -1697,7 +1695,6 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 		parse(sym, S_mavis);
 		if (sym->code == S_prefetch)
 		    sym_get(sym);	// just skip
-		r->mavis_chap_prefetch = TRISTATE_YES;	// this is mandatory
 		r->mavis_chap = TRISTATE_YES;
 		r->mavis_userdb = TRISTATE_YES;
 		break;
@@ -1714,7 +1711,6 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 		parse(sym, S_mavis);
 		if (sym->code == S_prefetch)
 		    sym_get(sym);	// just skip
-		r->mavis_mschap_prefetch = TRISTATE_YES;	// this is mandatory
 		r->mavis_mschap = TRISTATE_YES;
 		r->mavis_userdb = TRISTATE_YES;
 		break;
@@ -6602,45 +6598,12 @@ static tac_group *lookup_group(char *name, tac_realm *r)
     return res;
 }
 
-// the realm of the MAVIS module that answers for realm r; it holds the cached MAVIS users of r
-tac_realm *lookup_mavis_realm(tac_realm *r)
+mavis_ctx *lookup_mcx(tac_realm *r)
 {
     for (; r; r = r->parent)
 	if (r->mcx)
-	    return r;
+	    return r->mcx;
     return NULL;
-}
-
-#ifdef WITH_SSL
-static int same_string(char *a, char *b)
-{
-    return a == b || (a && b && !strcmp(a, b));
-}
-#endif
-
-// realm r shares the cached MAVIS users of realm m (the realm of its module) only with the same user settings
-int mavis_cache_shared(tac_realm *r, tac_realm *m)
-{
-    if (!m)
-	return 0;
-#define SAME(A) ((r->A == TRISTATE_YES) == (m->A == TRISTATE_YES))
-    if (!(SAME(mavis_userdb) && SAME(mavis_login) && SAME(mavis_pap) && SAME(mavis_chap) && SAME(mavis_mschap)
-	  && SAME(mavis_login_prefetch) && SAME(mavis_pap_prefetch)	// the chap and mschap prefetch come with their backends
-	  && SAME(mavis_noauthcache) && SAME(chalresp) && SAME(default_host->map_pap_to_login) && r->caching_period == m->caching_period && r->mavis_user_acl == m->mavis_user_acl))
-	return 0;
-#undef SAME
-#ifdef WITH_SSL
-    // the keys decrypt the values of the answer
-    if (!same_string(r->default_host->type6key, m->default_host->type6key) || !same_string(r->default_host->tacngkey, m->default_host->tacngkey))
-	return 0;
-#endif
-    return 1;
-}
-
-mavis_ctx *lookup_mcx(tac_realm *r)
-{
-    r = lookup_mavis_realm(r);
-    return r ? r->mcx : NULL;
 }
 
 /* add name to tree, return id (globally unique) */

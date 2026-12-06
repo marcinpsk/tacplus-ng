@@ -1421,7 +1421,6 @@ static tac_session *new_session(struct context *ctx, tac_pak_hdr *tac_hdr, rad_p
 void cleanup_session(tac_session *session, int may_clean_ctx)
 {
     struct context *ctx = session->ctx;
-    mavis_ctx *mcx = lookup_mcx(ctx->realm);
 
 #ifdef WITH_DNS
     if (session->revmap_pending) {
@@ -1440,8 +1439,8 @@ void cleanup_session(tac_session *session, int may_clean_ctx)
     tac_session s = {.session_id = session->session_id };
     RB_search_and_delete(ctx->sessions, &s);
 
-    if (session->mavis_pending && mcx)
-	mavis_cancel(mcx, session);
+    if (session->mavis_pending)
+	mavis_session_cancel(session);
     if (session->password)
 	cleanse_string(session->password);
     if (session->password_new)
