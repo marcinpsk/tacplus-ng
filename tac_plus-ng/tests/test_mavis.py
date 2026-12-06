@@ -1714,6 +1714,22 @@ class CachedUserRealm(DaemonTestCase):
             self.assertEqual(c.ascii_login("alice", "apw").status_name, "FAIL")
         self.assertEqual(requests, ["AUTH", "CHPW", "CHPW", "AUTH", "AUTH"])
 
+    def test_uncached_password_change_timeouts_leave_no_pending_records(self):
+        state = {"password": b"apw", "drop": ("CHPW",)}
+        module, requests = self.remote_peer(state)
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
+        body = "\tmavis cache timeout = 120\n" + module + backend + PERMIT
+        body += "\trealm dev { mavis cache timeout = 0 }\n"
+        d = self.start_daemon(body, listen={"dev": "realm = dev"}, debug=DEBUG_MAVIS)
+        with d.connect(listener="dev") as c:
+            for user in ("alice", "bob"):
+                self.assertEqual(c.ascii_login(user, "", data=["apw", "new", "new"]).status_name, "FAIL")
+            self.assertEqual(c.ascii_login("carol", "apw").status_name, "PASS")
+        self.assertEqual(requests, ["CHPW", "CHPW", "AUTH"])
+        with open(d.stderr_path) as f:
+            pending = re.findall(r"CHPW records pending in realm dev: (yes|no)", f.read())
+        self.assertEqual(pending, ["no", "no"])
+
     def test_malformed_password_change_reply_keeps_older_auth_out_of_the_cache(self):
         module = Stub.module(childs=(2, 2), script="""
         script out {

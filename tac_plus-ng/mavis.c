@@ -242,7 +242,7 @@ static void mavis_chpw_request_finish(struct mavis_chpw_request *request, int re
     }
     mavis_mark_user_requests_stale(request->realm, &request->username);
     mavis_expire_user(request->realm, &request->username);
-    if (result == MAVIS_TIMEOUT) {
+    if (result == MAVIS_TIMEOUT && request->realm->caching_period) {
 	for (struct mavis_chpw_request *other = request->realm->mavis_chpw_requests; other; other = other->next)
 	    if (other != request && other->uncertain && other->username.len == request->username.len
 		&& !memcmp(other->username.txt, request->username.txt, request->username.len)) {
@@ -265,7 +265,10 @@ static void mavis_chpw_callback(struct mavis_chpw_request *request)
     if (result == MAVIS_IGNORE)
 	result = MAVIS_DOWN;
     tac_session *session = request->session;
+    tac_realm *realm = request->realm;
     mavis_chpw_request_finish(request, result);
+    report(session, LOG_DEBUG, DEBUG_MAVIS_FLAG, "CHPW records pending in realm %s: %s",
+	   realm->name.txt, realm->mavis_chpw_requests ? "yes" : "no");
     if (session)
 	mavis_switch(session, avc, result);
     else
@@ -593,7 +596,9 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 	    r = u->realm;
 
 	// Keep the profile in the session while a password change is pending.
-	int caching_period = mustchange || stale || mavis_chpw_pending(r, &session->username) ? 0 : r->caching_period;
+	int caching_period = r->caching_period;
+	if (caching_period && (mustchange || stale || mavis_chpw_pending(r, &session->username)))
+	    caching_period = 0;
 	if ((r->mavis_userdb == TRISTATE_YES) && (!u || u->dynamic)) {
 	    char *verdict = av_get(avc, AV_A_VERDICT);
 	    if (verdict && !r->caching_period && !strcmp(verdict, AV_V_BOOL_TRUE))
