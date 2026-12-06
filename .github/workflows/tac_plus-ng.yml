@@ -318,3 +318,93 @@ jobs:
           name: tests-work-ubuntu-debug-minimum-${{ matrix.cc }}
           path: build/tests-work
           if-no-files-found: ignore
+
+  # FreeBSD and OpenBSD run in a QEMU VM on the Linux runner (vmactions), as
+  # root. tests/loopback-aliases adds the 127.0.0.0/8 addresses of the tests.
+  freebsd:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      TACTEST_TIMEOUT: 2400
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false   # the VM gets a copy of .git
+      - uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
+        with:
+          release: "15"
+          cpu: 4
+          mem: 8192
+          envs: TACTEST_TIMEOUT
+          # OpenSSL and PAM are in the base system. The package system has only radcli 2,
+          # so radmavis-mt (radcli 1) is not built and its tests skip.
+          prepare: |
+            pkg install -y gmake perl5 pcre2 python3 openldap26-client c-ares curl
+          run: |
+            freebsd-version; openssl version
+            sh tac_plus-ng/tests/loopback-aliases
+            # the VM copies the tree back only after a run without error: keep the exit code for the next step
+            mkdir -p build; rc=0; tac_plus-ng/tests/run-tests || rc=$?; echo $rc > build/tests-rc
+            build/*/tests-prefix/sbin/tac_plus-ng -v > build/tac_plus-ng-version 2>&1 || true
+      # the tests of these backends, of tac_plus and of the DNS code skip if the build left them out
+      - run: ls build/*/tests-prefix/sbin/ldapmavis-mt build/*/tests-prefix/sbin/tac_plus
+      - run: grep /ARES build/tac_plus-ng-version
+      - if: success() || failure()
+        run: exit "$(cat build/tests-rc)"
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tests-work-freebsd
+          path: build/tests-work
+          if-no-files-found: ignore
+
+  openbsd:
+    # the LibreSSL of the base system
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      TACTEST_TIMEOUT: 2400
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false   # the VM gets a copy of .git
+      - uses: vmactions/openbsd-vm@f1ca8bc8ecc5b6ef7218e5b914836e067e1546d3 # v1.4.9
+        with:
+          release: "8"
+          cpu: 4
+          mem: 8192
+          envs: TACTEST_TIMEOUT
+          # only radcli 2 is packaged: radmavis-mt (radcli 1) is not built and its tests skip
+          prepare: |
+            pkg_add -I gmake pcre2 python%3 openldap-client-- libcares curl
+          run: |
+            uname -a; openssl version
+            sh tac_plus-ng/tests/loopback-aliases
+            # the VM copies the tree back only after a run without error: keep the exit code for the next step
+            mkdir -p build; rc=0; tac_plus-ng/tests/run-tests || rc=$?; echo $rc > build/tests-rc
+            build/*/tests-prefix/sbin/tac_plus-ng -v > build/tac_plus-ng-version 2>&1 || true
+            for f in $(find build/*/tests-prefix -type f 2>/dev/null); do
+              if file -b "$f" | grep -q ELF; then ldd "$f" || echo "ldd failed: $f"; fi
+            done > build/ldd 2>&1
+      # the tests of these backends, of tac_plus and of the DNS code skip if the build left them out
+      - run: ls build/*/tests-prefix/sbin/ldapmavis-mt build/*/tests-prefix/sbin/tac_plus
+      - run: grep /ARES build/tac_plus-ng-version
+      - run: grep /LibreSSL build/tac_plus-ng-version
+      # each libssl and libcrypto that a program or module loads is the LibreSSL one in /usr/lib
+      # (ldd of a module can fail: the log shows it, and only a failed program fails the job)
+      - run: |
+          grep -E '^[^[:space:]].*:$|/libcrypto\.so|/libssl\.so|^ldd failed' build/ldd
+          awk '/^[^ \t].*:$/ { f = $0 }
+               /\/lib(crypto|ssl)\.so/ && !/[ \t]\/usr\/lib\/lib(crypto|ssl)\.so/ { print "not LibreSSL: " f " " $NF; bad = 1 }
+               /[ \t]\/usr\/lib\/libcrypto\.so/ && f ~ /\/sbin\/tac_plus-ng:$/ { ng = 1 }
+               /^ldd failed: .*\/s?bin\// { print; bad = 1 }
+               END { if (!ng) { print "tac_plus-ng loads no LibreSSL libcrypto"; bad = 1 }
+                     exit bad }' build/ldd
+      - if: success() || failure()
+        run: exit "$(cat build/tests-rc)"
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tests-work-openbsd
+          path: build/tests-work
+          if-no-files-found: ignore
