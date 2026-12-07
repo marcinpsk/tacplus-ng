@@ -1791,7 +1791,6 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 		parse(sym, S_mavis);
 		if (sym->code == S_prefetch)
 		    sym_get(sym);	// just skip
-		r->mavis_chap_prefetch = TRISTATE_YES;	// this is mandatory
 		r->mavis_chap = TRISTATE_YES;
 		r->mavis_userdb = TRISTATE_YES;
 		break;
@@ -1808,7 +1807,6 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 		parse(sym, S_mavis);
 		if (sym->code == S_prefetch)
 		    sym_get(sym);	// just skip
-		r->mavis_mschap_prefetch = TRISTATE_YES;	// this is mandatory
 		r->mavis_mschap = TRISTATE_YES;
 		r->mavis_userdb = TRISTATE_YES;
 		break;
