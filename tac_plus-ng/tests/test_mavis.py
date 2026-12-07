@@ -1820,6 +1820,88 @@ class CachedUserRealm(DaemonTestCase):
                 with d.connect() as c:
                     self.assertEqual(c.mschap("alice", "apw").status_name, "FAIL")
 
+    def prefetched_reply_after_cache_change(self, method, event, info_profile="{ valid until = 2001-01-01 }",
+                                            reply_profile=None, status="FAIL"):
+        """The CHAP or MS-CHAP reply arrives after the cached INFO user of the session left the cache.
+
+        Without reply_profile the reply has no profile, so only the INFO user has the account dates.
+        """
+        from concurrent.futures import ThreadPoolExecutor
+
+        tactype = {"chap": "CHAP", "mschap": "MSCH"}[method]
+        cache = 11 if event == "expiry" else 120
+        action = 'set $$TACPROFILE = "%s"' % reply_profile if reply_profile else "unset $$TACPROFILE"
+        module = Stub.module(childs=(2, 2), script="""
+        script out {
+            if ($$TACTYPE == %s) { %s }
+        }
+""" % (tactype, action))
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
+        backend += "\t%s backend = mavis prefetch\n" % {"chap": "chap", "mschap": "ms-chap"}[method]
+        d = self.start_daemon("\tmavis cache timeout = %d\n" % cache + module + backend + PERMIT)
+        stub = Stub(d)
+        user = {"password": "apw", "new_password": "new", "profile": info_profile}
+        stub.set(users={"alice": user}, result={"MSCH": "ACK"}, hold=2)
+        with d.connect(timeout=30.0) as c, ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(getattr(c, method), "alice", "apw")
+            self.wait_for_requests(stub, 2)
+            if event == "chpw":
+                with d.connect() as other:
+                    other.ascii_login("alice", "", data=["apw", "new", "new"])
+            else:
+                time.sleep(cache + 1.5)
+            stub.release(2)
+            self.assertEqual(pending.result().status_name, status)
+        expected = [("INFO", "ACK"), (tactype, "ACK")] + ([("CHPW", "ACK")] if event == "chpw" else [])
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], expected)
+
+    @unittest.skipUnless("openssl" in features(), "MS-CHAP needs a build with OpenSSL")
+    def test_mschap_keeps_info_expiry_after_a_password_change_in_the_session_realm(self):
+        self.prefetched_reply_after_cache_change("mschap", "chpw")
+
+    @unittest.skipUnless("openssl" in features(), "MS-CHAP needs a build with OpenSSL")
+    def test_mschap_keeps_info_expiry_after_the_cache_period_ends(self):
+        self.prefetched_reply_after_cache_change("mschap", "expiry")
+
+    def test_chap_keeps_info_expiry_after_a_password_change_in_the_session_realm(self):
+        self.prefetched_reply_after_cache_change("chap", "chpw")
+
+    def test_chap_keeps_info_expiry_after_the_cache_period_ends(self):
+        self.prefetched_reply_after_cache_change("chap", "expiry")
+
+    def test_chap_active_account_passes_after_the_cache_period_ends(self):
+        self.prefetched_reply_after_cache_change("chap", "expiry", info_profile="{ }", status="PASS")
+
+    def test_chap_reply_expiry_applies_after_a_password_change_in_the_session_realm(self):
+        self.prefetched_reply_after_cache_change("chap", "chpw", info_profile="{ }", reply_profile="{ valid until = 2001-01-01 }")
+
+    def test_chap_active_account_passes_after_a_password_change_in_the_session_realm(self):
+        self.prefetched_reply_after_cache_change("chap", "chpw", info_profile="{ }", status="PASS")
+
+    @unittest.skipUnless("openssl" in features(), "MS-CHAP needs a build with OpenSSL")
+    def test_mschap_active_account_passes_after_a_password_change_in_the_session_realm(self):
+        self.prefetched_reply_after_cache_change("mschap", "chpw", info_profile="{ }", status="PASS")
+
+    def test_mfa_reply_keeps_the_groups_of_the_cached_user(self):
+        """A group from INFO selects the users who need MFA; the CHAP and MFA replies have no groups."""
+        module = Stub.module(childs=(1, 1), script="""
+        script out {
+            if ($$TACTYPE == CHAP) { unset $$MEMBEROF }
+            if ($$TACTYPE == MFA) { unset $$MEMBEROF }
+        }
+""")
+        body = "\tmavis cache timeout = 120\n\tchap backend = mavis prefetch\n" + module + BACKEND + PERMIT + """
+	acl needs-mfa { if (memberof == "cn=mfa,dc=example") permit }
+	mavis mfa acl = needs-mfa
+"""
+        d = self.start_daemon(body)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "apw", "memberof": ["cn=mfa,dc=example"]}}, result={"MFA": "NAK"})
+        for _ in range(2):
+            with d.connect() as c:
+                self.assertEqual(c.chap("alice", "apw").status_name, "FAIL")
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "CHAP", "MFA", "CHAP", "MFA"])
+
     @unittest.skipUnless("openssl" in features(), "MS-CHAP needs a build with OpenSSL")
     def test_mschap_keeps_info_expiry_after_a_password_change_timeout(self):
         state = {"password": b"apw", "drop": ("CHPW",), "info_profile": b"{ valid until = 2001-01-01 }"}

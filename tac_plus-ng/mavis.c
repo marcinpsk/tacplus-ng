@@ -176,9 +176,11 @@ static void mavis_switch(tac_session *session, av_ctx *avc, int result)
 	av_free_private(avc);
 	// as a cached user, a session-specific user of a realm with a cache period keeps the attributes of its answer
 	int keep = session->user && session->user->avc && session->user_is_session_specific && session->user->realm->caching_period;
-	int keep_mschap_avc = session->user && session->user->avc && session->ctx->realm->caching_period
-	    && !strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_MSCHAP);
-	if (session->user && !malformed && !keep && !keep_mschap_avc) {
+	// the user keeps the attributes of the answer that made it: these replies only confirm a response
+	const char *type = session->mavis_data->mavistype;
+	int keep_avc = session->user && session->user->avc && session->ctx->realm->caching_period
+	    && (!strcmp(type, AV_V_TACTYPE_MSCHAP) || !strcmp(type, AV_V_TACTYPE_CHAP) || !strcmp(type, AV_V_TACTYPE_MFA));
+	if (session->user && !malformed && !keep && !keep_avc) {
 	    if (session->user->avc)
 		av_free(session->user->avc);
 	    session->user->avc = avc;
@@ -325,6 +327,11 @@ void mavis_lookup(tac_session *session, void (*f)(tac_session *), const char *co
 	    return;
 	}
     }
+
+    // A CHAP or MS-CHAP reply only confirms the response: the session keeps its user, also if the cache drops it.
+    if ((!strcmp(type, AV_V_TACTYPE_CHAP) || !strcmp(type, AV_V_TACTYPE_MSCHAP)) && session->user && session->user->dynamic
+	&& session->user->name.len == session->username.len && !strcmp(session->user->name.txt, session->username.txt))
+	session->user_is_session_specific = 1;
 
     report(session, LOG_INFO_MAVIS, ~0, "looking for user %s in MAVIS backend", session->username.txt);
 
@@ -477,7 +484,7 @@ static inline int parse_user_profile_single(av_ctx *avc, struct sym *sym, tac_us
     return 0;
 }
 
-static int mavis_mschap_profile_inactive(tac_session *session, av_ctx *avc)
+static int mavis_reply_profile_inactive(tac_session *session, av_ctx *avc)
 {
     char *profile = av_get(avc, AV_A_TACPROFILE);
     if (!profile)
@@ -533,6 +540,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
     int is_auth = !strcmp(type, AV_V_TACTYPE_AUTH);
     int is_chpw = !strcmp(type, AV_V_TACTYPE_CHPW);
     int is_mschap = !strcmp(type, AV_V_TACTYPE_MSCHAP);
+    int is_chap = !strcmp(type, AV_V_TACTYPE_CHAP);
     int is_chal = !strcmp(type, AV_V_TACTYPE_CHAL);
     int is_mfa = !strcmp(type, AV_V_TACTYPE_MFA);
     if (is_auth && (session->challenge || session->passwd_oneshot))
@@ -548,7 +556,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 	result = AV_V_RESULT_FAIL;
     }
 
-    int mschap_inactive = 0;
+    int reply_inactive = 0;
     if (result && !strcmp(result, AV_V_RESULT_OK)) {
 	if (is_mfa)
 	    session->mavisauth_res = S_permit;
@@ -586,9 +594,10 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 	else if (stale && u && u->dynamic)
 	    u = NULL;
 
-	if (is_mschap && u && u->dynamic && r->caching_period) {
-	    mschap_inactive = mavis_mschap_profile_inactive(session, avc);
-	    if (mschap_inactive < 0)
+	// a cached or kept user does not take the account dates of the final reply
+	if ((is_mschap || is_chap) && u && u->dynamic && r->caching_period) {
+	    reply_inactive = mavis_reply_profile_inactive(session, avc);
+	    if (reply_inactive < 0)
 		return;
 	}
 
@@ -693,10 +702,10 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 	    serial += 2;
 	}
 
-	if (!strcmp(type, AV_V_TACTYPE_CHAP)) {
-	    session->mavisauth_res = S_permit;
+	if (is_chap) {
+	    session->mavisauth_res = reply_inactive ? S_deny : S_permit;
 	} else if (!strcmp(type, AV_V_TACTYPE_MSCHAP)) {
-	    session->mavisauth_res = mschap_inactive ? S_deny : S_permit;
+	    session->mavisauth_res = reply_inactive ? S_deny : S_permit;
 	    char *s = av_get(avc, AV_A_PASSWORD);
 	    if (s) {
 		session->mschap.key_is_hashhash = !strncmp(s, "hashhash:", 9);
