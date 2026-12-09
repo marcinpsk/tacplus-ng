@@ -595,7 +595,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 	    u = NULL;
 
 	// a cached or kept user does not take the account dates of the final reply
-	if ((is_mschap || is_chap) && u && u->dynamic && r->caching_period) {
+	if ((is_mschap || is_chap) && u && u->dynamic) {
 	    reply_inactive = mavis_reply_profile_inactive(session, avc);
 	    if (reply_inactive < 0)
 		return;

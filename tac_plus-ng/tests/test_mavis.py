@@ -4666,6 +4666,38 @@ class ChapBackend(DaemonTestCase):
         self.assertNotIn("Challenge/Response not set.", self.daemon.read_log("authentication"))
 
 
+
+class UncachedReplyProfile(DaemonTestCase):
+    """Without a cache period, the account dates of the final CHAP or MS-CHAP reply apply to the INFO user of the session."""
+
+    CONFIG = None
+
+    def login(self, method, reply_profile):
+        tactype = {"chap": "CHAP", "mschap": "MSCH"}[method]
+        module = Stub.module(childs=(1, 1), script="""
+        script out {
+            if ($$TACTYPE == %s) { set $$TACPROFILE = "%s" }
+        }
+""" % (tactype, reply_profile))
+        d = self.start_daemon(module + BACKEND + "\t%s backend = mavis prefetch\n" % {"chap": "chap", "mschap": "ms-chap"}[method]
+                              + PERMIT)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "apw", "profile": "{ }"}}, result={"MSCH": "ACK"})
+        with d.connect() as c:
+            status = getattr(c, method)("alice", "apw").status_name
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO", tactype])
+        return status
+
+    def test_chap_reply_expiry_applies(self):
+        self.assertEqual(self.login("chap", "{ valid until = 2001-01-01 }"), "FAIL")
+
+    def test_chap_active_reply_passes(self):
+        self.assertEqual(self.login("chap", "{ }"), "PASS")
+
+    @unittest.skipUnless("openssl" in features(), "MS-CHAP needs a build with OpenSSL")
+    def test_mschap_reply_expiry_applies(self):
+        self.assertEqual(self.login("mschap", "{ valid until = 2001-01-01 }"), "FAIL")
+
 @unittest.skipUnless(shutil.which("perl"), "the backend is a Perl script")
 class ShadowPasswordSalt(DaemonTestCase):
     """The salt of a changed password in mavis_tacplus_shadow.pl comes from /dev/urandom, not from Perl's rand().
