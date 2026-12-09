@@ -1338,6 +1338,55 @@ class CachedUserRealm(DaemonTestCase):
             self.assertEqual(c.mschap("alice", "apw").status_name, "FAIL")
         self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("INFO", "ACK"), ("MSCH", "ACK")])
 
+    @unittest.skipUnless("openssl" in features(), "MS-CHAP needs a build with OpenSSL")
+    def test_cached_mschap_rejects_an_unknown_script_variable_without_worker_exit(self):
+        body = "\tmavis cache timeout = 120\n\tms-chap backend = mavis prefetch\n"
+        d = self.start_daemon(body + Stub.module(childs=(1, 1)) + BACKEND + PERMIT)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "apw"}}, result={"MSCH": "ACK"})
+        with d.connect() as c:
+            self.assertEqual(c.mschap("alice", "apw").status_name, "PASS")
+            workers = dict(d.workers())
+            profile = "{ profile { script { set \"${unknown_variable}\" = value permit } } }"
+            stub.set(users={"alice": {"password": "apw", "profile": profile}}, result={"MSCH": "ACK"})
+            self.assertEqual(c.mschap("alice", "apw").status_name, "FAIL")
+            profile = "{ profile { script { set \"${service}\" = value permit } } }"
+            stub.set(users={"alice": {"password": "apw", "profile": profile}}, result={"MSCH": "ACK"})
+            self.assertEqual(c.mschap("alice", "apw").status_name, "PASS")
+            self.assertEqual(dict(d.workers()), workers)
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "MSCH", "MSCH", "MSCH"])
+
+    def test_script_attribute_name_in_quotes_keeps_escape_processing(self):
+        body = r"""
+        user alice { password login = clear apw }
+        profile attrs { script { set "vendor\055role" = admin permit } }
+        ruleset { rule { script { profile = attrs permit } } }
+"""
+        d = self.start_daemon(body)
+        with d.connect() as c:
+            reply = c.author("alice", ["service=shell", "cmd="])
+        self.assertEqual(reply.status_name, "PASS_ADD")
+        self.assertIn("vendor-role=admin", reply.args)
+
+    def test_long_authorization_script_returns_all_attributes(self):
+        actions = " ".join("set attr%d = value" % i for i in range(192))
+        body = "user alice { password login = clear apw }\n"
+        body += "profile attrs { script { " + actions + " permit } }\n"
+        body += "ruleset { rule { script { profile = attrs permit } } }\n"
+        stack = resource.getrlimit(resource.RLIMIT_STACK)
+        limit = 8 * 1024 * 1024
+        if stack[1] != resource.RLIM_INFINITY:
+            limit = min(limit, stack[1])
+        try:
+            resource.setrlimit(resource.RLIMIT_STACK, (limit, stack[1]))
+            d = self.start_daemon(body)
+        finally:
+            resource.setrlimit(resource.RLIMIT_STACK, stack)
+        with d.connect() as c:
+            reply = c.author("alice", ["service=shell", "cmd="])
+        self.assertEqual(reply.status_name, "PASS_ADD")
+        self.assertEqual(reply.args, ["attr%d=value" % i for i in range(192)])
+
     def test_password_change_cannot_replace_a_login_denial(self):
         backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
         d, stub = self.dev("\tmavis cache timeout = 120\n" + backend, "\t\tmavis cache timeout = 60\n")
