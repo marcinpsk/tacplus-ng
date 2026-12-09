@@ -256,8 +256,9 @@ static void mavis_chpw_request_finish(struct mavis_chpw_request *request, int re
 	mavis_chpw_request_free(request);
 }
 
-static void mavis_chpw_callback(struct mavis_chpw_request *request)
+static void mavis_chpw_callback(void *ctx)
 {
+    struct mavis_chpw_request *request = ctx;
     av_ctx *avc = NULL;
     int result = mavis_recv(request->mcx, &avc, request);
     if (result == MAVIS_DEFERRED)

@@ -3354,16 +3354,16 @@ int parse_user_profile_fmt(struct sym *sym, tac_user *user, char *fmt, ...)
     return res;
 }
 
-static void free_validity_group(void *payload)
+static void free_validity_group(const void *payload)
 {
-    tac_group *group = payload;
+    tac_group *group = (tac_group *) payload;
     free(group->name.txt);
     free(group);
 }
 
-static void free_validity_tag(void *payload)
+static void free_validity_tag(const void *payload)
 {
-    tac_tag *tag = payload;
+    tac_tag *tag = (tac_tag *) payload;
     free(tag->name.txt);
     free(tag);
 }
@@ -3372,10 +3372,10 @@ int parse_user_profile_validity(struct sym *sym, tac_user *user, char *members, 
 {
     tac_realm realm = *user->realm;
     realm.parent = user->realm;
-    realm.groups_by_name = RB_tree_new(compare_name, free_validity_group);
+    realm.groups_by_name = rbtree_create(compare_name, free_validity_group);
     rb_tree_t *saved_tags = tags_by_name;
     int saved_password_prompt = script_password_prompt;
-    tags_by_name = RB_tree_new(compare_name, free_validity_tag);
+    tags_by_name = rbtree_create(compare_name, free_validity_tag);
     unsigned long long regex_match_case = common_data.regex_match_case;
     int regex_posix_flags = common_data.regex_posix_flags;
 #ifdef WITH_PCRE2
@@ -4031,6 +4031,11 @@ static void parse_sshkey(struct sym *sym, tac_user *user)
 }
 #endif				// WITH_SSL
 
+static void free_config_tree(void *payload)
+{
+    RB_tree_delete(payload);
+}
+
 static void parse_user_attr(struct sym *sym, tac_user *user)
 {
     tac_realm *r = user->realm;
@@ -4202,7 +4207,7 @@ static void parse_user_attr(struct sym *sym, tac_user *user)
 	case S_time:
 	    if (!user->timespectable) {
 		user->timespectable = init_timespec();
-		mem_add_free(user->mem, RB_tree_delete, user->timespectable);
+		mem_add_free(user->mem, free_config_tree, user->timespectable);
 	    }
 	    parse_timespec(user->timespectable, sym);
 	    continue;
@@ -5285,7 +5290,7 @@ static void parse_net(struct sym *sym, tac_realm *r, tac_user *user, tac_net *pa
 
     if (!*nettable) {
 	*nettable = RB_tree_new(compare_name, NULL);
-	mem_add_free(mem, RB_tree_delete, *nettable);
+	mem_add_free(mem, free_config_tree, *nettable);
     }
 
     net->line = sym->line;
@@ -6864,8 +6869,11 @@ static struct mavis_action *tac_script_parse_r(struct sym *sym, mem_t *mem, int 
 	parse_error_expect(sym, S_openbra, S_closebra, S_return, S_permit, S_deny, S_context, S_message, S_motd, S_if,
 			   S_profile, S_rewrite, S_add, S_set, S_optional, S_unknown);
     }
-    if (section && sym->code != S_closebra && sym->code != S_eof)
+    if (section && sym->code != S_closebra && sym->code != S_eof) {
+	if (!m)
+	    return tac_script_parse_r(sym, mem, section, realm, user);
 	m->n = tac_script_parse_r(sym, mem, section, realm, user);
+    }
     return m;
 }
 

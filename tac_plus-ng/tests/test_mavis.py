@@ -1356,7 +1356,46 @@ class CachedUserRealm(DaemonTestCase):
             self.assertEqual(dict(d.workers()), workers)
         self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "MSCH", "MSCH", "MSCH"])
 
-    def test_script_attribute_name_in_quotes_keeps_escape_processing(self):
+    @unittest.skipUnless("openssl" in features(), "MS-CHAP needs a build with OpenSSL")
+    def test_cached_mschap_keeps_an_include_in_an_attribute_name_as_text(self):
+        """The name is one string on the first parser: the include in it is text, and the file is not read."""
+        body = "\tmavis cache timeout = 120\n\tms-chap backend = mavis prefetch\n"
+        d = self.start_daemon(body + Stub.module(childs=(1, 1)) + BACKEND + PERMIT)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "apw"}}, result={"MSCH": "ACK"})
+        included = os.path.join(d.tmp, "invalid.cfg")
+        with open(included, "w") as f:
+            f.write('"')
+        with d.connect() as c:
+            self.assertEqual(c.mschap("alice", "apw").status_name, "PASS")
+            workers = dict(d.workers())
+            name = json.dumps('role" include ' + included + ' #')
+            profile = "{ profile { script { set " + name + " = value permit } } }"
+            stub.set(users={"alice": {"password": "apw", "profile": profile}}, result={"MSCH": "ACK"})
+            self.assertEqual(c.mschap("alice", "apw").status_name, "PASS")
+            stub.set(users={"alice": {"password": "apw"}}, result={"MSCH": "ACK"})
+            self.assertEqual(c.mschap("alice", "apw").status_name, "PASS")
+            self.assertEqual(dict(d.workers()), workers)
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "MSCH", "MSCH", "MSCH"])
+
+    @unittest.skipUnless("openssl" in features(), "MS-CHAP needs a build with OpenSSL")
+    def test_cached_mschap_accepts_an_empty_script_block_before_an_action(self):
+        body = "\tmavis cache timeout = 120\n\tms-chap backend = mavis prefetch\n"
+        d = self.start_daemon(body + Stub.module(childs=(1, 1)) + BACKEND + PERMIT)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "apw"}}, result={"MSCH": "ACK"})
+        with d.connect() as c:
+            self.assertEqual(c.mschap("alice", "apw").status_name, "PASS")
+            workers = dict(d.workers())
+            profile = "{ profile { script { { } permit } } }"
+            stub.set(users={"alice": {"password": "apw", "profile": profile}}, result={"MSCH": "ACK"})
+            self.assertEqual(c.mschap("alice", "apw").status_name, "PASS")
+            stub.set(users={"alice": {"password": "apw"}}, result={"MSCH": "ACK"})
+            self.assertEqual(c.mschap("alice", "apw").status_name, "PASS")
+            self.assertEqual(dict(d.workers()), workers)
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "MSCH", "MSCH", "MSCH"])
+
+    def test_script_attribute_name_keeps_inline_escape_processing(self):
         body = r"""
         user alice { password login = clear apw }
         profile attrs { script { set "vendor\055role" = admin permit } }
@@ -1687,6 +1726,7 @@ class CachedUserRealm(DaemonTestCase):
         body += "\trealm dev { mavis cache timeout = 60 }\n"
         d = self.start_daemon(body, listen={"dev": "realm = dev"})
         with d.connect(listener="dev") as c:
+            workers = dict(d.workers())
             session = c.session()
             self.assertIn("next response", session.start(user="alice").server_msg)
             state.update(password=b"reusable", challenge=None)
@@ -1694,6 +1734,7 @@ class CachedUserRealm(DaemonTestCase):
                 self.assertEqual(other.ascii_login("alice", "reusable").status_name, "PASS")
             state["drop"] = ("AUTH",)
             self.assertEqual(session.cont("reusable").status_name, "FAIL")
+            self.assertEqual(dict(d.workers()), workers)
         self.assertEqual([r for r in requests if r != "INFO"], ["CHAL", "CHAL", "AUTH", "AUTH"])
 
     def test_timed_out_password_change_does_not_cache_an_intervening_auth(self):
@@ -1722,8 +1763,10 @@ class CachedUserRealm(DaemonTestCase):
         body += "\trealm dev { mavis cache timeout = 0 }\n"
         d = self.start_daemon(body, listen={"dev": "realm = dev"}, debug=DEBUG_MAVIS)
         with d.connect(listener="dev") as c:
+            workers = dict(d.workers())
             for user in ("alice", "bob"):
                 self.assertEqual(c.ascii_login(user, "", data=["apw", "new", "new"]).status_name, "FAIL")
+                self.assertEqual(dict(d.workers()), workers)
             self.assertEqual(c.ascii_login("carol", "apw").status_name, "PASS")
         self.assertEqual(requests, ["CHPW", "CHPW", "AUTH"])
         with open(d.stderr_path) as f:
@@ -1936,7 +1979,10 @@ class CachedUserRealm(DaemonTestCase):
         stub = Stub(d)
         stub.set(users={"alice": {"password": "apw"}}, result={"MSCH": "ACK"})
         with d.connect() as c:
-            self.assertEqual(c.mschap("alice", "apw").status_name, "PASS")
+            workers = dict(d.workers())
+            for _ in range(2):
+                self.assertEqual(c.mschap("alice", "apw").status_name, "PASS")
+                self.assertEqual(dict(d.workers()), workers)
 
     @unittest.skipUnless("openssl" in features(), "MS-CHAP needs a build with OpenSSL")
     def test_mschap_validity_check_ignores_group_conditions_and_tags(self):
@@ -1953,6 +1999,24 @@ class CachedUserRealm(DaemonTestCase):
         stub.set(users={"alice": {"password": "apw"}}, result={"MSCH": "ACK"})
         with d.connect() as c:
             self.assertEqual(c.mschap("alice", "apw").status_name, "PASS")
+
+    @unittest.skipUnless("openssl" in features(), "MS-CHAP needs a build with OpenSSL")
+    def test_mschap_validity_cleanup_keeps_worker_for_groups_and_tags(self):
+        for profile in ("{ member = newgrp }", "{ tag = discarded }"):
+            with self.subTest(profile=profile):
+                body = "\tmavis cache timeout = 120\n\tms-chap backend = mavis prefetch\n"
+                d = self.start_daemon(body + Stub.module(childs=(1, 1)) + BACKEND + PERMIT)
+                stub = Stub(d)
+                stub.set(users={"alice": {"password": "apw"}}, result={"MSCH": "ACK"})
+                with d.connect() as c:
+                    self.assertEqual(c.mschap("alice", "apw").status_name, "PASS")
+                    workers = dict(d.workers())
+                    stub.set(users={"alice": {"password": "apw", "profile": profile}}, result={"MSCH": "ACK"})
+                    self.assertEqual(c.mschap("alice", "apw").status_name, "PASS")
+                    stub.set(users={"alice": {"password": "apw"}}, result={"MSCH": "ACK"})
+                    self.assertEqual(c.mschap("alice", "apw").status_name, "PASS")
+                    self.assertEqual(dict(d.workers()), workers)
+                self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "MSCH", "MSCH", "MSCH"])
 
     @unittest.skipUnless("openssl" in features(), "MS-CHAP needs a build with OpenSSL")
     def test_mschap_validity_check_resolves_groups_from_the_same_reply(self):
