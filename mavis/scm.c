@@ -278,10 +278,13 @@ int fakescm_send_msg(int sock __attribute__((unused)), struct scm_data *sd, int 
 	if (common_data.scm_udpdata)
 	    common_data.scm_udpdata(fd, (struct scm_data_udp *) sd);
 	break;
-    case SCM_UDPRETURN:
-	if (common_data.scm_udpreturn)
-	    common_data.scm_udpreturn((struct scm_data_udpreturn *) sd);
-	break;
+    case SCM_UDPRETURN:{
+	    static int depth = 0;	// a return inside a return is dropped: a client that keeps sending can not make the stack grow
+	    if (common_data.scm_udpreturn && !depth++)
+		common_data.scm_udpreturn((struct scm_data_udpreturn *) sd);
+	    depth--;
+	    break;
+	}
     case SCM_MAX:
 	common_data.users_max = common_data.users_max_total = ((struct scm_data *) sd)->count;
 	break;
