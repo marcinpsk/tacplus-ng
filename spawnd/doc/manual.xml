@@ -466,7 +466,9 @@ acl accept ::1</screen>
         <para><literal>overload =</literal> ( <literal>close</literal> |
         <literal>queue</literal> | <literal>reset</literal>)</para>
         <para>If the maximum number of users is reached, either close, reset
-        or queue new connections. The latter is the default.</para>
+        or queue new connections. The latter is the default. With
+        <literal>close</literal>, the datagram of a new UDP client is
+        dropped.</para>
       </listitem>
       <listitem>
         <para><literal>tcp keepalive</literal> ( <literal>count</literal> |

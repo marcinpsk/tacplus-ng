@@ -943,6 +943,36 @@ class NewWorkerForADatagram(DaemonTestCase):
 
 
 @needs_loopback_net
+@unittest.skipUnless(LINUX, "the user count of spawnd from its process title")
+class DatagramAtTheUserLimit(DaemonTestCase):
+    """With "overload = close", spawnd reads its listeners at the user limit: a datagram of a new client is dropped.
+
+    spawnd gave the datagram to the worker selection, which found no worker
+    with a free user slot, and spawnd exited.
+    """
+
+    def test_datagram_at_the_user_limit_is_dropped(self):
+        d = self.start_daemon(POLICY, udp=True,
+                              spawnd="\toverload = close\n\tspawn { instances min = 1 instances max = 1 users max = 2 }\n")
+        held = [self.connect(daemon=d) for _ in range(2)]  # both user slots
+        for c in held:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+        deadline = time.monotonic() + 5.0
+        while d.users() != 2 and time.monotonic() < deadline:
+            select.select([], [], [], 0.05)
+        with self.assertRaises(TimeoutError):
+            self.radius(SECRET, daemon=d, source=NAS, timeout=2.0).access_request("alice", "alicepw", message_authenticator=True)
+        self.assertIsNone(d.proc.poll(), "spawnd exited")
+        for c in held:
+            c.close()
+        deadline = time.monotonic() + 5.0
+        while d.users() != 0 and time.monotonic() < deadline:
+            select.select([], [], [], 0.05)
+        r = self.radius(SECRET, daemon=d, source=NAS).access_request("alice", "alicepw", message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Accept", r)
+
+
+@needs_loopback_net
 class ConditionTypes(DaemonTestCase):
     """A condition on a "time" or "enum" attribute compares numbers, as for "integer"."""
 

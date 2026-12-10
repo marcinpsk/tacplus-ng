@@ -173,6 +173,10 @@ static void spawnd_dispatch(struct spawnd_context *ctx, sockaddr_union *sa, stru
 // gives them back (SCM_UDPRETURN).
 static void spawnd_udp_datagram(struct spawnd_context *ctx, u_char *data, size_t len, sockaddr_union *peer, sockaddr_union *local)
 {
+    if (common_data.users_cur >= common_data.users_max_total) {	// "overload = close" keeps reading the listeners
+	Debug((DEBUG_NET, "user limit reached, datagram dropped\n"));
+	return;
+    }
     sockaddr_union local_su = *local;
     switch (peer->sa.sa_family) {
 #ifdef AF_INET
@@ -281,10 +285,6 @@ void spawnd_udp_return(struct scm_data_udpreturn *sd)
 {
     if (sd->data_len < 1 || (size_t) sd->data_len > SCM_UDP_DATA_MAX)
 	return;
-    if (common_data.users_cur == common_data.users_max_total) {
-	Debug((DEBUG_NET, "user limit reached, datagram dropped\n"));
-	return;
-    }
     // the listener that the system takes: one of the address before one of the wildcard address
     uint16_t port = su_get_port(&sd->local);
     struct spawnd_context *any = NULL;
