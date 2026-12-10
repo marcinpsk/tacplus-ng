@@ -56,6 +56,7 @@ from unittest import mock
 from tactest import (LINUX, SOURCE, DaemonTestCase, cpu_seconds, features, needs_loopback_net, needs_udp_diag, radius,
                      sample, tacacs, tls)
 from tactest.daemon import binary, parse_only, port_block, sigstop, udp_sockets
+from test_process import DoneMessagesWaitForSpawnd, resume
 
 TACTEST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tactest")
 
@@ -1513,6 +1514,50 @@ class RadiusOverDtls(DtlsCookie, TlsTestCase):
         c = self.radius("radsecret", listener="dtls", source="127.0.0.9", timeout=2.0)
         with self.assertRaises(TimeoutError):
             c.access_request("alice", "alicepw", message_authenticator=True)
+
+
+@unittest.skipUnless(LINUX, "processes through /proc")
+class DtlsCookieOfARetiredWorker(DoneMessagesWaitForSpawnd, DtlsCookie, TlsTestCase):
+    """A retired worker that sends a HelloVerifyRequest keeps no user, exits, and leaves the client to another worker."""
+
+    UDP = True
+    LISTEN = RadiusOverDtls.LISTEN
+    BODY = RadiusOverDtls.BODY
+    VERSION = "-dtls1_2"
+
+    @classmethod
+    def setUpClass(cls):
+        if not tls.dtls_client_available(cls.VERSION):
+            raise unittest.SkipTest("openssl s_client has no %s" % cls.VERSION)
+        super().setUpClass()
+
+    def test_retired_worker_exits_after_a_hello_verify_request(self):
+        # "cleanup interval": the retire tick is at 15 s, the next one is later than the end of the test
+        hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], self.VERSION)
+        d, worker, conn = self.retire_while_spawnd_stopped("\tcleanup interval = 15\n", listen=self.LISTEN, udp=True)
+        sigstop(worker)
+        self.addCleanup(resume, worker)
+        conn.close()
+        os.kill(d.pid, signal.SIGCONT)
+        select.select([], [], [], 2.0)  # spawnd reads the SCM_DONE messages in the socket
+        count = d.users(d.pid)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect((d.address, d.ports["dtls"]))
+            s.send(hello)
+            self.assertEqual(self.wait_count(d, d.pid, count + 1, 5.0), count + 1, "spawnd did not pass the ClientHello")
+            os.kill(worker, signal.SIGCONT)
+            self.assertEqual(select.select([s], [], [], 5.0)[0], [s], "no HelloVerifyRequest")
+            hvr = s.recv(65535)
+            self.assertEqual((len(hvr), hvr[13]), (60, 3), "not a HelloVerifyRequest")
+            self.assertFalse(self.wait_exit(worker, 3.0), "the retired worker did not exit after the HelloVerifyRequest")
+            # the retired worker closed the client socket: the ClientHello with the cookie goes to a new worker
+            out = self.replies(dtls_with_cookie(hello, dtls_hvr_cookie(hvr)), s)
+        self.assertTrue(out, "no reply to the ClientHello with the cookie")
+        self.assertEqual(out[0][13], 2, "no ServerHello for the ClientHello with the cookie")
+
+
+for _name in [n for n in vars(DoneMessagesWaitForSpawnd) if n.startswith("test_")]:
+    setattr(DtlsCookieOfARetiredWorker, _name, None)  # they run in test_process
 
 
 @unittest.skipUnless(LINUX, "the user count of spawnd from its process title")
