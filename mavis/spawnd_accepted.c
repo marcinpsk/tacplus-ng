@@ -285,23 +285,31 @@ void spawnd_udp_return(struct scm_data_udpreturn *sd)
 	Debug((DEBUG_NET, "user limit reached, datagram dropped\n"));
 	return;
     }
+    // the listener that the system takes: one of the address before one of the wildcard address
     uint16_t port = su_get_port(&sd->local);
+    struct spawnd_context *any = NULL;
     for (int i = 0; i < spawnd_data.listeners_max; i++) {
 	struct spawnd_context *l = spawnd_data.listener_arr[i];
 	if (l->socktype != SOCK_DGRAM || l->fn < 0 || (uint16_t) l->port != port)
 	    continue;
-	sockaddr_union la = l->sa;
-	su_convert(&la, sd->local.sa.sa_family);
-	if (!su_equal_addr(&la, &sd->local)) {
-	    sockaddr_union any = {.sa.sa_family = la.sa.sa_family };
-	    su_convert(&any, la.sa.sa_family);
-	    if (!su_equal_addr(&la, &any))
-		continue;
+	sockaddr_union la = l->sa, wildcard = {.sa.sa_family = l->sa.sa.sa_family };
+	if (su_equal_addr(&la, &wildcard)) {
+	    if (!any && la.sa.sa_family == sd->local.sa.sa_family)
+		any = l;
+	    continue;
 	}
+	su_convert(&la, sd->local.sa.sa_family);
+	if (su_equal_addr(&la, &sd->local) && (la.sa.sa_family != AF_INET6 || !IN6_IS_ADDR_LINKLOCAL(&la.sin6.sin6_addr)
+					       || !la.sin6.sin6_scope_id || la.sin6.sin6_scope_id == sd->local.sin6.sin6_scope_id)) {
+	    any = l;
+	    break;
+	}
+    }
+    if (any) {
 	sockaddr_union local_su = sd->local;
 	su_set_port(&local_su, 0);
 	DebugIn(DEBUG_NET);
-	spawnd_udp_datagram(l, sd->data, (size_t) sd->data_len, &sd->peer, &local_su);
+	spawnd_udp_datagram(any, sd->data, (size_t) sd->data_len, &sd->peer, &local_su);
 	DebugOut(DEBUG_NET);
 	return;
     }

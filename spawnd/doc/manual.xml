@@ -18,6 +18,7 @@
     forwards them (using ancillary messages over UNIX domain sockets) to the
     spawned worker processes.</para>
     <para>Support for receiving and forwarding UDP packets to the worker processes is available, too (<emphasis role="bold">tac_plus-ng</emphasis> uses that for processing RADIUS/UDP) </para>
+    <para>For the first datagram of a new UDP client, <emphasis role="bold">spawnd</emphasis> makes a socket, binds it to the address and port that the datagram came to, connects it to the client, and gives the socket and the datagram to a worker. The worker reads the next datagrams of the client from this socket, and sends its replies through it. Before the socket is connected, it can get datagrams of other clients. The worker gives each of these datagrams back to <emphasis role="bold">spawnd</emphasis>, which then handles it as a datagram from the listener. When the worker closes the socket, it gives back the datagrams that wait on it (at most 64), also those of its client.</para>
     <section>
       <title>Download</title>
       <para>You can download the source code from the GitHub repository at <ulink url="https://github.com/tacplus-ng/event-driven-servers/">https://github.com/tacplus-ng/event-driven-servers/</ulink>.

@@ -1026,6 +1026,22 @@ class DoneMessages(DoneMessagesWaitForSpawnd, DaemonTestCase):
         os.kill(worker, signal.SIGCONT)
         self.assertFalse(self.wait_exit(worker, 3.0), "the retired worker did not exit after the dropped datagram")
 
+    def test_retired_worker_exits_after_a_short_datagram(self):
+        # with a RADIUS dictionary: a datagram shorter than the RADIUS header, with a length field equal to its size
+        dictionary = 'include = "%s"\n' % os.path.join(SOURCE, "tac_plus-ng", "sample", "radius-dict.cfg")
+        d, worker, conn = self.retire_while_spawnd_stopped(dictionary + "\tcleanup interval = 15\n", udp=True)
+        sigstop(worker)
+        self.addCleanup(resume, worker)
+        conn.close()
+        os.kill(d.pid, signal.SIGCONT)
+        select.select([], [], [], 2.0)  # spawnd reads the SCM_DONE messages in the socket
+        count = d.users(d.pid)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
+            u.sendto(b"\x01\x01\x00\x04", d.udp_addr)
+            self.assertEqual(self.wait_count(d, d.pid, count + 1, 5.0), count + 1, "spawnd did not pass the datagram")
+        os.kill(worker, signal.SIGCONT)
+        self.assertFalse(self.wait_exit(worker, 3.0), "the retired worker did not exit after the short datagram")
+
 
 class RetiringWorkerTests:
     """A worker at its "retire limit" sends SCM_DYING. spawnd then drops the worker and its users.
