@@ -1723,7 +1723,7 @@ class RadiusOverDtlsAnyVersion(RadiusOverDtls):
         self.assertLessEqual(sum(len(r) for r in replies), len(hello), [len(r) for r in replies])
         self.assertEqual(len(replies), 1)
 
-    @unittest.skipUnless(LINUX, "the UDP sockets of a port from sock_diag")
+    @needs_udp_diag
     def test_handshake_without_the_cookie_ends(self):
         """A handshake that gets no ClientHello with the cookie ends after some seconds, and its socket closes."""
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
@@ -1754,6 +1754,7 @@ class RadiusOverDtlsAnyVersion(RadiusOverDtls):
         self.assertFalse(waiting(), msg)
 
     @needs_loopback_net
+    @needs_udp_diag
     def test_handshake_ends_during_a_slow_device_lookup(self):
         """The time of a handshake that waits for its cookie starts before the MAVIS backend looks up its device."""
         d = self.start_daemon(self.CONFIG + Stub.module(childs=(1, 1)) + MAVIS_DEVICE, listen=self.LISTEN, udp=self.UDP)
@@ -1770,6 +1771,7 @@ class RadiusOverDtlsAnyVersion(RadiusOverDtls):
             self.assertHandshakeEnds(d, s, self.PENDING_SECONDS + 3)
             self.assertEqual(select.select([s], [], [], 0)[0], [], "a reply before the device lookup")
 
+    @needs_udp_diag
     def test_handshake_waits_after_the_last_datagram(self):
         """A handshake that waits for its cookie ends some seconds after the last datagram of the client, not before."""
         hello = self.hello13()
@@ -1785,6 +1787,28 @@ class RadiusOverDtlsAnyVersion(RadiusOverDtls):
             self.assertIn(me, [remote for remote, _ in udp_sockets(self.daemon.address, self.daemon.ports["dtls"])],
                           "the handshake ended less than %d s after the last datagram" % self.PENDING_SECONDS)
             self.assertHandshakeEnds(self.daemon, s, self.PENDING_SECONDS + 3)
+
+    @needs_udp_diag
+    def test_handshake_waits_with_a_short_udp_idle_time(self):
+        """A handshake that waits for its cookie keeps its time also when the DTLS timer comes after "stateless timeout"."""
+        d = self.start_daemon("\tstateless timeout = 1\n" + self.CONFIG, listen=self.LISTEN, udp=self.UDP)
+        (worker,) = d.workers()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect((d.address, d.ports["dtls"]))
+            s.send(self.hello13())
+            self.assertEqual(select.select([s], [], [], 5)[0], [s], "no HelloRetryRequest")
+            start = time.monotonic()
+            time.sleep(0.2)     # the OpenSSL timer of the HelloRetryRequest runs
+            sigstop(worker)     # the worker gets to the timer event after the UDP idle time
+            try:
+                time.sleep(2.5)
+            finally:
+                os.kill(worker, signal.SIGCONT)
+            time.sleep(max(0.0, start + 4 - time.monotonic()))
+            me = s.getsockname()
+            self.assertIn(me, [remote for remote, _ in udp_sockets(d.address, d.ports["dtls"])],
+                          "the handshake ended before %d s" % self.PENDING_SECONDS)
+            self.assertHandshakeEnds(d, s, self.PENDING_SECONDS + 3)
 
     def test_malformed_supported_versions_gets_nothing(self):
         """A supported_versions vector that does not fill its extension, or has an odd length, makes no context."""
@@ -1820,6 +1844,7 @@ class RadiusOverDtlsAnyVersion(RadiusOverDtls):
         hello = self.hello13()
         socks = []
         try:
+            start = time.monotonic()
             for _ in range(300):    # DTLS_PENDING_MAX is 256
                 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 socks.append(s)
@@ -1830,7 +1855,14 @@ class RadiusOverDtlsAnyVersion(RadiusOverDtls):
                 time.sleep(0.05)
             time.sleep(0.5)     # a reply above the limit would come now
             answered = [s for s in socks if select.select([s], [], [], 0)[0]]
-            self.assertEqual(len(answered), table, "HelloRetryRequests")
+            elapsed = time.monotonic() - start
+            if elapsed < self.PENDING_SECONDS:
+                self.assertEqual(len(answered), table, "HelloRetryRequests after %.1f s" % elapsed)
+            else:   # a slow worker: a handshake that ended gave its place to a later ClientHello
+                self.assertGreaterEqual(len(answered), table, "HelloRetryRequests after %.1f s" % elapsed)
+            for s in answered:  # the probes below come within DTLS_PENDING_SECONDS of the last datagram of each handshake
+                s.recv(65535)
+                s.send(hello)
             self.assertLessEqual(d.users(), 0, "users of spawnd")
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
                 s.connect((d.address, d.ports["dtls"]))
@@ -2260,6 +2292,7 @@ class DtlsHandshakeTimer(TlsTestCase):
             if select.select([sock], [], [], max(0, end - time.monotonic()))[0]:
                 datagrams.append(sock.recv(65536))
 
+    @needs_udp_diag
     def test_verified_peer_that_never_answers_ends_at_the_udp_idle_time(self):
         """The timer of a verified peer does not keep the context after "stateless timeout": no flight after it."""
         d = self.start_daemon("\tstateless timeout = 2\n" + RadiusOverDtls.BODY % self.paths, udp=True, listen=self.LISTEN)

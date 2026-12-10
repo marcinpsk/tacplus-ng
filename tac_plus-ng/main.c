@@ -1038,7 +1038,7 @@ static void dtls_timer_set(struct context *);
 static void dtls_timer(struct context *ctx, int cur __attribute__((unused)))
 {
     io_sched_del(ctx->io, ctx, (void *) dtls_timer);
-    if (udp_idle(ctx)) {	// the timer of a verified peer keeps periodics_ctx() away
+    if (!ctx->dtls_pending && udp_idle(ctx)) {	// the timer of a verified peer keeps periodics_ctx() away
 	cleanup(ctx, ctx->sock);
 	return;
     }

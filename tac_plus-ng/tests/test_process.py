@@ -480,7 +480,7 @@ class WorkerEnvironment(DaemonTestCase):
     CONFIG = None
     BACKEND = POLICY + """
 	mavis module = external {
-		exec = "/bin/sh" "sh" "-c" "env > $tmp/backend.env.new && mv $tmp/backend.env.new $tmp/backend.env && exec cat > /dev/null"
+		exec = "/bin/sh" "sh" "-c" "env | cut -d= -f1 > $tmp/backend.env.new && mv $tmp/backend.env.new $tmp/backend.env && exec cat > /dev/null"
 		childs min = 1
 		childs max = 1
 	}
@@ -491,7 +491,7 @@ class WorkerEnvironment(DaemonTestCase):
         while not os.path.exists(path) and time.monotonic() < deadline:
             select.select([], [], [], 0.05)
         with open(path, "rb") as f:
-            return [line.split(b"=", 1)[0] for line in f.read().splitlines()]
+            return f.read().splitlines()
 
     def test_backend_of_a_new_worker_gets_the_environment_of_spawnd(self):
         d = self.start_daemon(self.BACKEND, check=False)  # a killed worker

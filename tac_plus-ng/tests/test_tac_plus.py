@@ -32,7 +32,7 @@ class BackendEnvironment(TacPlusTestCase):
 
     CONFIG = """
 	mavis module = external {
-		exec = "/bin/sh" "sh" "-c" "env > $tmp/backend.env.new && mv $tmp/backend.env.new $tmp/backend.env && exec cat > /dev/null"
+		exec = "/bin/sh" "sh" "-c" "env | cut -d= -f1 > $tmp/backend.env.new && mv $tmp/backend.env.new $tmp/backend.env && exec cat > /dev/null"
 		childs min = 1
 		childs max = 1
 	}
@@ -44,7 +44,7 @@ class BackendEnvironment(TacPlusTestCase):
         while not os.path.exists(path) and time.monotonic() < deadline:
             time.sleep(0.05)
         with open(path, "rb") as f:
-            names = [line.split(b"=", 1)[0] for line in f.read().splitlines()]
+            names = f.read().splitlines()
         self.assertIn(b"ASAN_OPTIONS", names, "the environment of the backend")
         self.assertNotIn(b"SPAWND_SECRET", names)
 
