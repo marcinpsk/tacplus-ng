@@ -372,27 +372,9 @@ static void accept_control_tls(struct context *, int);
 #endif
 static void setup_signals(void);
 
-#if defined(WITH_SSL) && !defined(OPENSSL_IS_BORINGSSL)
-static void dtls_secret_init(const char *);
-#endif
-
-// The secret of spawnd (DTLS cookies): MAVIS backends and other children do not get it, and /proc/<pid>/environ does not show it.
-static void spawnd_secret_take(void)
-{
-    char *e = getenv(SCM_SECRET);
-    if (!e)
-	return;
-#if defined(WITH_SSL) && !defined(OPENSSL_IS_BORINGSSL)
-    dtls_secret_init(e);
-#endif
-    memset(e, 0, strlen(e));
-    unsetenv(SCM_SECRET);
-}
-
 int main(int argc, char **argv, char **envp)
 {
     scm_main(argc, argv, envp);
-    spawnd_secret_take();
 
     cfg_init();
 
@@ -2161,23 +2143,6 @@ ssize_t recv_inject(struct context *ctx, void *buf, size_t len, int flags, enum 
 #define DTLS_COOKIE_PERIOD 60	// seconds: the cookie key changes, and the key before stays valid for one more period
 #define DTLS_HVR_LEN (DTLS1_RT_HEADER_LENGTH + DTLS1_HM_HEADER_LENGTH + 3 + DTLS_COOKIE_LEN)
 
-static u_char dtls_secret[SCM_SECRET_LEN];
-static int dtls_secret_ok = 0;
-
-// spawnd sends a client to any worker, so all workers of one spawnd make the same cookies.
-static void dtls_secret_init(const char *e)
-{
-    if (strlen(e) != 2 * SCM_SECRET_LEN)
-	return;
-    dtls_secret_ok = 1;
-    for (int i = 0; i < SCM_SECRET_LEN; i++) {
-	unsigned int b = 0;
-	if (sscanf(e + 2 * i, "%2x", &b) != 1)
-	    dtls_secret_ok = 0;
-	dtls_secret[i] = (u_char) b;
-    }
-}
-
 static size_t dtls_cookie_address(const sockaddr_union *su, u_char *p)
 {
     switch (su->sa.sa_family) {
@@ -2195,11 +2160,12 @@ static size_t dtls_cookie_address(const sockaddr_union *su, u_char *p)
 }
 
 // The cookie for the UDP client socket s: HMAC of the peer and local address and port. Its key comes from the
-// secret of spawnd and the current period (age 0) or the period before (age 1).
+// secret of spawnd (the same in all its workers) and the current period (age 0) or the period before (age 1).
 static int dtls_cookie(int s, int age, u_char *cookie)
 {
     static int reported = 0;
-    if (!dtls_secret_ok) {
+    const u_char *secret = scm_secret();
+    if (!secret) {
 	if (!reported++)
 	    report(NULL, LOG_ERR, ~0, "no secret from spawnd for DTLS cookies: RADIUS/DTLS clients are dropped");
 	return 0;
@@ -2218,7 +2184,7 @@ static int dtls_cookie(int s, int age, u_char *cookie)
 	p[i] = (u_char) (period >> (56 - 8 * i));
     u_char key[EVP_MAX_MD_SIZE];
     unsigned int key_len = 0;
-    if (!HMAC(EVP_sha256(), dtls_secret, (int) sizeof(dtls_secret), p, sizeof(p), key, &key_len))
+    if (!HMAC(EVP_sha256(), secret, SCM_SECRET_LEN, p, sizeof(p), key, &key_len))
 	return 0;
 
     u_char data[44];
@@ -2254,8 +2220,9 @@ static int dtls_hello_parse(const u_char *data, size_t len, struct dtls_hello *h
     size_t msg_len = ((size_t) h[1] << 16) | ((size_t) h[2] << 8) | h[3];
     size_t frag_off = ((size_t) h[6] << 16) | ((size_t) h[7] << 8) | h[8];
     size_t frag_len = ((size_t) h[9] << 16) | ((size_t) h[10] << 8) | h[11];
-    // one complete message that fills its record, as DTLSv1_listen() wants it
-    if (record_len > len - DTLS1_RT_HEADER_LENGTH || frag_off || frag_len != msg_len || record_len != DTLS1_HM_HEADER_LENGTH + msg_len)
+    size_t msg_seq = ((size_t) h[4] << 8) | h[5];
+    // one complete message that fills its record, with message sequence 0 or 1, as DTLSv1_listen() wants it
+    if (record_len > len - DTLS1_RT_HEADER_LENGTH || frag_off || frag_len != msg_len || record_len != DTLS1_HM_HEADER_LENGTH + msg_len || msg_seq > 1)
 	return 0;
     // each length is compared with the bytes that are left before the pointer moves
     const u_char *p = h + DTLS1_HM_HEADER_LENGTH;
@@ -2870,7 +2837,7 @@ static void accept_control_udp(int s, struct scm_data_udp *sd)
 	// no DTLSv1_listen(), so no cookie: only a ClientHello in a record of epoch 0 (also a fragment); 13 and 12: record and handshake header
 	if (dtls)
 	    dtls = len >= 13 + 12 && sd->data[0] == SSL3_RT_HANDSHAKE && sd->data[1] == 0xfe && !sd->data[3] && !sd->data[4]
-		&& sd->data[13] == SSL3_MT_CLIENT_HELLO;
+		&& (((size_t) sd->data[11] << 8) | sd->data[12]) >= 12 && sd->data[13] == SSL3_MT_CLIENT_HELLO;
 #endif
 	if (plain || dtls) {
 	    users_inc();

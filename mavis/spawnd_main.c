@@ -209,32 +209,63 @@ static int after_sighup = 0;	// LISTEN_FDS was in the environment
 // A random secret for all workers, in their environment: the key of the DTLS cookies of tac_plus-ng. The image after
 // a SIGHUP keeps it (spawnd_keep_listeners()): a second HelloVerifyRequest would give the next ClientHello message_seq 2,
 // which DTLSv1_listen() refuses.
+static int secret_valid(const char *e)
+{
+    return strlen(e) == 2 * SCM_SECRET_LEN && strspn(e, "0123456789abcdef") == 2 * SCM_SECRET_LEN;
+}
+
+// The bytes of the environment are cleared before setenv(): setenv() can put the new value into the same memory.
 static void spawnd_secret(void)
 {
+    char hex[2 * SCM_SECRET_LEN + 1] = "";
     char *e = getenv(SCM_SECRET);
-    if (after_sighup && e && strlen(e) == 2 * SCM_SECRET_LEN && strspn(e, "0123456789abcdef") == 2 * SCM_SECRET_LEN) {
-	if (setenv(SCM_SECRET, e, 1))	// a copy: /proc/<pid>/environ does not show it
-	    logerr("setenv: no secret for the workers (%s:%d)", __FILE__, __LINE__);
-	memset(e, 0, strlen(e));
-	return;
+    if (e) {
+	if (after_sighup && secret_valid(e))	// else a value from the environment of spawnd: not a secret
+	    memcpy(hex, e, sizeof(hex));
+	memset(e, 0, strlen(e));	// /proc/<pid>/environ does not show it
+	unsetenv(SCM_SECRET);
     }
-    if (e)
-	memset(e, 0, strlen(e));
-    unsetenv(SCM_SECRET);	// a value from the environment of spawnd is not a secret
-    u_char r[SCM_SECRET_LEN];
-    char hex[2 * SCM_SECRET_LEN + 1];
-    int fd = open("/dev/urandom", O_RDONLY);
-    ssize_t len = (fd < 0) ? -1 : read(fd, r, sizeof(r));
-    if (fd > -1)
-	close(fd);
-    if (len != (ssize_t) sizeof(r)) {
-	logerr("/dev/urandom: no secret for the workers (%s:%d)", __FILE__, __LINE__);
-	return;
+    if (!*hex) {
+	u_char r[SCM_SECRET_LEN];
+	int fd = open("/dev/urandom", O_RDONLY);
+	ssize_t len = (fd < 0) ? -1 : read(fd, r, sizeof(r));
+	if (fd > -1)
+	    close(fd);
+	if (len != (ssize_t) sizeof(r)) {
+	    logerr("/dev/urandom: no secret for the workers (%s:%d)", __FILE__, __LINE__);
+	    return;
+	}
+	for (size_t i = 0; i < sizeof(r); i++)
+	    snprintf(hex + 2 * i, 3, "%02x", r[i]);
+	memset(r, 0, sizeof(r));
     }
-    for (size_t i = 0; i < sizeof(r); i++)
-	snprintf(hex + 2 * i, 3, "%02x", r[i]);
     if (setenv(SCM_SECRET, hex, 1))
 	logerr("setenv: no secret for the workers (%s:%d)", __FILE__, __LINE__);
+    memset(hex, 0, sizeof(hex));
+}
+
+static u_char worker_secret[SCM_SECRET_LEN];
+static int worker_secret_ok = 0;
+
+// A worker takes the secret of spawnd: its children (MAVIS backends) do not get it, and /proc/<pid>/environ does not show it.
+static void scm_secret_take(void)
+{
+    char *e = getenv(SCM_SECRET);
+    if (!e)
+	return;
+    worker_secret_ok = secret_valid(e);
+    for (int i = 0; worker_secret_ok && i < SCM_SECRET_LEN; i++) {
+	unsigned int b = 0;
+	sscanf(e + 2 * i, "%2x", &b);
+	worker_secret[i] = (u_char) b;
+    }
+    memset(e, 0, strlen(e));
+    unsetenv(SCM_SECRET);
+}
+
+const u_char *scm_secret(void)
+{
+    return worker_secret_ok ? worker_secret : NULL;
 }
 
 int spawnd_note_listener(sockaddr_union *sa __attribute__((unused)), void *data)
@@ -619,6 +650,7 @@ int spawnd_main(int argc, char **argv, char **envp, char *id)
     spawnd_data.track_data.tracking_size = 1024;
 
     get_inherited();
+    spawnd_secret();	// before the configuration, which can take long to read
 
     // a listener kept across SIGHUP may sit on descriptor 0 -- that's no inetd
     if (!inherited_cur && !fd0_socktype(&socktype))
@@ -803,8 +835,6 @@ int spawnd_main(int argc, char **argv, char **envp, char *id)
 	spawnd_bind_listener(spawnd_data.listener_arr[i], spawnd_data.listener_arr[i]->fn);
     }
 
-    spawnd_secret();
-
 #ifdef BROKEN_FD_PASSING
     common_data.singleprocess = 1;
 #endif
@@ -880,10 +910,12 @@ void scm_main(int argc, char **argv, char **envp)
 
     if (fd0_socktype(&socktype) || socktype != SOCK_DGRAM) {
 	spawnd_main(argc, argv, envp, "spawnd");
-	if (common_data.singleprocess)
-	    return;
-	exit(0);
+	if (!common_data.singleprocess)
+	    exit(0);
+	scm_secret_take();
+	return;
     }
+    scm_secret_take();
 
     while ((c = getopt(argc, argv, "vPd:D")) != EOF)
 	switch (c) {

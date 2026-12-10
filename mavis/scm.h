@@ -79,6 +79,7 @@ int scm_recv_msg(int, struct scm_data_accept *, size_t, int *);
 int fakescm_send_msg(int, struct scm_data *, int);
 int fakescm_recv_msg(int, struct scm_data_accept *, size_t, int *);
 void scm_main(int, char **, char **);
+const u_char *scm_secret(void);	// the SCM_SECRET_LEN bytes of the secret of spawnd, or NULL
 void scm_fatal(void);
 
 #endif				/* __SCM_H__ */

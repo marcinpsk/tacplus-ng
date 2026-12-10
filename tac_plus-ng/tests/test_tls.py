@@ -1398,6 +1398,19 @@ class RadiusOverDtls(DtlsCookie, TlsTestCase):
             self.assertTrue(out, "no reply to the ClientHello with the cookie")
             self.assertEqual(out[0][13], 2, "no ServerHello for the ClientHello with the cookie")
 
+    def test_cookie_is_for_the_local_port(self):
+        """The cookie of one listener is not valid on another port of the daemon, from the same address and port."""
+        d = self.start_daemon(self.CONFIG, listen={"dtls": self.LISTEN["dtls"], "dtls2": self.LISTEN["dtls"]}, udp=self.UDP)
+        hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], self.VERSION)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.bind(("127.0.0.1", 0))
+            replies = []
+            for port, datagram in ((d.ports["dtls"], hello), (d.ports["dtls2"], None)):
+                s.sendto(datagram or dtls_with_cookie(hello, dtls_hvr_cookie(replies[-1])), (d.address, port))
+                self.assertEqual(select.select([s], [], [], 10)[0], [s], "no reply from port %d" % port)
+                replies.append(s.recv(65535))
+            self.assertEqual(replies[1][13], 3, "the cookie of another port was taken")
+
     def assertServerHelloAfterTheCookie(self, d, between):
         """The first ClientHello gets the cookie; after between(), the ClientHello with it gets the ServerHello."""
         hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], self.VERSION)
@@ -1451,7 +1464,7 @@ class RadiusOverDtls(DtlsCookie, TlsTestCase):
         for when in ("start", "reload"):
             if when == "reload":
                 d.reload()
-            for pid in [d.pid] + d.workers():
+            for pid in [d.pid, *d.workers()]:
                 with self.subTest(when=when, pid=pid):
                     self.assertIsNone(re.search(rb"SPAWND_SECRET=[0-9a-f]", environ(pid)))
 
@@ -1489,6 +1502,8 @@ class RadiusOverDtls(DtlsCookie, TlsTestCase):
                         ("an odd length of the cipher suites", odd_ciphers)):
             with self.subTest(name):
                 self.assertEqual([len(r) for r in self.replies(dtls_hello_record(hello, b), wait=0.5)], [])
+        with self.subTest("a message sequence of 2"):
+            self.assertEqual([len(r) for r in self.replies(hello[:17] + (2).to_bytes(2, "big") + hello[19:], wait=0.5)], [])
 
     def test_hello_record_longer_than_its_message_gets_nothing(self):
         """A record with one byte after the ClientHello gets no HelloVerifyRequest: DTLSv1_listen() refuses it."""
@@ -1524,6 +1539,11 @@ class RadiusOverDtls(DtlsCookie, TlsTestCase):
         before = self.daemon.users()
         self.assertEqual([len(r) for r in self.replies(b"\x01\x00\x00\x14" + bytes(16))], [])
         self.assertNoNewUser(before)
+
+    @needs_loopback_net
+    def test_plain_radius_length_keeps_the_least_recently_used_connection(self):
+        """A DTLS listener without auto-detection takes no plain RADIUS: at "last-recently-used limit" it evicts nothing."""
+        self.assertDatagramsKeepTheConnection(self.CONFIG, (("RADIUS length", b"\x01\x00\x00\x14" + bytes(16)),))
 
     @unittest.skipUnless(LINUX, "the user count of spawnd from its process title")
     def test_application_data_of_a_new_client_gets_nothing(self):
@@ -1638,6 +1658,7 @@ class RadiusDtlsAutoDetect(RadiusOverDtls):
 
     test_plain_radius_on_the_dtls_listener_gets_no_answer = None    # the port takes plain RADIUS too
     test_plain_radius_length_gets_no_context = None
+    test_plain_radius_length_keeps_the_least_recently_used_connection = None
 
     @needs_loopback_net
     def test_plain_radius_on_the_same_port(self):
@@ -2085,14 +2106,12 @@ class DtlsHandshakeTimer(TlsTestCase):
             d = self.start_daemon(RadiusOverDtls.BODY % self.paths + "\tlast-recently-used limit = 1\n", udp=True,
                                   listen=self.LISTEN)
         from_server = []
-        hellos = []
 
         def drop(data, server):
             if server:
                 from_server.append(data)
                 return False
-            hellos.append(data)
-            return len(hellos) > 1      # the handshake waits for the client flight
+            return server_hellos(from_server) > 0      # the handshake waits for the client flight
 
         relay = LossyRelay((d.address, d.ports["dtls"]), drop)
         self.addCleanup(relay.close)
