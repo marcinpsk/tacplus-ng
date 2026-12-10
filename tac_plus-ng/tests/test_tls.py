@@ -1190,12 +1190,12 @@ class TlsMinVersionSniLower(TlsMinVersionSniCase):
 RADIUS_DEVICES = DEVICES.replace("key = ipkey", "key = ipkey\n\t\tradius.key = radsecret")
 
 
-def dtls_first_hello(ca, cert, version="-dtls1_2"):
+def dtls_first_hello(ca, cert, version="-dtls1_2", options=()):
     """The first ClientHello of s_client, sent to a socket of the test that never answers."""
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         s.bind(("127.0.0.1", 0))
         s.settimeout(5.0)
-        client = tls.DtlsSocket(s.getsockname(), ca, cert, version=version)
+        client = tls.DtlsSocket(s.getsockname(), ca, cert, version=version, options=options)
         try:
             return s.recv(65535)
         finally:
@@ -1523,10 +1523,9 @@ class RadiusOverDtls(DtlsCookie, TlsTestCase):
 
     @unittest.skipUnless(LINUX, "the user count of spawnd from its process title")
     def test_hello_that_offers_dtls13_gets_a_hello_verify_request(self):
-        """A ClientHello that offers DTLS 1.3 also gets the HelloVerifyRequest of DTLS 1.2, and nothing stays.
-
-        OpenSSL has no stateless HelloRetryRequest for a ClientHello that comes to the SSL_CTX of another worker.
-        """
+        """A daemon without DTLS 1.3 answers a ClientHello that offers DTLS 1.3 with the HelloVerifyRequest of DTLS 1.2."""
+        if "dtls1.3" in features():
+            self.skipTest("the daemon has DTLS 1.3: the HelloRetryRequest (RadiusOverDtlsAnyVersion)")
         hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], self.VERSION)
         hello = dtls_with_extension(hello, 43, bytes([4, 0xfe, 0xfc, 0xfe, 0xfd]))    # supported_versions
         before = self.daemon.users()
@@ -1628,27 +1627,152 @@ for _name in [n for n in vars(DoneMessagesWaitForSpawnd) if n.startswith("test_"
 
 @unittest.skipUnless(LINUX, "the user count of spawnd from its process title")
 class RadiusOverDtlsAnyVersion(RadiusOverDtls):
-    """A client that offers DTLS 1.2 and 1.3 ("openssl s_client -dtls" of OpenSSL 4.1 and later) gets DTLS 1.2.
+    """A ClientHello that offers DTLS 1.3 gets a HelloRetryRequest with the cookie (RFC 9147 5.1), and DTLS 1.3.
 
-    A first ClientHello without the cookie gets the HelloVerifyRequest of DTLS 1.2 also when it offers DTLS 1.3.
+    The client is "openssl s_client -dtls" of OpenSSL 4.1 and later: DTLS 1.2 and 1.3. The handshake waits for the
+    ClientHello with the cookie in the worker that sent the HelloRetryRequest, without a user slot.
     """
 
     VERSION = "-dtls"
-    test_hello_that_offers_dtls13_gets_a_hello_verify_request = None   # this ClientHello offers DTLS 1.3 already
+    PENDING_SECONDS = 5     # DTLS_PENDING_SECONDS
 
     @classmethod
     def setUpClass(cls):
+        if "dtls1.3" not in features():
+            raise unittest.SkipTest("tac_plus-ng built without DTLS 1.3 (OpenSSL 4.1 or later)")
         if not tls.dtls_client_available("-dtls1_3"):
             raise unittest.SkipTest("openssl s_client has no -dtls1_3")
         super().setUpClass()
 
-    def test_dtls13_only_client_gets_a_hello_verify_request(self):
-        """The first flight of a server (the certificate too) went to a client that it did not know to be real."""
-        hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], "-dtls1_3")
-        before = self.daemon.users()
-        self.assertEqual([(len(r), r[13]) for r in self.replies(hello)], [(60, 3)],
-                         "one HelloVerifyRequest of 60 bytes, the ClientHello had %d" % len(hello))
-        self.assertNoNewUser(before)
+    def hello13(self, version="-dtls1_3", groups="X25519"):
+        """A small first ClientHello: one key share."""
+        return dtls_first_hello(self.ca.cert, self.certs["certnas"], version, options=["-groups", groups])
+
+    def assertHelloRetryRequest(self, reply):
+        self.assertEqual(reply[13], 2, "no ServerHello")
+        self.assertEqual(reply[25 + 2:25 + 34], HRR_RANDOM, "a ServerHello, not a HelloRetryRequest")
+
+    def test_dtls13_only_client_gets_an_access_accept(self):
+        sock = tls.DtlsSocket((self.daemon.address, self.daemon.ports["dtls"]), self.ca.cert, self.certs["certnas"],
+                              timeout=10.0, version="-dtls1_3")
+        r = self.radius("radius/dtls", listener="dtls", sock=sock, timeout=10.0).access_request("alice", "alicepw")
+        self.assertEqual(r.code_name, "Access-Accept", r)
+
+    @unittest.skipUnless(LINUX, "the user count of spawnd from its process title")
+    def test_handshake_is_a_user_after_the_cookie(self):
+        """spawnd counts no user for a handshake before the cookie, and one after it (SCM_UDPUSER)."""
+        d = self.start_daemon(self.CONFIG, listen=self.LISTEN, udp=self.UDP)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect((d.address, d.ports["dtls"]))
+            s.send(self.hello13())
+            self.assertEqual(select.select([s], [], [], 5)[0], [s], "no HelloRetryRequest")
+            deadline = time.monotonic() + 3
+            while d.users() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertEqual(d.users(), 0, "users of spawnd before the cookie")
+        sock = tls.DtlsSocket((d.address, d.ports["dtls"]), self.ca.cert, self.certs["certnas"], timeout=10.0, version="-dtls1_3")
+        r = self.radius("radius/dtls", daemon=d, listener="dtls", sock=sock, timeout=10.0).access_request("alice", "alicepw")
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        self.assertEqual(d.users(), 1, "users of spawnd after the cookie")
+
+    def test_hello_gets_a_hello_retry_request(self):
+        """A ClientHello of DTLS 1.3 only, or of DTLS 1.2 and 1.3, gets the HelloRetryRequest with the cookie."""
+        for version in ("-dtls1_3", "-dtls"):
+            with self.subTest(version):
+                hello = self.hello13(version)
+                replies = self.replies(hello, wait=0.5)
+                self.assertEqual(len(replies), 1)
+                self.assertHelloRetryRequest(replies[0])
+                self.assertLessEqual(len(replies[0]), len(hello))
+
+    def test_no_more_bytes_than_the_hello_before_the_cookie(self):
+        """The HelloRetryRequest does not go again when the bytes to the address would be more than the bytes from it.
+
+        The DTLS timer of the worker sends the flight again after 1 s; for this ClientHello of one key share, the
+        second HelloRetryRequest would make the bytes to the address more than the bytes of the ClientHello.
+        """
+        hello = self.hello13()
+        replies = self.replies(hello, wait=3.0)
+        self.assertLessEqual(sum(len(r) for r in replies), len(hello), [len(r) for r in replies])
+        self.assertEqual(len(replies), 1)
+
+    @unittest.skipUnless(LINUX, "the UDP sockets of a port from sock_diag")
+    def test_handshake_without_the_cookie_ends(self):
+        """A handshake that gets no ClientHello with the cookie ends after some seconds, and its socket closes."""
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect((self.daemon.address, self.daemon.ports["dtls"]))
+            s.send(self.hello13())
+            self.assertEqual(select.select([s], [], [], 5)[0], [s], "no HelloRetryRequest")
+            me = s.getsockname()
+
+            def waiting():
+                return me in [remote for remote, _ in udp_sockets(self.daemon.address, self.daemon.ports["dtls"])]
+
+            self.assertTrue(waiting(), "no socket for the handshake")
+            deadline = time.monotonic() + self.PENDING_SECONDS + 5
+            while waiting() and time.monotonic() < deadline:
+                time.sleep(0.1)
+            self.assertFalse(waiting(), "the socket of the handshake is still open")
+
+    @unittest.skipUnless(LINUX, "the user count of spawnd from its process title")
+    def test_full_table_of_handshakes_keeps_dtls12(self):
+        """Many ClientHellos of DTLS 1.3 from other addresses fill the table of the handshakes that wait for the cookie.
+
+        Then a ClientHello of DTLS 1.2 and 1.3 gets the HelloVerifyRequest of DTLS 1.2, a ClientHello of DTLS 1.3 only
+        gets nothing, and no handshake takes a user slot: a client of DTLS 1.2 and a TACACS+ client get their answers.
+        """
+        d = self.start_daemon(self.CONFIG, listen=self.LISTEN, udp=self.UDP,
+                              spawnd="\tspawn { instances min = 1 instances max = 1 users max = 4 }\n")
+        hello = self.hello13()
+        socks = []
+        try:
+            for _ in range(300):    # DTLS_PENDING_MAX is 256
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                socks.append(s)
+                s.connect((d.address, d.ports["dtls"]))
+                s.send(hello)
+            deadline = time.monotonic() + 3
+            while sum(1 for s in socks if select.select([s], [], [], 0)[0]) < 256 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            answered = [s for s in socks if select.select([s], [], [], 0)[0]]
+            self.assertGreaterEqual(len(answered), 200, "HelloRetryRequests")
+            self.assertLess(len(answered), 300, "no limit for the handshakes")
+            self.assertLessEqual(d.users(), 0, "users of spawnd")
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect((d.address, d.ports["dtls"]))
+                s.send(self.hello13("-dtls"))
+                self.assertEqual(select.select([s], [], [], 2)[0], [s], "no reply to DTLS 1.2 and 1.3")
+                self.assertEqual(s.recv(65535)[13], 3, "no HelloVerifyRequest")
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect((d.address, d.ports["dtls"]))
+                s.send(hello)
+                self.assertEqual(select.select([s], [], [], 1)[0], [], "a reply to DTLS 1.3 only")
+            self.assertTrue(self.connect(daemon=d).pap("alice", "alicepw").ok)
+            sock = tls.DtlsSocket((d.address, d.ports["dtls"]), self.ca.cert, self.certs["certnas"], timeout=10.0,
+                                  version="-dtls")
+            r = self.radius("radius/dtls", daemon=d, listener="dtls", sock=sock, timeout=10.0).access_request("alice", "alicepw")
+            self.assertEqual(r.code_name, "Access-Accept", r)
+        finally:
+            for s in socks:
+                s.close()
+
+    def test_radius11_over_dtls13_after_the_cookie(self):
+        """RADIUS/1.1 (RFC 9765) needs DTLS 1.3: the handshake after the HelloRetryRequest with the cookie."""
+        sock = tls.DtlsSocket((self.daemon.address, self.daemon.ports["dtls"]), self.ca.cert, self.certs["certnas"],
+                              timeout=10.0, version="-dtls1_3", options=["-alpn", "radius/1.0,radius/1.1"])
+        c = self.radius("radius/dtls", listener="dtls", sock=sock, timeout=10.0)
+        token = os.urandom(4)   # RFC 9765 4: a Token instead of the Authenticator, User-Password in clear text
+        req = radius.Packet(radius.ACCESS_REQUEST, identifier=0, authenticator=token + bytes(12),
+                            attributes=[(radius.USER_NAME, b"alice"), (radius.USER_PASSWORD, b"alicepw")])
+        c.send_raw(req.encode())
+        r = radius.Packet.decode(c.recv_raw())
+        self.assertEqual((r.code_name, r.authenticator[:4]), ("Access-Accept", token), r)
+
+
+for _name in ("test_hello_without_the_cookie_gets_one_small_reply", "test_cookie_is_for_the_address",
+              "test_cookie_is_for_the_address_and_port", "test_cookie_is_for_the_local_port", "test_cookie_after_a_new_worker",
+              "test_cookie_after_a_reload", "test_cookie_of_another_worker", "test_hello_that_offers_dtls13_gets_a_hello_verify_request"):
+    setattr(RadiusOverDtlsAnyVersion, _name, None)     # the HelloVerifyRequest of DTLS 1.2: RadiusOverDtls
 
 
 class RadiusDtlsAutoDetect(RadiusOverDtls):
@@ -1860,6 +1984,9 @@ def dtls_handshake(d):
         p += 13 + len(body)
 
 
+HRR_RANDOM = hashlib.sha256(b"HelloRetryRequest").digest()     # RFC 8446 4.1.3
+
+
 def server_hellos(datagrams):
     """The number of ServerHello messages (also HelloRetryRequest): the number of server flights that started."""
     return sum(1 for d in datagrams for t, _, offset in dtls_handshake(d) if t == 2 and offset == 0)
@@ -1977,8 +2104,12 @@ class DtlsLostDatagram(TlsTestCase):
         self.exchange()
 
     def test_lost_datagram_after_a_hello_retry_request(self):
-        """The timer sends the HelloRetryRequest again before the second ClientHello: the next flight gets its own retry."""
-        seen = self.exchange(["-groups", "secp384r1:secp256r1"], hold_second_hello=True)
+        """The timer sends the HelloRetryRequest again before the second ClientHello: the next flight gets its own retry.
+
+        The HelloRetryRequest of the cookie exchange goes again before the ClientHello with the cookie only within
+        the bytes of the first ClientHello: the key shares of the default groups make it large enough.
+        """
+        seen = self.exchange(hold_second_hello=True)
         if seen["hellos"] == {0}:
             self.skipTest("no HelloRetryRequest: the server groups of the OpenSSL configuration take P-384 first")
         self.assertEqual(seen["hellos"], {0, 1})

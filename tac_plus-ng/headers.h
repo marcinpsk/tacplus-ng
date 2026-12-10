@@ -811,6 +811,8 @@ struct context {
     char **tls_peer_cert_san;
     size_t tls_peer_cert_san_count;
     BIO *rbio;
+    size_t dtls_bytes_in;	// while dtls_pending: the bytes from the peer, and those to it
+    size_t dtls_bytes_out;
     struct fingerprint *fingerprint;
 #endif
     u_int tls_versions;
@@ -845,6 +847,7 @@ struct context {
 	BISTATE(radius_1_1);
 	BISTATE(dtls_retransmitted);	/* the DTLS timer sent the flight again, no datagram of the peer since */
 	BISTATE(dtls_peer_verified);	/* the address of the DTLS peer is verified: no limit for the flights again */
+	BISTATE(dtls_pending);	/* a DTLS 1.3 handshake that waits for the ClientHello with the cookie: no user */
 	BISTATE(use_tls_psk);
 	BISTATE(tacacs_seen);	/* an earlier packet was TACACS+ */
 	TRISTATE(tls_autodetect);

@@ -323,6 +323,11 @@ static void periodics(struct context *ctx, int cur __attribute__((unused)))
 
 static void periodics_ctx(struct context *ctx, int cur __attribute__((unused)))
 {
+    if (ctx->dtls_pending) {	// DTLS_PENDING_SECONDS after the last event, no ClientHello with the cookie
+	report(NULL, LOG_DEBUG, DEBUG_PACKET_FLAG, "DTLS handshake of %s: no ClientHello with the cookie", ctx->peer_addr_ascii.txt);
+	cleanup(ctx, ctx->sock);
+	return;
+    }
     if (!ctx->out && !ctx->delayed) {
 	if ((ctx->udp == BISTATE_NO) && (ctx->host->tcp_timeout || ctx->dying) && (ctx->last_io + ctx->host->tcp_timeout < io_now.tv_sec)) {
 	    cleanup(ctx, ctx->sock);
@@ -360,7 +365,7 @@ static void periodics_ctx(struct context *ctx, int cur __attribute__((unused)))
 
 static void accept_control(struct context *, int __attribute__((unused)));
 static void accept_control_final(struct context *);
-static void accept_control_common(int, struct scm_data_accept_ext *, sockaddr_union *, u_char *, size_t);
+static void accept_control_common(int, struct scm_data_accept_ext *, sockaddr_union *, u_char *, size_t, int);
 static void accept_control_singleprocess(int, struct scm_data_accept *);
 static void accept_control_udp_singleprocess(int s, struct scm_data_udp *sd);
 static void accept_control_udp(int s, struct scm_data_udp *sd);
@@ -371,6 +376,14 @@ static void accept_control_check_tls(struct context *, int);
 static void accept_control_tls(struct context *, int);
 #endif
 static void setup_signals(void);
+
+#define DTLS_PENDING_SECONDS 5	// one HelloRetryRequest round trip, and two resends of the ClientHello (1 s, 2 s)
+#if defined(WITH_SSL) && defined(DTLS1_3_VERSION) && !defined(OPENSSL_IS_BORINGSSL)
+#define DTLS_PENDING		// a DTLS 1.3 handshake waits for the ClientHello with the cookie in its worker
+#define DTLS_PENDING_MAX 256	// as the DTLS listener of OpenSSL, and at most a quarter of the descriptors
+static int dtls_pending_cur = 0;
+static void dtls_pending_start(struct context *);
+#endif
 
 int main(int argc, char **argv, char **envp)
 {
@@ -502,8 +515,10 @@ ssize_t update_bio(struct context *ctx)
     if (ctx->rbio) {
 	char buf[8192];
 	len = udp_recv(ctx->sock, &ctx->udp_peer, buf, sizeof(buf));	// only a datagram of the peer resets dtls_retransmitted
-	if (len > 0)
+	if (len > 0) {
 	    BIO_write(ctx->rbio, buf, len);
+	    ctx->dtls_bytes_in += (size_t) len;
+	}
     }
     return len;
 }
@@ -566,7 +581,12 @@ static str_t msgid_ ## A = { .txt = B, .len = sizeof(B) - 1 }
     if (ctx->mavis_pending && ctx->mavis_data && ctx->mavis_data->mcx)
 	mavis_cancel(ctx->mavis_data->mcx, ctx);
 
-    users_dec();
+#ifdef DTLS_PENDING
+    if (ctx->dtls_pending)
+	dtls_pending_cur--;
+    else
+#endif
+	users_dec();
     context_lru_remove(ctx);
     release_user_profile_cache(ctx);
     if (udp_sock > -1)		// after context_lru_remove(): in single-process mode a datagram that goes back can make a context at once
@@ -710,7 +730,7 @@ static void accept_control_udp_singleprocess(int s, struct scm_data_udp *sd)
 
 static void accept_control_raw(int s, struct scm_data_accept_ext *sd)
 {
-    accept_control_common(s, sd, NULL, NULL, 0);
+    accept_control_common(s, sd, NULL, NULL, 0, 0);
 }
 
 static struct context_px *new_context_px(struct io_context *io, struct scm_data_accept_ext *sd)
@@ -765,7 +785,7 @@ static void read_px(struct context_px *ctx, int cur)
 
     io_sched_drop(ctx->io, ctx);
     io_unregister(ctx->io, ctx->sock);
-    accept_control_common(ctx->sock, &ctx->sd, &from, NULL, 0);
+    accept_control_common(ctx->sock, &ctx->sd, &from, NULL, 0, 0);
     free(ctx);
 }
 
@@ -1074,6 +1094,10 @@ static void accept_control_tls(struct context *ctx, int cur)
 	return;
     case 1:
 	io_sched_del(ctx->io, ctx, (void *) dtls_timer);
+	if (ctx->dtls_pending) {	// no cookie check (dtls_pending_promote()): not a user
+	    reject_conn(ctx, "DTLS cookie", __func__, __LINE__);
+	    return;
+	}
 	break;
     }
 
@@ -1929,7 +1953,9 @@ static void report_tls_refused(struct context *ctx)
 }
 #endif
 
-static void accept_control_common(int s, struct scm_data_accept_ext *sd_ext, sockaddr_union *device_addr, u_char *inject_buf, size_t inject_len)
+// dtls_pending: a DTLS 1.3 handshake before the cookie, no user (users_done() was sent)
+static void accept_control_common(int s, struct scm_data_accept_ext *sd_ext, sockaddr_union *device_addr, u_char *inject_buf, size_t inject_len,
+				  int dtls_pending)
 {
     fcntl(s, F_SETFD, FD_CLOEXEC);
     fcntl(s, F_SETFL, O_NONBLOCK);
@@ -1942,7 +1968,8 @@ static void accept_control_common(int s, struct scm_data_accept_ext *sd_ext, soc
 	report(NULL, LOG_DEBUG, DEBUG_PACKET_FLAG, "getpeername: %s", strerror(errno));
 	io_close(common_data.io, s);
 
-	users_dec();
+	if (!dtls_pending)
+	    users_dec();
 
 	if (ctx_spawnd && die_when_idle)
 	    retire_spawnd();
@@ -1995,7 +2022,12 @@ static void accept_control_common(int s, struct scm_data_accept_ext *sd_ext, soc
     ctx->sock = s;
     io_register(ctx->io, ctx->sock, ctx);
 
-    context_lru_append(ctx);
+#ifdef DTLS_PENDING
+    if (dtls_pending)
+	dtls_pending_start(ctx);
+    else
+#endif
+	context_lru_append(ctx);
 #ifdef WITH_SSL
     ctx->tls_autodetect = tls_autodetect_on(ctx->realm, sd_ext->sd.flags) ? TRISTATE_YES : ctx->realm->tls_autodetect;
     ctx->tls_versions = sd_ext->sd.tls_versions;
@@ -2206,6 +2238,8 @@ static int dtls_cookie_valid(int s, const u_char *cookie, size_t len)
 struct dtls_hello {
     const u_char *cookie;
     size_t cookie_len;
+    int dtls13;			// supported_versions has DTLS 1.3
+    int dtls12;			// DTLS 1.2: in supported_versions, or no supported_versions
 };
 
 // A ClientHello in one record of epoch 0, not fragmented (DTLSv1_listen() takes no fragments). 0: none
@@ -2239,6 +2273,8 @@ static int dtls_hello_parse(const u_char *data, size_t len, struct dtls_hello *h
 	return 0;
     hello->cookie = p + 1;
     hello->cookie_len = n;
+    hello->dtls13 = 0;
+    hello->dtls12 = 1;		// without supported_versions
     p += 1 + n, left -= 1 + n;
     if (left < 2)
 	return 0;
@@ -2261,6 +2297,13 @@ static int dtls_hello_parse(const u_char *data, size_t len, struct dtls_hello *h
 	n = ((size_t) p[2] << 8) | p[3];
 	if (left - 4 < n)
 	    return 0;
+	if (p[0] == 0 && p[1] == 43 && n && p[4] < n) {	// supported_versions
+	    hello->dtls12 = 0;
+	    for (size_t i = 5; i + 1 < 5 + (size_t) p[4]; i += 2) {
+		hello->dtls13 |= p[i] == 0xfe && p[i + 1] == 0xfc;
+		hello->dtls12 |= p[i] == 0xfe && p[i + 1] == 0xfd;
+	    }
+	}
 	p += 4 + n, left -= 4 + n;
     }
     return 1;
@@ -2292,17 +2335,30 @@ static int dtls_send_hvr(int s, const u_char *data)
     return send(s, hvr, sizeof(hvr), MSG_DONTWAIT) == (ssize_t) sizeof(hvr);	// O_NONBLOCK comes later
 }
 
-// The first datagram of a DTLS client, before it gets a context: only a ClientHello with a valid cookie goes on.
-// Without one, it gets a HelloVerifyRequest (RFC 6347 4.2.1), and nothing stays. This also applies to a ClientHello
-// that offers DTLS 1.3: OpenSSL has no stateless HelloRetryRequest for a ClientHello that comes to another SSL_CTX
-// (RFC 9147 5.1), so the client continues with DTLS 1.2 (DTLSv1_listen()). 1: go on; 0: drop
-static int dtls_hello_check(int s, const u_char *data, size_t len)
+// The first datagram of a DTLS client, before it gets a context: a ClientHello with a valid cookie goes on (1).
+// A ClientHello that offers DTLS 1.3 to a listener with DTLS 1.3 waits for its cookie in this worker (2): only the
+// SSL object that sent the HelloRetryRequest can go on (RFC 9147 5.1). Else it gets a HelloVerifyRequest (RFC 6347
+// 4.2.1), and nothing stays (0).
+static int dtls_hello_check(int s, const u_char *data, size_t len, u_int versions __attribute__((unused)))
 {
     struct dtls_hello hello;
     if (!dtls_hello_parse(data, len, &hello))
 	return 0;
     if (hello.cookie_len && dtls_cookie_valid(s, hello.cookie, hello.cookie_len))
 	return 1;
+#ifdef DTLS_PENDING
+    int listener13 = 0;
+    for (u_int v = versions; v; v >>= 8)
+	listener13 |= (v & 0xff) == (DTLS1_3_VERSION & 0xff);
+    if (listener13 && hello.dtls13) {
+	if (!die_when_idle && dtls_pending_cur < DTLS_PENDING_MAX && dtls_pending_cur < io_get_nfds_limit(common_data.io) / 4)
+	    return 2;
+	report(NULL, LOG_INFO, ~0, "DTLS 1.3 ClientHello: %d handshakes wait for their cookie, %s", dtls_pending_cur,
+	       hello.dtls12 ? "DTLS 1.2 cookie" : "dropped");
+	if (!hello.dtls12)
+	    return 0;
+    }
+#endif
     if (!dtls_send_hvr(s, data))
 	report(NULL, LOG_DEBUG, DEBUG_PACKET_FLAG, "HelloVerifyRequest not sent: %s", strerror(errno));
     return 0;
@@ -2318,11 +2374,99 @@ static int dtls_cookie_generate(SSL *ssl, unsigned char *cookie, unsigned int *c
     return 1;
 }
 
+#ifdef DTLS_PENDING
+static int dtls_pending_promote(struct context *);
+#endif
+
 static int dtls_cookie_verify(SSL *ssl, const unsigned char *cookie, unsigned int cookie_len)
 {
     struct context *ctx = SSL_get_app_data(ssl);
-    return ctx && dtls_cookie_valid(ctx->sock, cookie, cookie_len);
+    if (!ctx || !dtls_cookie_valid(ctx->sock, cookie, cookie_len))
+	return 0;
+#ifdef DTLS_PENDING
+    if (ctx->dtls_pending)	// the HelloRetryRequest cookie of DTLS 1.3: OpenSSL takes these callbacks for it, too
+	return dtls_pending_promote(ctx);
+#endif
+    return 1;
 }
+
+#ifdef DTLS_PENDING
+// No user, and not in the least-recently-used list: dtls_pending_promote() makes it a user.
+static void dtls_pending_start(struct context *ctx)
+{
+    ctx->dtls_pending = BISTATE_YES;
+    dtls_pending_cur++;
+}
+
+// The ClientHello with a valid cookie: the handshake becomes a user, if the worker can take one.
+static int dtls_pending_promote(struct context *ctx)
+{
+    struct scm_data sd = {.type = SCM_UDPUSER,.count = 1 };
+    if (die_when_idle || common_data.users_cur >= io_get_nfds_limit(common_data.io) / 4
+	|| (ctx_spawnd && scm_send_after_waiting(ctx_spawnd->sock, &sd))) {
+	report(NULL, LOG_INFO, ~0, "DTLS handshake of %s refused after the cookie: no user slot in this worker", ctx->peer_addr_ascii.txt);
+	return 0;
+    }
+    io_sched_del(ctx->io, ctx, (void *) dtls_timer);	// dtls_timer_set() sets it again
+    if (io_sched_peek(ctx->io, ctx) == (void *) periodics_ctx)	// the one of DTLS_PENDING_SECONDS, not the one of 60 s below it
+	io_sched_pop(ctx->io, ctx);
+    ctx->dtls_pending = BISTATE_NO;
+    ctx->dtls_peer_verified = BISTATE_YES;
+    dtls_pending_cur--;
+    users_inc();
+    context_lru_append(ctx);
+    return 1;
+}
+
+// Before the cookie, the worker sends no more bytes to the address than it got from there: a datagram above that is lost.
+static int dtls_gate_write(BIO *b, const char *data, size_t len, size_t *written)
+{
+    struct context *ctx = (struct context *) BIO_get_data(b);
+    if (ctx->dtls_pending && ctx->dtls_bytes_out + len > ctx->dtls_bytes_in) {
+	report(NULL, LOG_DEBUG, DEBUG_PACKET_FLAG, "DTLS handshake of %s: %zu bytes not sent before the cookie", ctx->peer_addr_ascii.txt, len);
+	*written = len;
+	return 1;
+    }
+    ctx->dtls_bytes_out += len;
+    BIO_clear_retry_flags(b);
+    int r = BIO_write_ex(BIO_next(b), data, len, written);
+    BIO_copy_next_retry(b);
+    return r;
+}
+
+static long dtls_gate_ctrl(BIO *b, int cmd, long num, void *ptr)
+{
+    return BIO_ctrl(BIO_next(b), cmd, num, ptr);
+}
+
+static int dtls_gate_create(BIO *b)
+{
+    BIO_set_init(b, 1);
+    return 1;
+}
+
+// A filter in front of the socket BIO of a pending handshake: see dtls_gate_write().
+static int dtls_gate_push(struct context *ctx)
+{
+    static BIO_METHOD *m = NULL;
+    if (!m) {
+	m = BIO_meth_new(BIO_get_new_index() | BIO_TYPE_FILTER, "DTLS gate");
+	if (!m || !BIO_meth_set_write_ex(m, dtls_gate_write) || !BIO_meth_set_ctrl(m, dtls_gate_ctrl) || !BIO_meth_set_create(m, dtls_gate_create)) {
+	    BIO_meth_free(m);
+	    m = NULL;
+	    return 0;
+	}
+    }
+    BIO *wbio = SSL_get_wbio(ctx->tls), *gate = BIO_new(m);
+    if (!wbio || !gate || !BIO_up_ref(wbio)) {
+	BIO_free(gate);
+	return 0;
+    }
+    BIO_set_data(gate, ctx);
+    SSL_set0_wbio(ctx->tls, BIO_push(gate, wbio));
+    return 1;
+}
+#endif
 
 void dtls_cookie_callbacks(SSL_CTX *ctx)
 {
@@ -2618,7 +2762,7 @@ static void accept_control_check_tls_final(struct context *ctx)
 	io_set_cb_o(ctx->io, ctx->sock, (void *) accept_control_tls);
 	io_set_cb_h(ctx->io, ctx->sock, (void *) cleanup);
 	io_set_cb_e(ctx->io, ctx->sock, (void *) cleanup);
-	io_sched_add(ctx->io, ctx, (void *) periodics_ctx, 60, 0);
+	io_sched_add(ctx->io, ctx, (void *) periodics_ctx, ctx->dtls_pending ? DTLS_PENDING_SECONDS : 60, 0);
 
 	if (ctx->realm->tls_sni_required != TRISTATE_YES)
 	    ctx->sni_passed = BISTATE_YES;
@@ -2682,16 +2826,28 @@ static void accept_control_check_tls_final(struct context *ctx)
 		    SSL_set1_server_cert_type(ctx->tls, ctx->host->tls_server_cert_type, ctx->host->tls_server_cert_type_len);
 #endif
 	    }
-#ifndef OPENSSL_IS_BORINGSSL
 	    if (ctx->udp) {
-		// dtls_hello_check() passed the first datagram: a ClientHello with a valid cookie
-		if (dtls_listen(ctx->tls) != 1) {
-		    reject_conn(ctx, "DTLS cookie", __func__, __LINE__);
-		    return;
-		}
-		ctx->dtls_peer_verified = BISTATE_YES;	// the normal DTLS timer (dtls_timer_set())
-	    }
+		ctx->dtls_bytes_in = ctx->inject_len;
+#ifdef DTLS_PENDING
+		if (ctx->dtls_pending) {	// the HelloRetryRequest with the cookie, then the second ClientHello: one SSL object
+		    SSL_set_options(ctx->tls, SSL_OP_COOKIE_EXCHANGE);
+		    if (!dtls_gate_push(ctx)) {
+			reject_conn(ctx, "DTLS gate", __func__, __LINE__);
+			return;
+		    }
+		} else
 #endif
+#ifndef OPENSSL_IS_BORINGSSL
+		{
+		    // dtls_hello_check() passed the first datagram: a ClientHello with a valid cookie
+		    if (dtls_listen(ctx->tls) != 1) {
+			reject_conn(ctx, "DTLS cookie", __func__, __LINE__);
+			return;
+		    }
+		    ctx->dtls_peer_verified = BISTATE_YES;	// the normal DTLS timer (dtls_timer_set())
+		}
+#endif
+	    }
 	}
 	if (!ctx->tls) {	// "tls psk = yes" without a certificate, and no PSK in the handshake
 	    if (ctx->realm->tls_failed)
@@ -2832,7 +2988,14 @@ static void accept_control_udp(int s, struct scm_data_udp *sd)
 	int dtls = !plain && udp_is_dtls(sd, r);
 #if defined(WITH_SSL) && !defined(OPENSSL_IS_BORINGSSL)
 	if (dtls)
-	    dtls = dtls_hello_check(s, sd->data, len);
+	    dtls = dtls_hello_check(s, sd->data, len, sd->tls_versions ? sd->tls_versions : dtls_autodetect_versions(r));
+#ifdef DTLS_PENDING
+	if (dtls == 2) {
+	    users_done();	// no user before the cookie (dtls_pending_promote())
+	    accept_control_common(s, &sd_ext, NULL, sd->data, len, 1);
+	    return;
+	}
+#endif
 #elif defined(WITH_SSL)
 	// no DTLSv1_listen(), so no cookie: only a ClientHello in a record of epoch 0 (also a fragment); 13 and 12: record and handshake header
 	if (dtls)
@@ -2841,7 +3004,7 @@ static void accept_control_udp(int s, struct scm_data_udp *sd)
 #endif
 	if (plain || dtls) {
 	    users_inc();
-	    accept_control_common(s, &sd_ext, NULL, sd->data, len);
+	    accept_control_common(s, &sd_ext, NULL, sd->data, len, 0);
 	    return;
 	}
 #ifdef WITH_SSL
