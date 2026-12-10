@@ -64,6 +64,8 @@ int scm_send_done(int);
 int scm_send_dying(int);
 // A full socket is not an error. 0: sent or full, -1: spawnd is gone.
 int scm_send_keepalive(int);
+// A message that must not pass the SCM_DONE that waits; spawnd reads nothing after SCM_DYING. 0: sent, -1: not sent.
+int scm_send_after_waiting(int, struct scm_data *);
 // The socket to spawnd closes: forget the messages that wait, and send no more.
 void scm_spawnd_closed(void);
 // 1 after scm_send_dying(): SCM_DYING waits or is sent.

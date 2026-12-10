@@ -445,15 +445,16 @@ static void udp_return(int s, sockaddr_union *from, void *data, size_t len)
     socklen_t local_len = (socklen_t) sizeof(sd->local);
     char buf[INET6_ADDRSTRLEN];
     if (len < 1 || len > SCM_UDP_DATA_MAX || getsockname(s, &sd->local.sa, &local_len) || (!ctx_spawnd && !common_data.singleprocess)) {
-	report(NULL, LOG_INFO, ~0, "datagram from %s on the socket of another UDP client dropped", su_ntoa(from, buf, sizeof(buf)) ? buf : "<unknown>");
+	report(NULL, LOG_INFO, ~0, "datagram from %s on the socket of a UDP client dropped", su_ntoa(from, buf, sizeof(buf)) ? buf : "<unknown>");
 	return;
     }
     sd->type = SCM_UDPRETURN;
     sd->peer = *from;
     sd->data_len = (short) len;
     memcpy(sd->data, data, len);
-    if (common_data.scm_send_msg(ctx_spawnd ? ctx_spawnd->sock : -1, (struct scm_data *) sd, -1))
-	report(NULL, LOG_INFO, ~0, "datagram from %s on the socket of another UDP client not given back to spawnd", su_ntoa(from, buf, sizeof(buf)) ? buf : "<unknown>");
+    // after the SCM_DONE that waits: spawnd drops a datagram that comes back at the user limit
+    if (scm_send_after_waiting(ctx_spawnd ? ctx_spawnd->sock : -1, (struct scm_data *) sd))
+	report(NULL, LOG_INFO, ~0, "datagram from %s on the socket of a UDP client not given back to spawnd", su_ntoa(from, buf, sizeof(buf)) ? buf : "<unknown>");
 }
 
 // recv() on the socket of the UDP client peer

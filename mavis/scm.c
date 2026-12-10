@@ -160,6 +160,19 @@ int scm_send_dying(int sock)
     return send_counted(sock, 0, 1);
 }
 
+int scm_send_after_waiting(int sock, struct scm_data *sd)
+{
+    if (waiting.closed || waiting.dying || waiting.dying_sent)
+	return -1;
+    if (waiting.done && send_waiting()) {
+	forget_waiting();
+	return -1;
+    }
+    if (waiting.done)
+	return -1;
+    return common_data.scm_send_msg(sock, sd, -1) ? -1 : 0;
+}
+
 int scm_dying(void)
 {
     return !waiting.closed && (waiting.dying || waiting.dying_sent);
