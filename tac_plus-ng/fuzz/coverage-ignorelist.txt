@@ -1,0 +1,7 @@
+# Code without coverage feedback for the fuzzer (clang -fsanitize-coverage-ignorelist; AFL++ reads it too).
+# The sanitizers still check it.
+# The memory pools of misc/memops.c are red-black trees with pointer keys: their shape, and so the
+# edges, change with the addresses that malloc() gives.
+src:*/misc/rbtree.c
+src:*/misc/memops.c
+fun:RB_*
