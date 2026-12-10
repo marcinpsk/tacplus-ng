@@ -30,6 +30,7 @@
 
 import os
 import select
+import signal
 import socket
 import struct
 import subprocess
@@ -728,6 +729,30 @@ class DroppedDatagram(DaemonTestCase):
         c.timeout = 5.0
         c.sock.settimeout(5.0)
         r = c.access_request("alice", "alicepw", message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Accept", r)
+
+    @unittest.skipUnless(LINUX, "the user count of spawnd from its process title")
+    @needs_loopback_net
+    def test_request_that_waits_on_the_socket_of_a_dropped_datagram(self):
+        """The worker gives back the datagrams that wait on the socket of a dropped datagram, also those of its client.
+
+        The client sends a request while the worker has not read its first, bad, datagram: the request waits on the
+        socket that spawnd connected to the client. The worker closed that socket with the request on it.
+        """
+        d = self.start_daemon(POLICY, udp=True)
+        (worker,) = d.workers()
+        os.kill(worker, signal.SIGSTOP)
+        self.addCleanup(os.kill, worker, signal.SIGCONT)
+        c = self.radius(SECRET, daemon=d, source=NAS)
+        self.bad(c)
+        deadline = time.monotonic() + 5.0
+        while d.users() != 1 and time.monotonic() < deadline:
+            select.select([], [], [], 0.05)
+        self.assertEqual(d.users(), 1, "spawnd did not pass the bad datagram")
+        req = c.pap_request("alice", "alicepw")
+        c.send_raw(req.encode(c.secret, message_authenticator=True))
+        os.kill(worker, signal.SIGCONT)
+        r = c.reply(req)
         self.assertEqual(r.code_name, "Access-Accept", r)
 
     @needs_udp_diag

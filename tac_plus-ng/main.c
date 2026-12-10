@@ -511,8 +511,7 @@ ssize_t update_bio(struct context *ctx)
 void cleanup(struct context *ctx, int cur __attribute__((unused)))
 {
 #ifdef WITH_SSL
-    if (ctx->tls) {
-	update_bio(ctx);
+    if (ctx->tls) {		// no update_bio(): a datagram of another client would go back before SCM_DONE
 	SSL_shutdown(ctx->tls);
 	SSL_free(ctx->tls);
 	ctx->tls = NULL;
