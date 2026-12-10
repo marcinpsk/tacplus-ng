@@ -332,6 +332,11 @@ class ErrorLine(unittest.TestCase):
                                 "inc.cfg": "}\n"},
                                "main.cfg", 4, "but got 'bogus'")
 
+    def test_error_in_an_address_file(self):
+        self.assert_error_line({"main.cfg": self.HEAD + "\tdevice d { key = k address file = $TMP/addresses.txt }\n}\n",
+                                "addresses.txt": "10.0.0.1\nnonsense\n"},
+                               "addresses.txt", 2, "but got 'nonsense'")
+
     def test_unknown_keyword_after_blank_lines_and_comments(self):
         self.assert_error_line({"main.cfg": "\n# one\n" + self.HEAD + "\n\t# two\n\tbogus\n}\n"},
                                "main.cfg", 7, "but got 'bogus'")

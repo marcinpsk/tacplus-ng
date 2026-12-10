@@ -4258,9 +4258,6 @@ static void parse_file(char *url, radixtree_t *ht, tac_host *host, tac_net *net)
 {
     struct sym sym = {.filename = url,.line = 1 };
 
-    if (setjmp(sym.env))
-	tac_exit(EX_CONFIG);
-
     char *buf;
     int bufsize;
 
