@@ -1024,6 +1024,8 @@ static const char *tls_error_hint(struct context *ctx, int r, int sys_errno)
 
 // After the ServerHello, a DTLS 1.3 client waits for a lost part of the flight (RFC 9147 5.8): send it again.
 // Only once for each datagram of the peer while its address is not verified (dtls_peer_verified).
+static void dtls_timer_set(struct context *);
+
 static void dtls_timer(struct context *ctx, int cur __attribute__((unused)))
 {
     io_sched_del(ctx->io, ctx, (void *) dtls_timer);
@@ -1033,7 +1035,9 @@ static void dtls_timer(struct context *ctx, int cur __attribute__((unused)))
     if (DTLSv1_handle_timeout(ctx->tls) < 0 && SSL_get_error(ctx->tls, -1) != SSL_ERROR_WANT_WRITE) {
 	set_tls_error(ctx);
 	reject_conn(ctx, "DTLS handshake timeout", __func__, __LINE__);
+	return;
     }
+    dtls_timer_set(ctx);	// the next time, for a verified peer
 }
 
 static void dtls_timer_set(struct context *ctx)
@@ -2712,10 +2716,13 @@ static void accept_control_check_tls_final(struct context *ctx)
 #endif
 	    }
 #ifndef OPENSSL_IS_BORINGSSL
-	    // dtls_hello_check() passed the first datagram: a ClientHello with a valid cookie
-	    if (ctx->udp && dtls_listen(ctx->tls) != 1) {
-		reject_conn(ctx, "DTLS cookie", __func__, __LINE__);
-		return;
+	    if (ctx->udp) {
+		// dtls_hello_check() passed the first datagram: a ClientHello with a valid cookie
+		if (dtls_listen(ctx->tls) != 1) {
+		    reject_conn(ctx, "DTLS cookie", __func__, __LINE__);
+		    return;
+		}
+		ctx->dtls_peer_verified = BISTATE_YES;	// the normal DTLS timer (dtls_timer_set())
 	    }
 #endif
 	}

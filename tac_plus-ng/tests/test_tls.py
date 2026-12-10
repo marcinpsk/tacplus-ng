@@ -1978,7 +1978,10 @@ class DtlsHandshakeTimer(TlsTestCase):
         super().setUpClass()
 
     def silent_peer(self, d):
-        """A connected socket that sent one ClientHello of s_client to the daemon d."""
+        """A connected socket that sent one ClientHello of s_client to the daemon d, with the cookie if d asks for it.
+
+        Returns the socket, the datagrams after the ClientHello with the cookie, and whether d asked for a cookie.
+        """
         capture = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.addCleanup(capture.close)
         capture.bind(("127.0.0.1", 0))
@@ -1993,7 +1996,12 @@ class DtlsHandshakeTimer(TlsTestCase):
         self.addCleanup(silent.close)
         silent.connect((d.address, d.ports["dtls"]))
         silent.send(hello)
-        return silent
+        self.assertEqual(select.select([silent], [], [], 10)[0], [silent], "no reply to the ClientHello")
+        first = silent.recv(65536)
+        if first[13] != 3:      # no HelloVerifyRequest: a build without the cookie exchange (BoringSSL)
+            return silent, [first], False
+        silent.send(dtls_with_cookie(hello, dtls_hvr_cookie(first)))
+        return silent, [], True
 
     def receive(self, sock, seconds, datagrams, until=None):
         """Add the datagrams of sock to datagrams for seconds, or until until(datagrams) is true."""
@@ -2003,24 +2011,26 @@ class DtlsHandshakeTimer(TlsTestCase):
                 datagrams.append(sock.recv(65536))
 
     def test_peer_that_never_answers_gets_the_flight_twice(self):
-        """The address of the peer is not verified yet: one flight again when the timer expires, not more.
+        """The address of the peer is not verified (no cookie exchange): one flight again when the timer expires, not more.
 
         Without the limit, OpenSSL sent its flight again after 1, 3, 7 and
-        15 s, until the UDP idle time ended the context.
+        15 s, until the UDP idle time ended the context. After the cookie,
+        the address is verified, and the flight goes again after 1 and 3 s
+        without a new datagram of the peer (RFC 9147 5.8).
         """
         d = self.start_daemon(RadiusOverDtls.BODY % self.paths, udp=True, listen=self.LISTEN)
-        silent = self.silent_peer(d)
-        datagrams = []
+        silent, datagrams, verified = self.silent_peer(d)
         self.receive(silent, 10, datagrams, until=server_hellos)
         self.assertTrue(datagrams, "no server flight")
         self.receive(silent, 5, datagrams)      # 1 s and 3 s after the first flight without the limit
-        self.assertEqual(server_hellos(datagrams), 2, "flights")
+        self.assertEqual(server_hellos(datagrams), 3 if verified else 2, "flights")
 
     def test_datagram_after_the_timer_gets_one_flight(self):
         """After its timer, OpenSSL sends the flight again for the datagram itself: the worker timer adds none."""
         d = self.start_daemon(RadiusOverDtls.BODY % self.paths, udp=True, listen=self.LISTEN)
-        silent = self.silent_peer(d)
-        datagrams = []
+        silent, datagrams, verified = self.silent_peer(d)
+        if verified:
+            self.skipTest("a peer after the cookie has no limit")
         # the first flight, and the one of the worker timer after 1 s
         self.receive(silent, 10, datagrams, until=lambda d: server_hellos(d) >= 2)
         self.assertEqual(server_hellos(datagrams), 2, "flights")
@@ -2041,8 +2051,9 @@ class DtlsHandshakeTimer(TlsTestCase):
             with self.subTest(length=len(payload)):
                 d = self.start_daemon(RadiusOverDtls.BODY % self.paths, udp=True, listen=self.LISTEN)
                 (worker,) = d.workers()
-                silent = self.silent_peer(d)
-                datagrams = []
+                silent, datagrams, verified = self.silent_peer(d)
+                if verified:
+                    self.skipTest("a peer after the cookie has no limit")
                 self.receive(silent, 10, datagrams, until=server_hellos)
                 time.sleep(0.2)     # SSL_accept() starts the OpenSSL timer after it sent the flight
                 sigstop(worker)
