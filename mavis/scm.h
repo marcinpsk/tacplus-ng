@@ -14,7 +14,7 @@
 #include "misc/net.h"
 
 enum scm_token { SCM_DONE = 0, SCM_KEEPALIVE, SCM_MAY_DIE, SCM_DYING, SCM_BAD_CFG, SCM_MAX,
-    SCM_ACCEPT, SCM_UDPDATA, SCM_UDPRETURN,
+    SCM_ACCEPT, SCM_UDPDATA, SCM_UDPRETURN, SCM_UDPUSER,
 };
 
 struct scm_data {

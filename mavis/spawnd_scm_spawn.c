@@ -211,6 +211,10 @@ static void recv_childmsg(struct spawnd_context *ctx, int cur)
 	case SCM_UDPRETURN:
 	    spawnd_udp_return((struct scm_data_udpreturn *) &u);
 	    break;
+	case SCM_UDPUSER:	// a DTLS 1.3 handshake after the cookie: a user again, after its SCM_DONE
+	    common_data.users_cur += ((struct scm_data *) &u.sd)->count, ctx->use += ((struct scm_data *) &u.sd)->count;
+	    spawnd_users_limit();
+	    break;
 	default:
 	    logmsg("Child used unknown message type %d", (int) u.sd.type);
 	}

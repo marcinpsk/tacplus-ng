@@ -143,6 +143,7 @@ void spawnd_add_child(void);
 void spawnd_del_child(int);
 void spawnd_accepted(struct spawnd_context *, int);
 void spawnd_udp_return(struct scm_data_udpreturn *);
+void spawnd_users_limit(void);
 void spawnd_bind_listener(struct spawnd_context *, int);
 char **spawnd_keep_listeners(void);
 int spawnd_acl_check(sockaddr_union *);
