@@ -212,8 +212,14 @@ static int after_sighup = 0;	// LISTEN_FDS was in the environment
 static void spawnd_secret(void)
 {
     char *e = getenv(SCM_SECRET);
-    if (after_sighup && e && strlen(e) == 2 * SCM_SECRET_LEN && strspn(e, "0123456789abcdef") == 2 * SCM_SECRET_LEN)
+    if (after_sighup && e && strlen(e) == 2 * SCM_SECRET_LEN && strspn(e, "0123456789abcdef") == 2 * SCM_SECRET_LEN) {
+	if (setenv(SCM_SECRET, e, 1))	// a copy: /proc/<pid>/environ does not show it
+	    logerr("setenv: no secret for the workers (%s:%d)", __FILE__, __LINE__);
+	memset(e, 0, strlen(e));
 	return;
+    }
+    if (e)
+	memset(e, 0, strlen(e));
     unsetenv(SCM_SECRET);	// a value from the environment of spawnd is not a secret
     u_char r[SCM_SECRET_LEN];
     char hex[2 * SCM_SECRET_LEN + 1];

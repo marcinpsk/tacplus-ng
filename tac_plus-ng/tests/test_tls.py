@@ -1363,6 +1363,25 @@ class RadiusOverDtls(DtlsCookie, TlsTestCase):
                          "one HelloVerifyRequest of 60 bytes, the ClientHello had %d" % len(hello))
         self.assertNoNewUser(before)
 
+    @needs_loopback_net
+    def test_cookie_is_for_the_address(self):
+        """The cookie of 127.0.0.1 is not valid for the same port on 127.0.0.9."""
+        hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], self.VERSION)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as a, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as b:
+            a.bind(("127.0.0.1", 0))
+            b.bind(("127.0.0.9", a.getsockname()[1]))
+            for s in (a, b):
+                s.connect((self.daemon.address, self.daemon.ports["dtls"]))
+            (hvr,) = self.replies(hello, a)
+            (hvr_b,) = self.replies(dtls_with_cookie(hello, dtls_hvr_cookie(hvr)), b)
+            self.assertEqual(hvr_b[13], 3, "the cookie of another address was taken")
+
+    @needs_loopback_net
+    def test_hello_without_the_cookie_keeps_the_least_recently_used_connection(self):
+        """A ClientHello without the cookie makes no context: at "last-recently-used limit" it evicts nothing."""
+        self.assertDatagramsKeepTheConnection(self.CONFIG, (
+            ("ClientHello", dtls_first_hello(self.ca.cert, self.certs["certnas"], self.VERSION)),))
+
     def test_cookie_is_for_the_address_and_port(self):
         """The cookie of one port is not valid for another; with its own cookie a port gets the ServerHello."""
         hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], self.VERSION)
@@ -1384,7 +1403,10 @@ class RadiusOverDtls(DtlsCookie, TlsTestCase):
         hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], self.VERSION)
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             s.connect((d.address, d.ports["dtls"]))
-            (hvr,) = self.replies(hello, s, wait=0.1)
+            s.send(hello)
+            # a new worker can take long to start; then look at once: an idle worker above "instances min" ends soon
+            self.assertEqual(select.select([s], [], [], 10.0)[0], [s], "no HelloVerifyRequest")
+            hvr = s.recv(65535)
             between()
             out = self.replies(dtls_with_cookie(hello, dtls_hvr_cookie(hvr)), s)
         self.assertTrue(out, "no reply to the ClientHello with the cookie")
@@ -1414,6 +1436,25 @@ class RadiusOverDtls(DtlsCookie, TlsTestCase):
         d = self.start_daemon(self.CONFIG, listen=self.LISTEN, udp=self.UDP, check=False)     # the old workers end
         self.assertServerHelloAfterTheCookie(d, d.reload)
 
+    @unittest.skipUnless(LINUX, "/proc/<pid>/environ")
+    def test_secret_is_not_in_the_environment(self):
+        """/proc/<pid>/environ of spawnd and of a worker does not show the secret of the cookies, also after a reload."""
+        d = self.start_daemon(self.CONFIG, listen=self.LISTEN, udp=self.UDP, check=False)     # the old workers end
+
+        def environ(pid):
+            try:
+                with open("/proc/%d/environ" % pid, "rb") as f:
+                    return f.read()
+            except FileNotFoundError:   # an old worker that ended
+                return b""
+
+        for when in ("start", "reload"):
+            if when == "reload":
+                d.reload()
+            for pid in [d.pid] + d.workers():
+                with self.subTest(when=when, pid=pid):
+                    self.assertIsNone(re.search(rb"SPAWND_SECRET=[0-9a-f]", environ(pid)))
+
     @needs_loopback_net
     def test_plain_radius_of_a_device_with_auto_detection_in_its_target_realm(self):
         """The check of the first datagram takes the realm of the device ("target-realm"), as the context does."""
@@ -1433,14 +1474,19 @@ class RadiusOverDtls(DtlsCookie, TlsTestCase):
         self.assertEqual(d.users(), 0, "users of spawnd")
 
     def test_malformed_hello_gets_nothing(self):
-        """A ClientHello without cipher suites, or with a broken extension block, gets no HelloVerifyRequest."""
+        """A ClientHello that DTLSv1_listen() refuses gets no HelloVerifyRequest."""
         hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], self.VERSION)
         body = hello[25:25 + int.from_bytes(hello[14:17], "big")]
         p = 2 + 32
+        long_session_id = body[:p] + bytes([33]) + bytes(33) + body[p + 1 + body[p]:]
         p += 1 + body[p]
         p += 1 + body[p]        # the cipher suites follow
-        no_ciphers = body[:p] + bytes(2) + body[p + 2 + int.from_bytes(body[p:p + 2], "big"):]
-        for name, b in (("no cipher suites", no_ciphers), ("an extension block one byte short", body[:-1])):
+        n = int.from_bytes(body[p:p + 2], "big")
+        no_ciphers = body[:p] + bytes(2) + body[p + 2 + n:]
+        odd_ciphers = body[:p] + (n + 1).to_bytes(2, "big") + body[p + 2:p + 2 + n] + b"\x00" + body[p + 2 + n:]
+        for name, b in (("no cipher suites", no_ciphers), ("an extension block one byte short", body[:-1]),
+                        ("a TLS version in the message", b"\x03\x03" + body[2:]), ("a session id of 33 bytes", long_session_id),
+                        ("an odd length of the cipher suites", odd_ciphers)):
             with self.subTest(name):
                 self.assertEqual([len(r) for r in self.replies(dtls_hello_record(hello, b), wait=0.5)], [])
 

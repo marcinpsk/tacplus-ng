@@ -373,15 +373,26 @@ static void accept_control_tls(struct context *, int);
 static void setup_signals(void);
 
 #if defined(WITH_SSL) && !defined(OPENSSL_IS_BORINGSSL)
-static void dtls_secret_init(void);
+static void dtls_secret_init(const char *);
 #endif
+
+// The secret of spawnd (DTLS cookies): MAVIS backends and other children do not get it, and /proc/<pid>/environ does not show it.
+static void spawnd_secret_take(void)
+{
+    char *e = getenv(SCM_SECRET);
+    if (!e)
+	return;
+#if defined(WITH_SSL) && !defined(OPENSSL_IS_BORINGSSL)
+    dtls_secret_init(e);
+#endif
+    memset(e, 0, strlen(e));
+    unsetenv(SCM_SECRET);
+}
 
 int main(int argc, char **argv, char **envp)
 {
     scm_main(argc, argv, envp);
-#if defined(WITH_SSL) && !defined(OPENSSL_IS_BORINGSSL)
-    dtls_secret_init();
-#endif
+    spawnd_secret_take();
 
     cfg_init();
 
@@ -2150,19 +2161,17 @@ static u_char dtls_secret[SCM_SECRET_LEN];
 static int dtls_secret_ok = 0;
 
 // spawnd sends a client to any worker, so all workers of one spawnd make the same cookies.
-static void dtls_secret_init(void)
+static void dtls_secret_init(const char *e)
 {
-    char *e = getenv(SCM_SECRET);
-    if (e && strlen(e) == 2 * SCM_SECRET_LEN) {
-	dtls_secret_ok = 1;
-	for (int i = 0; i < SCM_SECRET_LEN; i++) {
-	    unsigned int b = 0;
-	    if (sscanf(e + 2 * i, "%2x", &b) != 1)
-		dtls_secret_ok = 0;
-	    dtls_secret[i] = (u_char) b;
-	}
+    if (strlen(e) != 2 * SCM_SECRET_LEN)
+	return;
+    dtls_secret_ok = 1;
+    for (int i = 0; i < SCM_SECRET_LEN; i++) {
+	unsigned int b = 0;
+	if (sscanf(e + 2 * i, "%2x", &b) != 1)
+	    dtls_secret_ok = 0;
+	dtls_secret[i] = (u_char) b;
     }
-    unsetenv(SCM_SECRET);	// MAVIS backends and other children do not get it
 }
 
 static size_t dtls_cookie_address(const sockaddr_union *su, u_char *p)
@@ -2196,7 +2205,10 @@ static int dtls_cookie(int s, int age, u_char *cookie)
     if (getpeername(s, &peer.sa, &peer_len) || getsockname(s, &local.sa, &local_len))
 	return 0;
 
-    uint64_t period = (uint64_t) io_now.tv_sec / DTLS_COOKIE_PERIOD - (uint64_t) age;
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now))	// a step of the wall clock does not change the key
+	return 0;
+    uint64_t period = (uint64_t) now.tv_sec / DTLS_COOKIE_PERIOD - (uint64_t) age;
     u_char p[8];
     for (int i = 0; i < 8; i++)
 	p[i] = (u_char) (period >> (56 - 8 * i));
@@ -2229,9 +2241,10 @@ struct dtls_hello {
 // A ClientHello in one record of epoch 0, not fragmented (DTLSv1_listen() takes no fragments). 0: none
 static int dtls_hello_parse(const u_char *data, size_t len, struct dtls_hello *hello)
 {
+    if (len < DTLS1_RT_HEADER_LENGTH + DTLS1_HM_HEADER_LENGTH || data[0] != SSL3_RT_HANDSHAKE || data[1] != 0xfe || data[3] || data[4])
+	return 0;
     const u_char *h = data + DTLS1_RT_HEADER_LENGTH;
-    if (len < DTLS1_RT_HEADER_LENGTH + DTLS1_HM_HEADER_LENGTH || data[0] != SSL3_RT_HANDSHAKE || data[1] != 0xfe || data[3] || data[4]
-	|| h[0] != SSL3_MT_CLIENT_HELLO)
+    if (h[0] != SSL3_MT_CLIENT_HELLO)
 	return 0;
     size_t record_len = ((size_t) data[11] << 8) | data[12];
     size_t msg_len = ((size_t) h[1] << 16) | ((size_t) h[2] << 8) | h[3];
@@ -2243,11 +2256,11 @@ static int dtls_hello_parse(const u_char *data, size_t len, struct dtls_hello *h
     // each length is compared with the bytes that are left before the pointer moves
     const u_char *p = h + DTLS1_HM_HEADER_LENGTH;
     size_t left = msg_len, n;
-    if (left < 2 + SSL3_RANDOM_SIZE + 1)	// version, random, session id length
+    if (left < 2 + SSL3_RANDOM_SIZE + 1 || p[0] != 0xfe)	// version, random, session id length
 	return 0;
     p += 2 + SSL3_RANDOM_SIZE, left -= 2 + SSL3_RANDOM_SIZE;
     n = *p;
-    if (left < 1 + n + 1)	// session id, cookie length
+    if (n > SSL3_SESSION_ID_SIZE || left < 1 + n + 1)	// session id, cookie length
 	return 0;
     p += 1 + n, left -= 1 + n;
     n = *p;
@@ -2259,7 +2272,7 @@ static int dtls_hello_parse(const u_char *data, size_t len, struct dtls_hello *h
     if (left < 2)
 	return 0;
     n = ((size_t) p[0] << 8) | p[1];
-    if (n < 2 || left - 2 < n)	// cipher suites
+    if (n < 2 || (n & 1) || left - 2 < n)	// cipher suites
 	return 0;
     p += 2 + n, left -= 2 + n;
     if (left < 1 || !*p || left - 1 < *p)	// compression methods
@@ -2305,7 +2318,7 @@ static int dtls_send_hvr(int s, const u_char *data)
     m[13] = DTLS1_VERSION & 0xff;
     m[14] = DTLS_COOKIE_LEN;
     memcpy(m + 15, cookie, DTLS_COOKIE_LEN);
-    return send(s, hvr, sizeof(hvr), 0) == (ssize_t) sizeof(hvr);
+    return send(s, hvr, sizeof(hvr), MSG_DONTWAIT) == (ssize_t) sizeof(hvr);	// O_NONBLOCK comes later
 }
 
 // The first datagram of a DTLS client, before it gets a context: only a ClientHello with a valid cookie goes on.
@@ -2785,7 +2798,7 @@ static int udp_takes_plain(struct scm_data_udp *sd __attribute__((unused)), tac_
 #ifdef WITH_SSL
     return !sd->tls_versions || tls_autodetect_on(r, sd->flags);
 #else
-    return 1;
+    return !sd->tls_versions || (sd->flags & SCM_FLAG_TLSAUTO);	// a worker without SSL from another build
 #endif
 }
 
@@ -2847,10 +2860,10 @@ static void accept_control_udp(int s, struct scm_data_udp *sd)
 	if (dtls)
 	    dtls = dtls_hello_check(s, sd->data, len);
 #elif defined(WITH_SSL)
-	// no DTLSv1_listen(), so no cookie: only a ClientHello in a record of epoch 0 (also a fragment)
+	// no DTLSv1_listen(), so no cookie: only a ClientHello in a record of epoch 0 (also a fragment); 13 and 12: record and handshake header
 	if (dtls)
-	    dtls = len > DTLS1_RT_HEADER_LENGTH && sd->data[0] == SSL3_RT_HANDSHAKE && sd->data[1] == 0xfe && !sd->data[3] && !sd->data[4]
-		&& sd->data[DTLS1_RT_HEADER_LENGTH] == SSL3_MT_CLIENT_HELLO;
+	    dtls = len >= 13 + 12 && sd->data[0] == SSL3_RT_HANDSHAKE && sd->data[1] == 0xfe && !sd->data[3] && !sd->data[4]
+		&& sd->data[13] == SSL3_MT_CLIENT_HELLO;
 #endif
 	if (plain || dtls) {
 	    users_inc();
