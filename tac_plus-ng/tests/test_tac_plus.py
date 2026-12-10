@@ -27,6 +27,28 @@ class TacPlusTestCase(DaemonTestCase):
     TEMPLATE = config.TAC_PLUS
 
 
+class BackendEnvironment(TacPlusTestCase):
+    """A tac_plus worker takes the secret of spawnd for DTLS cookies (scm_main()): a MAVIS backend does not get it."""
+
+    CONFIG = """
+	mavis module = external {
+		exec = "/bin/sh" "sh" "-c" "env > $tmp/backend.env.new && mv $tmp/backend.env.new $tmp/backend.env && exec cat > /dev/null"
+		childs min = 1
+		childs max = 1
+	}
+"""
+
+    def test_backend_gets_no_secret(self):
+        path = os.path.join(self.daemon.tmp, "backend.env")
+        deadline = time.monotonic() + 5.0
+        while not os.path.exists(path) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        with open(path, "rb") as f:
+            names = [line.split(b"=", 1)[0] for line in f.read().splitlines()]
+        self.assertIn(b"ASAN_OPTIONS", names, "the environment of the backend")
+        self.assertNotIn(b"SPAWND_SECRET", names)
+
+
 class Smoke(TacPlusTestCase):
     """One request of each type gets a well-formed reply."""
 

@@ -467,6 +467,52 @@ class ReloadKeepsListeners(DaemonTestCase):
 
 
 @unittest.skipUnless(LINUX, "the workers are found through /proc")
+class WorkerEnvironment(DaemonTestCase):
+    """A worker that spawnd starts after it set its process title gets the environment of spawnd.
+
+    spawnd adds the secret for the DTLS cookies to its environment
+    (setenv()), and then sets its process title. setproctitle_init() copied
+    the strings of the old environment array, and the title overwrote the
+    strings of the new one. A MAVIS backend without "setenv" gets the
+    environment of its worker.
+    """
+
+    CONFIG = None
+    BACKEND = POLICY + """
+	mavis module = external {
+		exec = "/bin/sh" "sh" "-c" "env > $tmp/backend.env.new && mv $tmp/backend.env.new $tmp/backend.env && exec cat > /dev/null"
+		childs min = 1
+		childs max = 1
+	}
+"""
+
+    def backend_environment(self, path):
+        deadline = time.monotonic() + 5.0
+        while not os.path.exists(path) and time.monotonic() < deadline:
+            select.select([], [], [], 0.05)
+        with open(path, "rb") as f:
+            return [line.split(b"=", 1)[0] for line in f.read().splitlines()]
+
+    def test_backend_of_a_new_worker_gets_the_environment_of_spawnd(self):
+        d = self.start_daemon(self.BACKEND, check=False)  # a killed worker
+        path = os.path.join(d.tmp, "backend.env")
+        self.assertIn(b"ASAN_OPTIONS", self.backend_environment(path), "the backend of the first worker")
+        with self.connect(daemon=d) as c:  # spawnd sets its process title
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+        os.remove(path)
+        for pid in d.workers():
+            os.kill(pid, signal.SIGKILL)
+        deadline = time.monotonic() + 10.0
+        while not os.path.exists(path) and time.monotonic() < deadline:
+            try:
+                with d.connect(timeout=2.0) as c:  # spawnd starts a new worker
+                    c.pap("alice", "alicepw")
+            except (OSError, Closed, ProtocolError):
+                select.select([], [], [], 0.2)
+        self.assertIn(b"ASAN_OPTIONS", self.backend_environment(path), "the backend of the new worker")
+
+
+@unittest.skipUnless(LINUX, "the workers are found through /proc")
 class WorkerEndsAtTheUserLimit(DaemonTestCase):
     """A worker that ends while spawnd has turned off its listeners at the user limit.
 

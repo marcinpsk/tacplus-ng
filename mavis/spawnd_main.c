@@ -584,6 +584,8 @@ static int fd0_socktype(int *socktype)
     exit(EX_OSERR);
 }
 
+extern char **environ;
+
 int spawnd_main(int argc, char **argv, char **envp, char *id)
 {
     mavis_check_version(MAVIS_API_VERSION, MAVIS_TOKEN_VERSION);
@@ -776,7 +778,7 @@ int spawnd_main(int argc, char **argv, char **envp, char *id)
 	exit(WEXITSTATUS(status));
     }
 
-    setproctitle_init(argv, envp);
+    setproctitle_init(argv, environ);	// not envp: setenv() in spawnd_secret() can have moved the environment
 
     umask(022);
 
