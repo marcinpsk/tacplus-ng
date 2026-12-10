@@ -2230,31 +2230,55 @@ struct dtls_hello {
 static int dtls_hello_parse(const u_char *data, size_t len, struct dtls_hello *hello)
 {
     const u_char *h = data + DTLS1_RT_HEADER_LENGTH;
-    if (len < DTLS1_RT_HEADER_LENGTH + DTLS1_HM_HEADER_LENGTH || data[0] != SSL3_RT_HANDSHAKE || data[3] || data[4] || h[0] != SSL3_MT_CLIENT_HELLO)
+    if (len < DTLS1_RT_HEADER_LENGTH + DTLS1_HM_HEADER_LENGTH || data[0] != SSL3_RT_HANDSHAKE || data[1] != 0xfe || data[3] || data[4]
+	|| h[0] != SSL3_MT_CLIENT_HELLO)
 	return 0;
     size_t record_len = ((size_t) data[11] << 8) | data[12];
     size_t msg_len = ((size_t) h[1] << 16) | ((size_t) h[2] << 8) | h[3];
     size_t frag_off = ((size_t) h[6] << 16) | ((size_t) h[7] << 8) | h[8];
     size_t frag_len = ((size_t) h[9] << 16) | ((size_t) h[10] << 8) | h[11];
-    if (DTLS1_RT_HEADER_LENGTH + record_len > len || frag_off || frag_len != msg_len || DTLS1_HM_HEADER_LENGTH + msg_len > record_len)
+    // one complete message that fills its record, as DTLSv1_listen() wants it
+    if (record_len > len - DTLS1_RT_HEADER_LENGTH || frag_off || frag_len != msg_len || record_len != DTLS1_HM_HEADER_LENGTH + msg_len)
 	return 0;
-    const u_char *p = h + DTLS1_HM_HEADER_LENGTH, *end = p + msg_len;
-    if (end - p < 2 + SSL3_RANDOM_SIZE + 1)
+    // each length is compared with the bytes that are left before the pointer moves
+    const u_char *p = h + DTLS1_HM_HEADER_LENGTH;
+    size_t left = msg_len, n;
+    if (left < 2 + SSL3_RANDOM_SIZE + 1)	// version, random, session id length
 	return 0;
-    p += 2 + SSL3_RANDOM_SIZE;
-    if (p + 1 + *p >= end)	// session id
+    p += 2 + SSL3_RANDOM_SIZE, left -= 2 + SSL3_RANDOM_SIZE;
+    n = *p;
+    if (left < 1 + n + 1)	// session id, cookie length
 	return 0;
-    p += 1 + *p;
-    if (p + 1 + *p > end)	// cookie
+    p += 1 + n, left -= 1 + n;
+    n = *p;
+    if (left < 1 + n)		// cookie
 	return 0;
     hello->cookie = p + 1;
-    hello->cookie_len = *p;
-    p += 1 + *p;
-    if (p + 2 > end || p + 2 + ((p[0] << 8) | p[1]) > end)	// cipher suites
+    hello->cookie_len = n;
+    p += 1 + n, left -= 1 + n;
+    if (left < 2)
 	return 0;
-    p += 2 + ((p[0] << 8) | p[1]);
-    if (p >= end || p + 1 + *p > end)	// compression methods
+    n = ((size_t) p[0] << 8) | p[1];
+    if (n < 2 || left - 2 < n)	// cipher suites
 	return 0;
+    p += 2 + n, left -= 2 + n;
+    if (left < 1 || !*p || left - 1 < *p)	// compression methods
+	return 0;
+    n = *p;
+    p += 1 + n, left -= 1 + n;
+    if (!left)			// no extensions
+	return 1;
+    if (left < 2 || left - 2 != (((size_t) p[0] << 8) | p[1]))
+	return 0;
+    p += 2, left -= 2;
+    while (left) {
+	if (left < 4)
+	    return 0;
+	n = ((size_t) p[2] << 8) | p[3];
+	if (left - 4 < n)
+	    return 0;
+	p += 4 + n, left -= 4 + n;
+    }
     return 1;
 }
 
@@ -2788,18 +2812,45 @@ static int udp_dtls_after_tls_error(struct scm_data_udp *sd, tac_realm *r)
 }
 #endif
 
+// The realm that accept_control_common() takes for the client of the UDP socket s: that of the device, with its target-realm.
+static tac_realm *udp_realm(int s, struct scm_data_accept_ext *sd_ext)
+{
+    tac_realm *r = set_sd_realm(s, sd_ext);
+    sockaddr_union peer = { 0 };
+    socklen_t peer_len = (socklen_t) sizeof(peer);
+    radixtree_t *rxt = lookup_hosttree(r);
+    if (!rxt || getpeername(s, &peer.sa, &peer_len))
+	return r;
+    struct in6_addr addr;
+    su_convert(&peer, AF_INET);
+    su_ptoh(&peer, &addr);
+    check_aggregate(r, &addr, S_device);
+    tac_host *h = radix_lookup(rxt, &addr, NULL);
+    if (h) {
+	complete_host(h);
+	if (h->target_realm)
+	    r = h->target_realm;
+    }
+    return r;
+}
+
 // The first datagram of a new UDP client: a RADIUS packet, or a DTLS ClientHello with a valid cookie, makes a context.
 static void accept_control_udp(int s, struct scm_data_udp *sd)
 {
     struct scm_data_accept_ext sd_ext = {.sd_udp = *sd };
     if (s > -1 && rad_dict_initialized()) {
-	tac_realm *r = set_sd_realm(s, &sd_ext);
+	tac_realm *r = udp_realm(s, &sd_ext);
 	size_t len = (size_t) sd->data_len;
 	int plain = len >= RADIUS_HDR_SIZE && len == ntohs(((rad_pak_hdr *) sd->data)->length) && udp_takes_plain(sd, r);
 	int dtls = !plain && udp_is_dtls(sd, r);
 #if defined(WITH_SSL) && !defined(OPENSSL_IS_BORINGSSL)
 	if (dtls)
 	    dtls = dtls_hello_check(s, sd->data, len);
+#elif defined(WITH_SSL)
+	// no DTLSv1_listen(), so no cookie: only a ClientHello in a record of epoch 0 (also a fragment)
+	if (dtls)
+	    dtls = len > DTLS1_RT_HEADER_LENGTH && sd->data[0] == SSL3_RT_HANDSHAKE && sd->data[1] == 0xfe && !sd->data[3] && !sd->data[4]
+		&& sd->data[DTLS1_RT_HEADER_LENGTH] == SSL3_MT_CLIENT_HELLO;
 #endif
 	if (plain || dtls) {
 	    users_inc();
