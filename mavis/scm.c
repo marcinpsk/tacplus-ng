@@ -184,6 +184,23 @@ int scm_unread(int sock)
     return recv(sock, &c, 1, MSG_PEEK) > 0;
 }
 
+// The first descriptor that msg brought; the others are closed.
+static int first_fd(struct msghdr *msg)
+{
+    int fd = -1;
+    for (struct cmsghdr * c = CMSG_FIRSTHDR(msg); c; c = CMSG_NXTHDR(msg, c))
+	if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS && c->cmsg_len >= CMSG_LEN(0))
+	    for (size_t i = 0; i < (c->cmsg_len - CMSG_LEN(0)) / sizeof(int); i++) {
+		int f;
+		memcpy(&f, CMSG_DATA(c) + i * sizeof(int), sizeof(int));
+		if (fd < 0)
+		    fd = f;
+		else
+		    close(f);
+	    }
+    return fd;
+}
+
 int scm_recv_msg(int sock, struct scm_data_accept *sd, size_t sd_len, int *fd)
 {
     if (fd)
@@ -202,23 +219,21 @@ int scm_recv_msg(int sock, struct scm_data_accept *sd, size_t sd_len, int *fd)
 	return -1;
     }
 
-    int fd_peek = -1;
     size_t header = 0;
-    short data_len = 0;
     if (sd->type == SCM_UDPDATA)
-	header = sizeof(struct scm_data_udp), data_len = ((struct scm_data_udp *) sd)->data_len;
+	header = sizeof(struct scm_data_udp);
     else if (sd->type == SCM_UDPRETURN)
-	header = sizeof(struct scm_data_udpreturn), data_len = ((struct scm_data_udpreturn *) sd)->data_len;
-    if (header)			// (size_t) -1 without a complete header or with a negative length: refused below
-	len = (res < (int) header || data_len < 0) ? (size_t) -1 : header + (size_t) data_len;
+	header = sizeof(struct scm_data_udpreturn);
+    if (header) {		// (size_t) -1 without a complete header or with a negative length: refused below
+	short data_len = -1;
+	if (sd_len >= header && res >= (int) header)
+	    data_len = (sd->type == SCM_UDPDATA) ? ((struct scm_data_udp *) sd)->data_len : ((struct scm_data_udpreturn *) sd)->data_len;
+	len = (data_len < 0) ? (size_t) -1 : header + (size_t) data_len;
+    }
     if (len && len <= sd_len)
 	vector.iov_len = len;
-    if (sd->type == SCM_ACCEPT || sd->type == SCM_UDPDATA) {
-	// MSG_PEEK apparently accepts the file descriptor. This is unexpected, and implementations may vary.
-	struct cmsghdr *chdr = CMSG_FIRSTHDR(&msg);
-	if (chdr)
-	    memcpy(&fd_peek, CMSG_DATA(chdr), sizeof(int));
-    }
+    // MSG_PEEK apparently accepts the file descriptor. This is unexpected, and implementations may vary.
+    int fd_peek = first_fd(&msg);
 
     errno = 0;
     msg.msg_controllen = CMSG_SPACE(sizeof(int));
@@ -226,10 +241,7 @@ int scm_recv_msg(int sock, struct scm_data_accept *sd, size_t sd_len, int *fd)
 
     if (len && (len > sd_len || res < 1 || (size_t) res != len || (msg.msg_flags & MSG_TRUNC))) {
 	logmsg("scm_recv_msg: recvmsg: %ld bytes, %ld expected, buffer %lu", (long) res, (long) len, sd_len);
-	struct cmsghdr *chdr = (res > 0) ? CMSG_FIRSTHDR(&msg) : NULL;
-	int fd_read = -1;
-	if (chdr)
-	    memcpy(&fd_read, CMSG_DATA(chdr), sizeof(int));
+	int fd_read = (res > 0) ? first_fd(&msg) : -1;
 	if (fd_read > -1)
 	    close(fd_read);
 	if (fd_peek > -1 && fd_peek != fd_read)
@@ -237,20 +249,22 @@ int scm_recv_msg(int sock, struct scm_data_accept *sd, size_t sd_len, int *fd)
 	return -1;
     }
     if (0 < res) {
-	if (sd->type == SCM_ACCEPT || sd->type == SCM_UDPDATA) {
-	    struct cmsghdr *chdr = CMSG_FIRSTHDR(&msg);
-	    if (chdr)
-		memcpy(fd, CMSG_DATA(chdr), sizeof(int));
-	    if (*fd > -1 && fd_peek > -1 && *fd != fd_peek) {
-		close(fd_peek);
-		fd_peek = -1;
-	    } else if (*fd < 0)
-		*fd = fd_peek;
-	}
+	int fd_read = first_fd(&msg);
+	if (fd_read > -1 && fd_peek > -1 && fd_read != fd_peek) {
+	    close(fd_peek);
+	    fd_peek = -1;
+	} else if (fd_read < 0)
+	    fd_read = fd_peek;
+	if (fd && (sd->type == SCM_ACCEPT || sd->type == SCM_UDPDATA))
+	    *fd = fd_read;
+	else if (fd_read > -1)	// a message that has no descriptor
+	    close(fd_read);
 	return 0;
     }
     if (res < 0)
 	logmsg("scm_recv_msg: recvmsg: %s", strerror(errno));
+    if (fd_peek > -1)
+	close(fd_peek);
     return -1;
 }
 
