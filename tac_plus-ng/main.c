@@ -460,15 +460,15 @@ int main(int argc, char **argv, char **envp)
 }
 
 // spawnd binds the socket of a UDP client before connect(), so a datagram of another client can wait on it: spawnd gets it back.
-static void udp_return(int s, sockaddr_union *from, void *data, size_t len)
+static void udp_return(sockaddr_union *local, sockaddr_union *from, void *data, size_t len)
 {
     struct scm_data_udpreturn *sd = alloca(sizeof(struct scm_data_udpreturn) + SCM_UDP_DATA_MAX);
-    socklen_t local_len = (socklen_t) sizeof(sd->local);
     char buf[INET6_ADDRSTRLEN];
-    if (len < 1 || len > SCM_UDP_DATA_MAX || getsockname(s, &sd->local.sa, &local_len) || (!ctx_spawnd && !common_data.singleprocess)) {
+    if (len < 1 || len > SCM_UDP_DATA_MAX || !local || (!ctx_spawnd && !common_data.singleprocess)) {
 	report(NULL, LOG_INFO, ~0, "datagram from %s on the socket of a UDP client dropped", su_ntoa(from, buf, sizeof(buf)) ? buf : "<unknown>");
 	return;
     }
+    sd->local = *local;
     sd->type = SCM_UDPRETURN;
     sd->peer = *from;
     sd->data_len = (short) len;
@@ -490,13 +490,24 @@ static ssize_t udp_recv(int s, sockaddr_union *peer, void *buf, size_t len)
 	while (res < 0 && errno == EINTR);
 	if (res < 0 || (su_equal(&from, peer) && (from.sa.sa_family != AF_INET6 || from.sin6.sin6_scope_id == peer->sin6.sin6_scope_id)))
 	    return res;
-	udp_return(s, &from, buf, (size_t) res);
+	sockaddr_union local = { 0 };
+	socklen_t local_len = (socklen_t) sizeof(local);
+	udp_return(getsockname(s, &local.sa, &local_len) ? NULL : &local, &from, buf, (size_t) res);
     }
 }
 
 // Close the socket of a UDP client. No context reads the datagrams that wait on it, also those of the client: they go back to spawnd.
+// Connected to its own address first, the socket gets no more datagrams of the client: they go to the listener, not into close().
 static void udp_close(struct io_context *io, int s)
 {
+    sockaddr_union local = { 0 }, peer = { 0 };
+    socklen_t local_len = (socklen_t) sizeof(local), peer_len = (socklen_t) sizeof(peer);
+    int local_ok = !getsockname(s, &local.sa, &local_len);
+    if (local_ok && !getpeername(s, &peer.sa, &peer_len) && connect(s, &local.sa, local_len)) {
+	// BSD: the failed connect() can leave the socket without a peer, then it would get datagrams of all clients
+	report(NULL, LOG_DEBUG, DEBUG_NET_FLAG, "socket of a UDP client: no connect() to its own address: %s", strerror(errno));
+	connect(s, &peer.sa, peer_len);
+    }
     for (int i = 0; i < 64; i++) {	// a client that keeps sending does not hold the worker
 	u_char buf[SCM_UDP_DATA_MAX];
 	sockaddr_union from = { 0 };
@@ -507,7 +518,7 @@ static void udp_close(struct io_context *io, int s)
 	while (res < 0 && errno == EINTR);
 	if (res < 0)
 	    break;
-	udp_return(s, &from, buf, (size_t) res);
+	udp_return(local_ok ? &local : NULL, &from, buf, (size_t) res);
     }
     if (io)
 	io_close(io, s);
