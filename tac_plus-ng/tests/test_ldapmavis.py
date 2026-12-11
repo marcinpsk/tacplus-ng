@@ -874,7 +874,7 @@ class AdPeer:
     sAMAccountName filter; the bind takes the passwords readerpw and alicepw. The peer refuses StartTLS;
     offer: the root DSE lists StartTLS. ops lists the tag of each request.
     filters: the filter (BER) of each search. answers: for a search whose filter contains a key, the entries and the
-    result code of the value.
+    result code of the value. reader_binds: the number of binds as the reader that succeed, then busy (None: all).
     """
 
     CAPABILITIES = ber(0x30, ber(0x04, b"supportedCapabilities"), ber(0x31, ber(0x04, b"1.2.840.113556.1.4.800")))
@@ -891,6 +891,7 @@ class AdPeer:
         self.ops = []
         self.filters = []
         self.answers = {}
+        self.reader_binds = None
         threading.Thread(target=self.accept, daemon=True).start()
 
     def accept(self):
@@ -931,6 +932,9 @@ class AdPeer:
                     return
                 if tag == 0x60:  # bind: version, name, simple password
                     code = b"\0" if fields[2] in (b"readerpw", b"alicepw") else b"\x31"
+                    if fields[2] == b"readerpw" and self.reader_binds is not None:
+                        code = b"\0" if self.reader_binds > 0 else b"\x33"
+                        self.reader_binds -= 1
                     # the password mustchange: the AD error of a correct password that must change
                     diag = self.MUST_CHANGE if fields[2] == b"mustchange" else b""
                     conn.sendall(ber(0x30, msgid, ber(0x61, ber(0x0A, code), ber(0x04), ber(0x04, diag))))
@@ -2382,7 +2386,8 @@ class LdapCompleteGroupTests:
         """A group search that gets a continuation reference (entries on another server) is a backend error."""
         ldif = (f"\ndn: ou=remote,ou=groups,{BASE}\nobjectClass: referral\nobjectClass: extensibleObject\nou: remote\n"
                 f"ref: ldap://127.0.0.1:9/ou=remote,ou=groups,{BASE}\n")
-        _, d = self.start(ldif=ldif)
+        # no posixGroup search: its memberUid search for alice would get the reference first
+        _, d = self.start(ldif=ldif, LDAP_SKIP_POSIXGROUP="1")
         self.assert_answer(d, "alice", fallback=True)
 
     def test_memberof_of_a_group_that_ldap_user_cannot_see(self):
@@ -2804,6 +2809,27 @@ class LdapMt(LdapCompleteGroupTests, LdapPosixTests, LdapTests, DaemonTestCase):
         answers = self.ask(None, ({"4": "alice", "8": "mustchange", "42": ":chpw:", "49": "AUTH"},), url=peer.url,
                            LDAP_FILTER=None)
         self.assertEqual((answers[0].get("6"), answers[0].get("53")), ("ACK", "1"), answers)
+
+    def test_group_error_answer_without_group_data(self):
+        """An ERROR answer after a failed group search or a failed bind as LDAP_USER: no GIDS of the request, and no
+        group name that the list cannot carry, which would make the answer a FAIL."""
+        def entry(*attributes):
+            return ber(0x64, ber(0x04, b"uid=alice,cn=users," + BASE.encode()),
+                       ber(0x30, *(ber(0x30, ber(0x04, name), ber(0x31, ber(0x04, value))) for name, value in
+                                   ((b"sAMAccountName", b"alice"), (b"uid", b"alice")) + attributes)))
+        for case, attributes, answers, reader_binds in (
+                ("memberUid search busy", (), {b"memberUid": ((), b"\x33")}, None),
+                ("bind as LDAP_USER busy", ((b"tacacsMember", b"two\nlines"),), {}, 2)):
+            with self.subTest(case=case):
+                peer = AdPeer()
+                self.addCleanup(peer.stop)
+                peer.down = False
+                peer.ALICE = entry(*attributes)
+                peer.answers = answers
+                peer.reader_binds = reader_binds
+                (answer,) = self.ask(None, ({"4": "alice", "8": "alicepw", "49": "AUTH", "24": "999"},), url=peer.url,
+                                     LDAP_FILTER=None, LDAP_SKIP_POSIXGROUP="0", LDAP_TACMEMBER="tacacsMember")
+                self.assertEqual((answer.get("6"), answer.get("24"), answer.get("47")), ("ERR", None, None), answer)
 
     def test_refused_password_change_is_final(self):
         """A password change with a wrong old password: NAK and MAVIS_FINAL, so no next module gets the request."""

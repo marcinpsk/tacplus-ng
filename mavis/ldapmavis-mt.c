@@ -1527,13 +1527,17 @@ static void *run_thread(void *arg)
 		if (groups == GROUPS_USER_ERROR)
 		    fprintf(stderr, "user %s: the group list is not complete, the answer fails\n", av_get(ac, AV_A_USER));
 		av_set(ac, AV_A_RESULT, groups == GROUPS_USER_ERROR ? AV_V_RESULT_FAIL : AV_V_RESULT_ERROR);
-		// no group names: a name that the list cannot carry must not change the result to FAIL
-		av_unset(ac, AV_A_TACMEMBER);
-		av_unset(ac, AV_A_MEMBEROF);
 		av_unset(ac, AV_A_PASSWORD_MUSTCHANGE);
 		result = MAVIS_FINAL;
 		read_groups = 0;
 	    }
+	}
+	// an error answer has no groups: a name that the list cannot carry must not change it to FAIL
+	char *answer = av_get(ac, AV_A_RESULT);
+	if (answer && !strcmp(answer, AV_V_RESULT_ERROR)) {
+	    av_unset(ac, AV_A_GIDS);
+	    av_unset(ac, AV_A_TACMEMBER);
+	    av_unset(ac, AV_A_MEMBEROF);
 	}
 	// a group that the list cannot carry: the answer fails before a password change
 	if (av_lists_check(ac) > -1) {
