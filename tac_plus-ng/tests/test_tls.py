@@ -1860,49 +1860,59 @@ class RadiusOverDtlsAnyVersion(RadiusOverDtls):
         with open("/proc/%d/limits" % worker) as f:
             nofile = int(re.search(r"^Max open files\s+(\d+)", f.read(), re.M).group(1))
         table = min(256, nofile // 4)   # DTLS_PENDING_MAX, a quarter of the descriptors
-        hello = self.hello13()
-        socks = []
+        hello, hello_any = self.hello13(), self.hello13("-dtls")     # s_client is slow: before the fill
+        opened, sent = [], {}   # sent: the time of the last ClientHello of each pending handshake
+
+        def keep(age):
+            """Send the ClientHello again on each handshake whose last datagram is age seconds old: it must not end."""
+            for s in sent:
+                if time.monotonic() - sent[s] >= age:
+                    s.send(hello)
+                    sent[s] = time.monotonic()
+
         try:
-            start = time.monotonic()
-            for _ in range(300):    # DTLS_PENDING_MAX is 256
+            # one ClientHello at a time: at "users max" spawnd stops to read the listener, and a burst is lost there
+            for i in range(table):
+                keep(self.PENDING_SECONDS / 2)
                 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                socks.append(s)
+                opened.append(s)
                 s.connect((d.address, d.ports["dtls"]))
                 s.send(hello)
-            deadline = time.monotonic() + 10
-            while sum(1 for s in socks if select.select([s], [], [], 0)[0]) < table and time.monotonic() < deadline:
+                t, deadline = time.monotonic(), time.monotonic() + 10
+                while not select.select([s], [], [], 1)[0]:    # spawnd can be slow: the others must not end meanwhile
+                    self.assertLess(time.monotonic(), deadline, "no HelloRetryRequest for ClientHello %d" % i)
+                    keep(self.PENDING_SECONDS / 2)
+                self.assertHelloRetryRequest(s.recv(65535))
+                sent[s] = t
+            deadline = time.monotonic() + 3     # the last SCM_DONE can come after the HelloRetryRequest
+            while d.users() and time.monotonic() < deadline:
                 time.sleep(0.05)
-            time.sleep(0.5)     # a reply above the limit would come now
-            answered = [s for s in socks if select.select([s], [], [], 0)[0]]
-            elapsed = time.monotonic() - start
-            if elapsed < self.PENDING_SECONDS:
-                self.assertEqual(len(answered), table, "HelloRetryRequests after %.1f s" % elapsed)
-            else:   # a slow worker: a handshake that ended gave its place to a later ClientHello
-                self.assertGreaterEqual(len(answered), table, "HelloRetryRequests after %.1f s" % elapsed)
-            for s in answered:  # the probes below come within DTLS_PENDING_SECONDS of the last datagram of each handshake
-                s.recv(65535)
-                s.send(hello)
-            self.assertLessEqual(d.users(), 0, "users of spawnd")
+                keep(self.PENDING_SECONDS / 2)
+            self.assertEqual(d.users(), 0, "users of spawnd")
+            keep(0)
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
                 s.connect((d.address, d.ports["dtls"]))
-                s.send(self.hello13("-dtls"))
+                s.send(hello_any)
                 self.assertEqual(select.select([s], [], [], 2)[0], [s], "no reply to DTLS 1.2 and 1.3")
                 self.assertEqual(s.recv(65535)[13], 3, "no HelloVerifyRequest")
+            keep(0)
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
                 s.connect((d.address, d.ports["dtls"]))
                 s.send(hello)
                 self.assertEqual(select.select([s], [], [], 1)[0], [], "a reply to DTLS 1.3 only")
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
                 s.connect((d.address, d.ports["dtls13"]))
-                s.send(self.hello13("-dtls"))
+                s.send(hello_any)
                 self.assertEqual(select.select([s], [], [], 1)[0], [], "a DTLS 1.2 cookie from a listener of DTLS 1.3 only")
+            keep(0)
             self.assertTrue(self.connect(daemon=d).pap("alice", "alicepw").ok)
+            keep(0)
             sock = tls.DtlsSocket((d.address, d.ports["dtls"]), self.ca.cert, self.certs["certnas"], timeout=10.0,
-                                  version="-dtls")
+                                  version="-dtls1_2")
             r = self.radius("radius/dtls", daemon=d, listener="dtls", sock=sock, timeout=10.0).access_request("alice", "alicepw")
             self.assertEqual(r.code_name, "Access-Accept", r)
         finally:
-            for s in socks:
+            for s in opened:
                 s.close()
 
     def test_radius11_over_dtls13_after_the_cookie(self):
