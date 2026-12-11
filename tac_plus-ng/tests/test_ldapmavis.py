@@ -2224,15 +2224,21 @@ memberUid: pat
             self.assertEqual(c.pap("rescue", "rescuepw").status_name, "PASS" if fallback else "FAIL")
 
     def test_posix_member_uid_search_errors(self):
-        """nora is in memberUid of two groups: a size limit of 1 gives FAIL; a missing base and a continuation
-        reference (a referral object) give a backend error."""
-        ldif = person("nora") + "".join(f"\ndn: cn={name},ou=groups,{BASE}\nobjectClass: posixGroup\ncn: {name}\n"
-                                        f"gidNumber: {gid}\nmemberUid: nora\n" for name, gid in (("ops", 1010), ("people", 1011)))
+        """nora is in memberUid of two groups: a size limit of 1 gives FAIL; a missing base, a continuation reference
+        (a referral object) and a reference with a size limit give a backend error. No groupOfNames search: it would
+        get the reference too."""
+        groups = "".join(f"\ndn: cn={name},ou=groups,{BASE}\nobjectClass: posixGroup\ncn: {name}\n"
+                         f"gidNumber: {gid}\nmemberUid: nora\n" for name, gid in (("ops", 1010), ("people", 1011)))
+        ldif = person("nora") + groups
         referral = (f"\ndn: ou=remote,ou=groups,{BASE}\nobjectClass: referral\nobjectClass: extensibleObject\nou: remote\n"
                     f"ref: ldap://127.0.0.1:9/ou=remote,ou=groups,{BASE}\n")
+        skip = {"LDAP_SKIP_GROUPOFNAMES": "1"}
+        # the referral before the groups: slapd sends the reference, then stops at the size limit
         for case, args, env, fallback in (("size limit", {"sizelimit": 1}, {}, False),
                                           ("missing base", {}, {"LDAP_BASE_POSIXGROUP": f"ou=nothing,{BASE}"}, True),
-                                          ("reference", {"ldif": ldif + referral}, {}, True)):
+                                          ("reference", {"ldif": ldif + referral}, skip, True),
+                                          ("reference and size limit",
+                                           {"ldif": person("nora") + referral + groups, "sizelimit": 1}, skip, True)):
             with self.subTest(case=case):
                 _, d = self.start(**{"ldif": ldif, **args}, **env)
                 self.assert_answer(d, "nora", fallback)
@@ -3191,7 +3197,24 @@ class LdapPerl(LdapCompleteGroupTests, LdapPosixTests, LdapTests, DaemonTestCase
             self.assertIn("netadmins", answer.get("47", ""), answer)
         self.assertEqual({dn for dn, _ in slapd.binds()}, {READER})
 
+    def test_authorize_only_reads_the_posix_groups_without_a_password_check(self):
+        """FLAG_AUTHORIZE_ONLY: a login with a wrong password gets the posixGroup groups, and no bind as the user."""
+        ldif = person("lee", "objectClass: posixAccount\nuidNumber: 2001\ngidNumber: 1003\nhomeDirectory: /home/lee\n")
+        ldif += "".join(f"\ndn: cn={name},ou=groups,{BASE}\nobjectClass: posixGroup\ncn: {name}\ngidNumber: {gid}\n{more}"
+                        for name, gid, more in (("ops", 1003, ""), ("people", 1004, "memberUid: lee\n")))
+        slapd = self.slapd(ldif)
+        (answer,) = self.ask(slapd, ({"4": "lee", "8": "wrong", "49": "AUTH"},), FLAG_AUTHORIZE_ONLY="1")
+        self.assertEqual(answer.get("6"), "NFD", answer)
+        self.assertEqual((answer.get("47"), answer.get("24")), ('"ops","people"', "1003,1004"), answer)
+        self.assertEqual({dn for dn, _ in slapd.binds()}, {READER})
 
+    CONFIG = None
+    LITERAL_STAR_USER = "FAIL"      # the Perl back-end refuses a user name with "*" before the search
+    NO_CHECK = (("TLS_OPTIONS", "verify => 'none'"),)
+    # StartTLS is mandatory by default; None keeps the LDAP_SKIP_STARTTLS=1 of start() away
+    STARTTLS: ClassVar = {"LDAP_SKIP_STARTTLS": None}
+
+    @staticmethod
     def TRUST(cafile):
         return {"TLS_OPTIONS": f"cafile => {perl_string(cafile)}"}
 
