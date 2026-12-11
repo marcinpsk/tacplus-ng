@@ -954,6 +954,8 @@ class AdPeer:
                                          ((entry,) if entry else (), b"\0"))
                     conn.sendall(b"".join(ber(0x30, msgid, e) for e in entries) +
                                  ber(0x30, msgid, ber(0x65, ber(0x0A, code), ber(0x04), ber(0x04))))
+                elif tag == 0x66:  # modify: the AD password change
+                    conn.sendall(ber(0x30, msgid, ber(0x67, StartTlsPeer.SUCCESS)))
                 elif tag == 0x77:  # extended: StartTLS, refused as by a DC without a certificate (unavailable)
                     conn.sendall(ber(0x30, msgid, ber(0x78, ber(0x0A, b"\x34"), ber(0x04),
                                                       ber(0x04, b"Error initializing SSL/TLS"))))
@@ -2838,6 +2840,19 @@ class LdapMt(LdapCompleteGroupTests, LdapPosixTests, LdapTests, DaemonTestCase):
                                      LDAP_TACMEMBER="tacacsMember")
                 self.assertEqual((answer.get("6"), answer.get("24"), answer.get("47"), answer.get("1")),
                                  (result, gids, None, kept), answer)
+
+    def test_ad_password_change_keeps_the_groups_with_a_result_in_the_request(self):
+        """AD: a password change after "must change" with RESULT ERR in the request (from a module before): the groups
+        stay in the answer. Only an error of this back-end removes them."""
+        peer = AdPeer()
+        self.addCleanup(peer.stop)
+        peer.down = False
+        peer.ALICE = ber(0x64, ber(0x04, b"cn=alice,cn=users," + BASE.encode()),
+                         ber(0x30, *(ber(0x30, ber(0x04, name), ber(0x31, ber(0x04, value)))
+                                     for name, value in ((b"sAMAccountName", b"alice"), (b"tacacsMember", b"ops")))))
+        request = {"4": "alice", "8": "mustchange", "50": "Newpass1", "42": ":chpw:", "49": "CHPW", "6": "ERR"}
+        (answer,) = self.ask(None, (request,), url=peer.url, LDAP_FILTER=None, LDAP_TACMEMBER="tacacsMember")
+        self.assertEqual((answer.get("6"), answer.get("47")), ("ACK", '"ops"'), answer)
 
     def test_refused_password_change_is_final(self):
         """A password change with a wrong old password: NAK and MAVIS_FINAL, so no next module gets the request."""

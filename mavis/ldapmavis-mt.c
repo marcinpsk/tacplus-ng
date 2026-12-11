@@ -1496,6 +1496,7 @@ static void *run_thread(void *arg)
 	int walk = posix || (memberof && (ldap_group_depth == -2 || ldap_group_depth > 1))
 	    || (ldap_skip_groupofnames != 1 && (ldap_group_depth == -2 || ldap_group_depth > 0));
 	int search_rc = LDAP_SUCCESS;	// not rc: that one holds the result of the user bind
+	int backend_error = 0;	// of the bind or a group search below, not a RESULT of the request
 	if (read_groups && is_chpw && as_user && walk)
 	    search_rc = LDAP_init(&search, &capabilities);
 	else if (read_groups && is_auth && !(is_chpw && as_user) && (walk || is_chpw))	// the AD change after "must change" too
@@ -1505,6 +1506,7 @@ static void *run_thread(void *arg)
 	    av_set(ac, AV_A_RESULT, AV_V_RESULT_ERROR);
 	    result = MAVIS_FINAL;
 	    read_groups = 0;
+	    backend_error = 1;
 	}
 	if (read_groups) {
 	    if (ldap_skip_posixgroup != 1 && !uid && uids && *uids)
@@ -1531,11 +1533,11 @@ static void *run_thread(void *arg)
 		av_unset(ac, AV_A_PASSWORD_MUSTCHANGE);
 		result = MAVIS_FINAL;
 		read_groups = 0;
+		backend_error = groups != GROUPS_USER_ERROR;
 	    }
 	}
 	// an error answer has no groups: a name that the list cannot carry must not change it to FAIL
-	char *answer = av_get(ac, AV_A_RESULT);
-	if (answer && !strcmp(answer, AV_V_RESULT_ERROR)) {
+	if (backend_error) {
 	    av_unset(ac, AV_A_GIDS);
 	    av_unset(ac, AV_A_TACMEMBER);
 	    av_unset(ac, AV_A_MEMBEROF);
