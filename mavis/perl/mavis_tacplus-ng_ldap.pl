@@ -428,7 +428,127 @@ sub printable($)
 	return $p;
 }
 
-my %gidHash; # cache gidNumber-to-cn mapping
+# The universal string types of BER that pyasn1 decodes for the Python back-end: [bytes per code unit, highest code point]
+my %BER_STRING = (
+	(map { $_ => [1, 0x7f] } 0x12, 0x13, 0x16, 0x17, 0x18, 0x1a),	# Numeric, Printable, IA5, Visible String, UTCTime, GeneralizedTime: ASCII
+	(map { $_ => [1, 0xff] } 0x07, 0x14, 0x15, 0x19, 0x1b),	# ObjectDescriptor, Teletex, Videotex, Graphic, General String: ISO 8859-1
+	0x1e => [2, 0x10ffff],	# BMPString: UTF-16BE
+	0x1c => [4, 0x10ffff],	# UniversalString: UTF-32BE
+);
+
+# One BER element of a character string type (RFC 4514 hexstring, the bytes) as UTF-8, as ldapmavis-mt reads it with
+# liblber. undef: not valid BER, another type, or more bytes after the element.
+sub ber_string($) {
+	my ($ber) = @_;
+	return undef if length($ber) < 2;
+	my ($tag, $len) = unpack('CC', $ber);
+	my $offset = 2;
+	if ($len & 0x80) {
+		my $n = $len & 0x7f;
+		# as ldapmavis-mt: no indefinite length, a length field of at most 4 bytes
+		return undef if $n == 0 || $n > 4 || $n > length($ber) - 2;
+		$len = 0;
+		foreach my $byte (unpack("x2 C$n", $ber)) {
+			$len = $len * 256 + $byte;
+			return undef if $len > length($ber);
+		}
+		$offset += $n;
+	}
+	return undef unless $len == length($ber) - $offset;
+	my $value = substr($ber, $offset);
+	if ($tag == 0x0c) {
+		# UTF8String: UTF-8 of RFC 3629 (no overlong form, no surrogate, nothing above U+10FFFF)
+		return $value =~ /\A(?:[\x00-\x7f]|[\xc2-\xdf][\x80-\xbf]|\xe0[\xa0-\xbf][\x80-\xbf]|[\xe1-\xec\xee\xef][\x80-\xbf]{2}|\xed[\x80-\x9f][\x80-\xbf]|\xf0[\x90-\xbf][\x80-\xbf]{2}|[\xf1-\xf3][\x80-\xbf]{3}|\xf4[\x80-\x8f][\x80-\xbf]{2})*\z/
+			? $value : undef;
+	}
+	my $type = $BER_STRING{$tag} or return undef;
+	my ($width, $max) = @$type;
+	return undef if length($value) % $width;
+	my @units = unpack({1 => 'C*', 2 => 'n*', 4 => 'N*'}->{$width}, $value);
+	my @c;
+	while (@units) {
+		my $c = shift @units;
+		if ($width == 2 && $c >= 0xd800 && $c <= 0xdbff && @units && $units[0] >= 0xdc00 && $units[0] <= 0xdfff) {
+			$c = 0x10000 + (($c - 0xd800) << 10) + (shift(@units) - 0xdc00);
+		}
+		return undef if $c > $max || ($c >= 0xd800 && $c <= 0xdfff);
+		push @c, $c;
+	}
+	my $s = join('', map { chr } @c);
+	utf8::encode($s);
+	return $s;
+}
+
+# The memberUid value of the login: the uid value that equals the user name of the request (ignoring case), else the uid
+# of the RDN. undef: none fits. No other fallback: an ACL can hide uid values from LDAP_USER, so the only visible value
+# can be the name of another user. The user name of the request is no
+# fallback: the login filter can match another attribute, and the name can be the uid of another entry.
+sub login_uid($$$) {
+	my ($uids, $user, $dn) = @_;
+	return undef unless @$uids;
+	foreach my $u (@$uids) {
+		return $u if lc($u) eq lc($user);
+	}
+	# the uid value in the RDN (also in a multi-valued RDN): the attribute type uid, userid or its OID, the value without
+	# the escapes of RFC 4514, or as BER for an unescaped leading "#"
+	my ($rdn) = $dn =~ /^((?:\\.|[^\\,])*)/s;
+	while ($rdn =~ /\G((?:\\.|[^\\+])*)(\+|\z)/gcs) {
+		my ($ava, $separator) = ($1, $2);
+		if ($ava =~ /^(?:uid|userid|0\.9\.2342\.19200300\.100\.1\.1)=(.*)\z/is) {
+			my $value = $1;
+			if ($value =~ /^#/) {
+				return undef unless $value =~ /^#((?:[0-9A-Fa-f]{2})+)\z/;
+				$value = ber_string(pack('H*', $1));
+				return undef unless defined $value;
+			} else {
+				$value =~ s/\\([0-9A-Fa-f]{2}|.)/length($1) == 2 ? chr(hex($1)) : $1/ges;
+			}
+			# uid is caseIgnoreMatch (RFC 4519)
+			foreach my $u (@$uids) {
+				return $u if lc($u) eq lc($value);
+			}
+			last;
+		}
+		last if $separator eq '';
+	}
+	return undef;
+}
+
+# The names (each cn) of the posixGroup entries of the user, also without a gidNumber: memberUid makes a user a member
+# of a posixGroup. GIDS: the primary gid, then the gidNumber of each memberUid group.
+# $uid: the memberUid value (see login_uid()), undef for no memberUid search
+sub read_posixgroups($$) {
+	my ($entry, $uid) = @_;
+	my (@names, @G);
+	my $gidNumber = $entry->get_value('gidNumber');
+	if (defined $gidNumber) {
+		@G = ($gidNumber);
+		# no cache: a later change of the posixGroup entries counts at once, as in ldapmavis-mt
+		debug_timer_start("ldap gidNumber");
+		my $mesg = $ldap->search(base => $LDAP_BASE_POSIXGROUP, scope => $LDAP_SCOPE_POSIXGROUP, attrs => ['cn'],
+			filter => sprintf('(&(objectclass=posixGroup)(gidNumber=%s))', escape_filter_value($gidNumber)));
+		debug_timer_stop;
+		check_group_search($mesg, 0);
+		# each posixGroup with the primary gid, with each name
+		push @names, map { $_->get_value('cn') } $mesg->entries;
+	}
+
+	# memberUid holds the uid of the entry (caseExactIA5Match), not the user name of the request
+	if (defined $uid) {
+		debug_timer_start("ldap memberUid");
+		my $mesg = $ldap->search(base => $LDAP_BASE_POSIXGROUP, scope => $LDAP_SCOPE_POSIXGROUP, attrs => ['cn', 'gidNumber'],
+			filter => sprintf('(&(objectclass=posixGroup)(memberUid=%s))', escape_filter_value($uid)));
+		debug_timer_stop;
+		check_group_search($mesg, 0);
+		foreach my $group ($mesg->entries) {
+			push @names, $group->get_value('cn');
+			push @G, $group->get_value('gidNumber');
+		}
+	}
+	# GIDS comes from this lookup only, as in ldapmavis-mt
+	$V[AV_A_GIDS] = @G ? join(',', @G) : undef;
+	return @names;
+}
 
 while ($in = <>) {
 	my ($a, $result);
@@ -560,7 +680,7 @@ retry_once:
 	debug_timer_start("ldap search");
 	$mesg = $ldap->search(base => $LDAP_BASE, filter => sprintf($LDAP_FILTER, escape_filter_value($V[AV_A_USER])), scope => $LDAP_SCOPE,
 		attrs => ['shadowExpire','memberOf','dn', 'uidNumber', 'gidNumber', 'loginShell', 'homeDirectory', 'sshPublicKey',
-			  'krbPasswordExpiration', $LDAP_TACMEMBER]);
+			  'krbPasswordExpiration', 'uid', $LDAP_TACMEMBER]);
 	debug_timer_stop;
 	if ($mesg->count() == 1) {
 		my $entry = $mesg->entry(0);
@@ -576,9 +696,17 @@ retry_once:
 		my $read_groups = sub {
 			my $rebind = $_[0];
 			my $groups = [ ];
-			# no bind without a group search: memberOf values below the depth limit, or the groupOfNames walk
+			# no bind without a group search: the posixGroup lookup, memberOf values below the depth limit, or the
+			# groupOfNames walk
+			my $lookup = !defined $LDAP_SKIP_POSIXGROUP || $LDAP_SKIP_POSIXGROUP ne "1";
+			# only the uid of the login: another uid value of the entry can be the name of another user
+			my @uids = $entry->get_value('uid');
+			my $uid = $lookup ? login_uid(\@uids, $V[AV_A_USER], $entry->dn) : undef;
+			print STDERR "user $V[AV_A_USER]: no uid value of the entry is the login or the uid of the RDN: no memberUid search\n"
+				if $lookup && !defined $uid && @uids;
+			my $posix = $lookup && (defined $entry->get_value('gidNumber') || defined $uid);
 			my $depth = $LDAP_NESTED_GROUP_DEPTH;
-			$rebind = 0 unless ($#{$memberof} > -1 && (!defined $depth || $depth > 1))
+			$rebind = 0 unless $posix || ($#{$memberof} > -1 && (!defined $depth || $depth > 1))
 				|| ($#{$memberof} < 0 && (!defined $LDAP_SKIP_GROUPOFNAMES || $LDAP_SKIP_GROUPOFNAMES ne "1")
 				    && (!defined $depth || $depth > 0));
 			if ($rebind) {
@@ -588,6 +716,8 @@ retry_once:
 					goto fatal;
 				}
 			}
+			# also without a search: GIDS comes from this lookup only
+			push @M, read_posixgroups($entry, $uid) if $lookup;
 			if ($#{$memberof} > -1) {
 				debug_timer_start("ldap expand memberOf");
 				$groups = expand_memberof($memberof);
@@ -635,30 +765,7 @@ retry_once:
 			}
 		}
 
-		my $gidNumber = $entry->get_value('gidNumber');
-		$V[AV_A_GID] = $gidNumber if defined $gidNumber;
-		if (defined $gidNumber && (!defined $LDAP_SKIP_POSIXGROUP || $LDAP_SKIP_POSIXGROUP ne "1")) {
-			my @G = ($gidNumber);
-			unless (exists $gidHash{$gidNumber}) {
-				debug_timer_start("ldap gidNumber");
-				$mesg = $ldap->search(base => $LDAP_BASE_POSIXGROUP, scope => $LDAP_SCOPE_POSIXGROUP, attrs => ['cn'],
-					filter => sprintf('(&(objectclass=posixGroup)(gidNumber=%s))', escape_filter_value($gidNumber)));
-				# each name of the group
-				$gidHash{$gidNumber} = [ $mesg->entry(0)->get_value('cn') ] if !$mesg->code && $mesg->count() == 1;
-				debug_timer_stop;
-			}
-			push @M, @{$gidHash{$gidNumber}} if exists $gidHash{$gidNumber};
-
-			debug_timer_start("ldap gidNumber");
-			$mesg = $ldap->search(base => $LDAP_BASE_POSIXGROUP, scope => $LDAP_SCOPE_POSIXGROUP, attrs => ['cn', 'gidNumber'],
-				filter => sprintf('(&(objectclass=posixGroup)(memberUid=%s))', escape_filter_value($V[AV_A_USER])));
-			debug_timer_stop;
-			for (my $i = 0; $i < $mesg->count(); $i++) {
-				push @M, $mesg->entry($i)->get_value('cn');
-				push @G, $mesg->entry($i)->get_value('gidNumber');
-			}
-			$V[AV_A_GIDS] = join(',', @G);
-		}
+		$V[AV_A_GID] = $val if defined($val = $entry->get_value('gidNumber'));
 
 		# Keep the LDAP attributes for the next module. Only INFO ends here.
 		if ($flag_authorize_only && $V[AV_A_TACTYPE] ne AV_V_TACTYPE_INFO) {
