@@ -873,7 +873,8 @@ class AdPeer:
     While down is set, the peer closes each new connection at once. The user search finds alice only with a
     sAMAccountName filter; the bind takes the passwords readerpw and alicepw. The peer refuses StartTLS;
     offer: the root DSE lists StartTLS. ops lists the tag of each request.
-    filters: the filter (BER) of each search.
+    filters: the filter (BER) of each search. answers: for a search whose filter contains a key, the entries and the
+    result code of the value.
     """
 
     CAPABILITIES = ber(0x30, ber(0x04, b"supportedCapabilities"), ber(0x31, ber(0x04, b"1.2.840.113556.1.4.800")))
@@ -889,6 +890,7 @@ class AdPeer:
         self.offer = offer
         self.ops = []
         self.filters = []
+        self.answers = {}
         threading.Thread(target=self.accept, daemon=True).start()
 
     def accept(self):
@@ -944,8 +946,10 @@ class AdPeer:
                         found.append(self.OFFER)
                     root_dse = ber(0x64, ber(0x04), ber(0x30, *found))
                     entry = root_dse if not fields[0] else self.ALICE if b"sAMAccountName" in fields[6] else b""
-                    conn.sendall((ber(0x30, msgid, entry) if entry else b"") +
-                                 ber(0x30, msgid, ber(0x65, StartTlsPeer.SUCCESS)))
+                    entries, code = next((a for key, a in self.answers.items() if key in fields[6]),
+                                         ((entry,) if entry else (), b"\0"))
+                    conn.sendall(b"".join(ber(0x30, msgid, e) for e in entries) +
+                                 ber(0x30, msgid, ber(0x65, ber(0x0A, code), ber(0x04), ber(0x04))))
                 elif tag == 0x77:  # extended: StartTLS, refused as by a DC without a certificate (unavailable)
                     conn.sendall(ber(0x30, msgid, ber(0x78, ber(0x0A, b"\x34"), ber(0x04),
                                                       ber(0x04, b"Error initializing SSL/TLS"))))
@@ -2233,6 +2237,45 @@ memberUid: pat
                 _, d = self.start(**{"ldif": ldif, **args}, **env)
                 self.assert_answer(d, "nora", fallback)
 
+    def test_posix_member_uid_search_error_after_a_group_the_list_cannot_carry(self):
+        """The primary group of alice has a cn that the list cannot carry, then the memberUid search fails (busy): a
+        backend error. The names of the first search do not make the answer a FAIL."""
+        peer = AdPeer()
+        self.addCleanup(peer.stop)
+        peer.down = False
+        peer.ALICE = ber(0x64, ber(0x04, b"uid=alice,cn=users," + BASE.encode()),
+                         ber(0x30, *(ber(0x30, ber(0x04, name), ber(0x31, ber(0x04, value)))
+                                     for name, value in ((b"sAMAccountName", b"alice"), (b"uid", b"alice"),
+                                                         (b"gidNumber", b"1000")))))
+        group = ber(0x64, ber(0x04, b"cn=lines,cn=users," + BASE.encode()),
+                    ber(0x30, ber(0x30, ber(0x04, b"cn"), ber(0x31, ber(0x04, b"two\nlines")))))
+        peer.answers = {b"gidNumber": ((group,), b"\0"), b"memberUid": ((), b"\x33")}
+        env = {"LDAP_USER": READER, "LDAP_PASSWD": "readerpw", "LDAP_SKIP_STARTTLS": "1", "LDAP_SKIP_POSIXGROUP": "0",
+               "LDAP_SKIP_GROUPOFNAMES": "1"}
+        module = self.module(peer.url, setenv(env)).replace("(uid=%s)", "(sAMAccountName=%s)")
+        d = self.start_daemon(POLICY.substitute(module=module, staff=STAFF, base=BASE, last=WIDE - 1))
+        self.assert_answer(d, "alice", fallback=True)
+        self.assertTrue(any(b"memberUid" in f for f in peer.filters), peer.filters)
+
+    def test_posix_no_bind_without_a_posixgroup_search(self):
+        """pat (found by cn) has no gidNumber, and his only uid p123 is not the login and not in the RDN: no
+        posixGroup search, and with no other group search no bind as LDAP_USER after the bind of pat."""
+        ldif = (f"\ndn: cn=pat,ou=people,{BASE}\nobjectClass: inetOrgPerson\ncn: pat\nsn: pat\nuid: p123\n"
+                "userPassword: patpw\n")
+        slapd = self.slapd(ldif)
+        env = {"LDAP_USER": READER, "LDAP_PASSWD": "readerpw", "LDAP_SKIP_STARTTLS": "1",  # slapd without TLS
+               "LDAP_SKIP_GROUPOFNAMES": "1"}
+        module = self.module(slapd.url, setenv(env)).replace("(uid=%s)", "(cn=%s)")
+        d = self.start_daemon(POLICY.substitute(module=module, staff=STAFF, base=BASE, last=WIDE - 1))
+        pat = f"cn=pat,ou=people,{BASE}".lower()
+        for case, password, data in (("login", "patpw", ()), ("password change", "", ["patpw", "newpw", "newpw"])):
+            with self.subTest(case=case):
+                with d.connect() as c:
+                    self.assertEqual(c.ascii_login("pat", password, data=data).statuses[-1], "PASS")
+                binds = [dn.lower() for dn, _ in slapd.binds()]
+                last = len(binds) - 1 - binds[::-1].index(pat)
+                self.assertNotIn(READER.lower(), binds[last:], binds)
+
     def test_posix_primary_group_of_a_truncated_search(self):
         """lee: two groups ops have the primary gid 1003, slapd returns one with sizeLimitExceeded: FAIL.
 
@@ -3148,13 +3191,7 @@ class LdapPerl(LdapCompleteGroupTests, LdapPosixTests, LdapTests, DaemonTestCase
             self.assertIn("netadmins", answer.get("47", ""), answer)
         self.assertEqual({dn for dn, _ in slapd.binds()}, {READER})
 
-    CONFIG = None
-    LITERAL_STAR_USER = "FAIL"      # the Perl back-end refuses a user name with "*" before the search
-    NO_CHECK = (("TLS_OPTIONS", "verify => 'none'"),)
-    # StartTLS is mandatory by default; None keeps the LDAP_SKIP_STARTTLS=1 of start() away
-    STARTTLS: ClassVar = {"LDAP_SKIP_STARTTLS": None}
 
-    @staticmethod
     def TRUST(cafile):
         return {"TLS_OPTIONS": f"cafile => {perl_string(cafile)}"}
 

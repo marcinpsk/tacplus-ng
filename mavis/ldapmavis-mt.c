@@ -1206,17 +1206,11 @@ static int login_uid(struct berval **uids, char *username, char *dn, char **valu
     return -1;
 }
 
-static int add_posixgroups(LDAP *ldap, av_ctx *ac, char *gid, struct berval **uids, char *username, char *dn)
+// uid: the memberUid value (see login_uid()), NULL for no memberUid search
+static int add_posixgroups(LDAP *ldap, av_ctx *ac, char *gid, char *uid, size_t uid_len)
 {
-    // only the uid of the login: another uid value of the entry can be the name of another user
-    char *uid = NULL;
-    size_t uid_len = 0;
     char *filter_uid = NULL;
-    if (login_uid(uids, username, dn, &uid, &uid_len)) {
-	if (uids && *uids)
-	    fprintf(stderr, "user %s: no uid value of the entry is the login or the uid of the RDN: no memberUid search\n",
-		    username);
-    } else {
+    if (uid) {
 	// on the heap: a uid value can be long
 	filter_uid = Xcalloc(1, sizeof("(&(objectclass=posixGroup))") + 3 * uid_len + 13);
 	strcpy(add_memberuid(stpcpy(filter_uid, "(&(objectclass=posixGroup)"), uid, uid_len), ")");
@@ -1244,22 +1238,29 @@ static int add_posixgroups(LDAP *ldap, av_ctx *ac, char *gid, struct berval **ui
 	    return GROUPS_SERVER_ERROR;
 	}
     }
+    free(filter_uid);
+
+    // both results before the first name: a name that the list cannot carry must not hide a search error
+    LDAPMessage *res[2] = { NULL, NULL };
+    int groups = GROUPS_COMPLETE;
+    for (int i = 0; i < 2 && groups == GROUPS_COMPLETE; i++)
+	if (filter[i])
+	    // noSuchObject: LDAP_BASE_POSIXGROUP does not exist
+	    groups = group_search_result(ldap, msgid[i], &res[i], GROUPS_SERVER_ERROR);
+
+    if (groups != GROUPS_COMPLETE) {
+	for (int i = 0; i < 2; i++)
+	    if (res[i])
+		ldap_msgfree(res[i]);
+	return groups;
+    }
 
     // GIDS comes from this lookup only, as in the Perl back-end
     av_set(ac, AV_A_GIDS, gid);
     for (int i = 0; i < 2; i++) {
-	if (!filter[i])
+	if (!res[i])
 	    continue;
-	LDAPMessage *res = NULL;
-	// noSuchObject: LDAP_BASE_POSIXGROUP does not exist
-	int groups = group_search_result(ldap, msgid[i], &res, GROUPS_SERVER_ERROR);
-	if (groups != GROUPS_COMPLETE) {
-	    if (res)
-		ldap_msgfree(res);
-	    free(filter_uid);
-	    return groups;
-	}
-	for (LDAPMessage * entry = ldap_first_entry(ldap, res); entry; entry = ldap_next_entry(ldap, entry)) {
+	for (LDAPMessage * entry = ldap_first_entry(ldap, res[i]); entry; entry = ldap_next_entry(ldap, entry)) {
 	    struct berval **cn = ldap_get_values_len(ldap, entry, "cn");
 	    // each name of the group
 	    for (int j = 0; cn && cn[j]; j++)
@@ -1272,9 +1273,8 @@ static int add_posixgroups(LDAP *ldap, av_ctx *ac, char *gid, struct berval **ui
 		ldap_value_free_len(g);
 	    }
 	}
-	ldap_msgfree(res);
+	ldap_msgfree(res[i]);
     }
-    free(filter_uid);
     return GROUPS_COMPLETE;
 }
 
@@ -1486,7 +1486,12 @@ static void *run_thread(void *arg)
 	LDAP *search = ldap;
 	// a group search runs only for the posixGroup lookup, memberOf values below the depth limit, or the groupOfNames walk
 	// (the posixGroup lookup also without a gidNumber: memberUid makes a user a member of a posixGroup)
-	int posix = ldap_skip_posixgroup != 1 && (gid || uids);
+	// only the uid of the login: another uid value of the entry can be the name of another user
+	char *uid = NULL;
+	size_t uid_len = 0;
+	if (ldap_skip_posixgroup != 1)
+	    login_uid(uids, username, dn, &uid, &uid_len);	// uid stays NULL if none fits
+	int posix = ldap_skip_posixgroup != 1 && (gid || uid);
 	int walk = posix || (memberof && (ldap_group_depth == -2 || ldap_group_depth > 1))
 	    || (ldap_skip_groupofnames != 1 && (ldap_group_depth == -2 || ldap_group_depth > 0));
 	int search_rc = LDAP_SUCCESS;	// not rc: that one holds the result of the user bind
@@ -1501,7 +1506,10 @@ static void *run_thread(void *arg)
 	    read_groups = 0;
 	}
 	if (read_groups) {
-	    int groups = posix ? add_posixgroups(search, ac, gid, uids, username, dn) : GROUPS_COMPLETE;
+	    if (ldap_skip_posixgroup != 1 && !uid && uids && *uids)
+		fprintf(stderr, "user %s: no uid value of the entry is the login or the uid of the RDN: no memberUid search\n",
+			username);
+	    int groups = posix ? add_posixgroups(search, ac, gid, uid, uid_len) : GROUPS_COMPLETE;
 	    if (groups == GROUPS_COMPLETE && memberof)
 		groups = dnhash_add_entry(search, hash, memberof, ldap_group_depth);
 	    if (groups == GROUPS_COMPLETE && ldap_skip_groupofnames != 1)

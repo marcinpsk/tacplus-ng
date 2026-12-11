@@ -516,8 +516,9 @@ sub login_uid($$$) {
 
 # The names (each cn) of the posixGroup entries of the user, also without a gidNumber: memberUid makes a user a member
 # of a posixGroup. GIDS: the primary gid, then the gidNumber of each memberUid group.
-sub read_posixgroups($) {
-	my $entry = $_[0];
+# $uid: the memberUid value (see login_uid()), undef for no memberUid search
+sub read_posixgroups($$) {
+	my ($entry, $uid) = @_;
 	my (@names, @G);
 	my $gidNumber = $entry->get_value('gidNumber');
 	if (defined $gidNumber) {
@@ -533,9 +534,6 @@ sub read_posixgroups($) {
 	}
 
 	# memberUid holds the uid of the entry (caseExactIA5Match), not the user name of the request
-	# only the uid of the login: another uid value of the entry can be the name of another user
-	my @uids = $entry->get_value('uid');
-	my $uid = login_uid(\@uids, $V[AV_A_USER], $entry->dn);
 	if (defined $uid) {
 		debug_timer_start("ldap memberUid");
 		my $mesg = $ldap->search(base => $LDAP_BASE_POSIXGROUP, scope => $LDAP_SCOPE_POSIXGROUP, attrs => ['cn', 'gidNumber'],
@@ -546,8 +544,6 @@ sub read_posixgroups($) {
 			push @names, $group->get_value('cn');
 			push @G, $group->get_value('gidNumber');
 		}
-	} elsif (@uids) {
-		print STDERR "user $V[AV_A_USER]: no uid value of the entry is the login or the uid of the RDN: no memberUid search\n";
 	}
 	# GIDS comes from this lookup only, as in ldapmavis-mt
 	$V[AV_A_GIDS] = @G ? join(',', @G) : undef;
@@ -702,8 +698,13 @@ retry_once:
 			my $groups = [ ];
 			# no bind without a group search: the posixGroup lookup, memberOf values below the depth limit, or the
 			# groupOfNames walk
-			my $posix = (!defined $LDAP_SKIP_POSIXGROUP || $LDAP_SKIP_POSIXGROUP ne "1")
-				&& (defined $entry->get_value('gidNumber') || defined $entry->get_value('uid'));
+			my $posix = !defined $LDAP_SKIP_POSIXGROUP || $LDAP_SKIP_POSIXGROUP ne "1";
+			# only the uid of the login: another uid value of the entry can be the name of another user
+			my @uids = $entry->get_value('uid');
+			my $uid = $posix ? login_uid(\@uids, $V[AV_A_USER], $entry->dn) : undef;
+			print STDERR "user $V[AV_A_USER]: no uid value of the entry is the login or the uid of the RDN: no memberUid search\n"
+				if $posix && !defined $uid && @uids;
+			$posix &&= defined $entry->get_value('gidNumber') || defined $uid;
 			my $depth = $LDAP_NESTED_GROUP_DEPTH;
 			$rebind = 0 unless $posix || ($#{$memberof} > -1 && (!defined $depth || $depth > 1))
 				|| ($#{$memberof} < 0 && (!defined $LDAP_SKIP_GROUPOFNAMES || $LDAP_SKIP_GROUPOFNAMES ne "1")
@@ -715,7 +716,7 @@ retry_once:
 					goto fatal;
 				}
 			}
-			push @M, read_posixgroups($entry) if $posix;
+			push @M, read_posixgroups($entry, $uid) if $posix;
 			if ($#{$memberof} > -1) {
 				debug_timer_start("ldap expand memberOf");
 				$groups = expand_memberof($memberof);
