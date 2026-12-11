@@ -1206,7 +1206,7 @@ static int login_uid(struct berval **uids, char *username, char *dn, char **valu
     return -1;
 }
 
-// uid: the memberUid value (see login_uid()), NULL for no memberUid search
+// uid: the memberUid value (see login_uid()), NULL for no memberUid search; no gid and no uid: GIDS unset, no search
 static int add_posixgroups(LDAP *ldap, av_ctx *ac, char *gid, char *uid, size_t uid_len)
 {
     char *filter_uid = NULL;
@@ -1244,7 +1244,7 @@ static int add_posixgroups(LDAP *ldap, av_ctx *ac, char *gid, char *uid, size_t 
     LDAPMessage *res[2] = { NULL, NULL };
     int groups = GROUPS_COMPLETE;
     for (int i = 0; i < 2 && groups == GROUPS_COMPLETE; i++)
-	if (filter[i])
+	if (msgid[i] > -1)
 	    // noSuchObject: LDAP_BASE_POSIXGROUP does not exist
 	    groups = group_search_result(ldap, msgid[i], &res[i], GROUPS_SERVER_ERROR);
 
@@ -1509,7 +1509,8 @@ static void *run_thread(void *arg)
 	    if (ldap_skip_posixgroup != 1 && !uid && uids && *uids)
 		fprintf(stderr, "user %s: no uid value of the entry is the login or the uid of the RDN: no memberUid search\n",
 			username);
-	    int groups = posix ? add_posixgroups(search, ac, gid, uid, uid_len) : GROUPS_COMPLETE;
+	    // also without a search: GIDS comes from this lookup only
+	    int groups = ldap_skip_posixgroup != 1 ? add_posixgroups(search, ac, gid, uid, uid_len) : GROUPS_COMPLETE;
 	    if (groups == GROUPS_COMPLETE && memberof)
 		groups = dnhash_add_entry(search, hash, memberof, ldap_group_depth);
 	    if (groups == GROUPS_COMPLETE && ldap_skip_groupofnames != 1)
@@ -1526,6 +1527,9 @@ static void *run_thread(void *arg)
 		if (groups == GROUPS_USER_ERROR)
 		    fprintf(stderr, "user %s: the group list is not complete, the answer fails\n", av_get(ac, AV_A_USER));
 		av_set(ac, AV_A_RESULT, groups == GROUPS_USER_ERROR ? AV_V_RESULT_FAIL : AV_V_RESULT_ERROR);
+		// no group names: a name that the list cannot carry must not change the result to FAIL
+		av_unset(ac, AV_A_TACMEMBER);
+		av_unset(ac, AV_A_MEMBEROF);
 		av_unset(ac, AV_A_PASSWORD_MUSTCHANGE);
 		result = MAVIS_FINAL;
 		read_groups = 0;

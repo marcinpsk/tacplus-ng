@@ -698,13 +698,13 @@ retry_once:
 			my $groups = [ ];
 			# no bind without a group search: the posixGroup lookup, memberOf values below the depth limit, or the
 			# groupOfNames walk
-			my $posix = !defined $LDAP_SKIP_POSIXGROUP || $LDAP_SKIP_POSIXGROUP ne "1";
+			my $lookup = !defined $LDAP_SKIP_POSIXGROUP || $LDAP_SKIP_POSIXGROUP ne "1";
 			# only the uid of the login: another uid value of the entry can be the name of another user
 			my @uids = $entry->get_value('uid');
-			my $uid = $posix ? login_uid(\@uids, $V[AV_A_USER], $entry->dn) : undef;
+			my $uid = $lookup ? login_uid(\@uids, $V[AV_A_USER], $entry->dn) : undef;
 			print STDERR "user $V[AV_A_USER]: no uid value of the entry is the login or the uid of the RDN: no memberUid search\n"
-				if $posix && !defined $uid && @uids;
-			$posix &&= defined $entry->get_value('gidNumber') || defined $uid;
+				if $lookup && !defined $uid && @uids;
+			my $posix = $lookup && (defined $entry->get_value('gidNumber') || defined $uid);
 			my $depth = $LDAP_NESTED_GROUP_DEPTH;
 			$rebind = 0 unless $posix || ($#{$memberof} > -1 && (!defined $depth || $depth > 1))
 				|| ($#{$memberof} < 0 && (!defined $LDAP_SKIP_GROUPOFNAMES || $LDAP_SKIP_GROUPOFNAMES ne "1")
@@ -716,7 +716,8 @@ retry_once:
 					goto fatal;
 				}
 			}
-			push @M, read_posixgroups($entry, $uid) if $posix;
+			# also without a search: GIDS comes from this lookup only
+			push @M, read_posixgroups($entry, $uid) if $lookup;
 			if ($#{$memberof} > -1) {
 				debug_timer_start("ldap expand memberOf");
 				$groups = expand_memberof($memberof);

@@ -2243,25 +2243,40 @@ memberUid: pat
                 _, d = self.start(**{"ldif": ldif, **args}, **env)
                 self.assert_answer(d, "nora", fallback)
 
-    def test_posix_member_uid_search_error_after_a_group_the_list_cannot_carry(self):
-        """The primary group of alice has a cn that the list cannot carry, then the memberUid search fails (busy): a
-        backend error. The names of the first search do not make the answer a FAIL."""
-        peer = AdPeer()
-        self.addCleanup(peer.stop)
-        peer.down = False
-        peer.ALICE = ber(0x64, ber(0x04, b"uid=alice,cn=users," + BASE.encode()),
-                         ber(0x30, *(ber(0x30, ber(0x04, name), ber(0x31, ber(0x04, value)))
-                                     for name, value in ((b"sAMAccountName", b"alice"), (b"uid", b"alice"),
-                                                         (b"gidNumber", b"1000")))))
+    def test_group_search_error_after_a_posix_group_the_list_cannot_carry(self):
+        """The primary group of alice has a cn that the list cannot carry, then a later group search fails (busy): the
+        memberUid search, or the groupOfNames search after a complete posixGroup lookup. A backend error: the names of
+        the posixGroup lookup do not make the answer a FAIL."""
         group = ber(0x64, ber(0x04, b"cn=lines,cn=users," + BASE.encode()),
                     ber(0x30, ber(0x30, ber(0x04, b"cn"), ber(0x31, ber(0x04, b"two\nlines")))))
-        peer.answers = {b"gidNumber": ((group,), b"\0"), b"memberUid": ((), b"\x33")}
-        env = {"LDAP_USER": READER, "LDAP_PASSWD": "readerpw", "LDAP_SKIP_STARTTLS": "1", "LDAP_SKIP_POSIXGROUP": "0",
-               "LDAP_SKIP_GROUPOFNAMES": "1"}
-        module = self.module(peer.url, setenv(env)).replace("(uid=%s)", "(sAMAccountName=%s)")
-        d = self.start_daemon(POLICY.substitute(module=module, staff=STAFF, base=BASE, last=WIDE - 1))
-        self.assert_answer(d, "alice", fallback=True)
-        self.assertTrue(any(b"memberUid" in f for f in peer.filters), peer.filters)
+        for failed, answers in ((b"memberUid", {b"memberUid": ((), b"\x33")}),
+                                (b"groupOfNames", {b"memberUid": ((), b"\0"), b"groupOfNames": ((), b"\x33")})):
+            with self.subTest(failed=failed):
+                peer = AdPeer()
+                self.addCleanup(peer.stop)
+                peer.down = False
+                peer.ALICE = ber(0x64, ber(0x04, b"uid=alice,cn=users," + BASE.encode()),
+                                 ber(0x30, *(ber(0x30, ber(0x04, name), ber(0x31, ber(0x04, value)))
+                                             for name, value in ((b"sAMAccountName", b"alice"), (b"uid", b"alice"),
+                                                                 (b"gidNumber", b"1000")))))
+                peer.answers = {b"gidNumber": ((group,), b"\0"), **answers}
+                env = {"LDAP_USER": READER, "LDAP_PASSWD": "readerpw", "LDAP_SKIP_STARTTLS": "1",
+                       "LDAP_SKIP_POSIXGROUP": "0", "LDAP_SKIP_GROUPOFNAMES": "1" if failed == b"memberUid" else "0"}
+                module = self.module(peer.url, setenv(env)).replace("(uid=%s)", "(sAMAccountName=%s)")
+                d = self.start_daemon(POLICY.substitute(module=module, staff=STAFF, base=BASE, last=WIDE - 1))
+                self.assert_answer(d, "alice", fallback=True)
+                self.assertTrue(any(failed in f for f in peer.filters), peer.filters)
+
+    def test_posix_gids_from_the_lookup_only(self):
+        """GIDS of the request does not stay in the answer, also without a posixGroup search: pat has no gidNumber
+        and no uid that fits, quinn has no gidNumber and no uid."""
+        ldif = "".join(f"\ndn: cn={name},ou=people,{BASE}\nobjectClass: inetOrgPerson\ncn: {name}\nsn: {name}\n{more}"
+                       f"userPassword: {name}pw\n" for name, more in (("pat", "uid: p123\n"), ("quinn", "")))
+        slapd = self.slapd(ldif)
+        requests = [{"4": user, "8": user + "pw", "49": "AUTH", "24": "999"} for user in ("pat", "quinn")]
+        requests += [{"4": user, "49": "INFO", "24": "999"} for user in ("pat", "quinn")]
+        for answer in self.ask(slapd, requests, LDAP_FILTER="(&(objectClass=inetOrgPerson)(cn=%s))"):
+            self.assertEqual((answer.get("6"), answer.get("24")), ("ACK", None), answer)
 
     def test_posix_no_bind_without_a_posixgroup_search(self):
         """pat (found by cn) has no gidNumber, and his only uid p123 is not the login and not in the RDN: no
