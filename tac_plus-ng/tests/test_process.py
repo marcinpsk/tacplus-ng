@@ -32,15 +32,19 @@ import collections
 import os
 import select
 import signal
+import socket
 import subprocess
 import threading
 import time
 import unittest
 
 from tactest import (LINUX, SOURCE, Closed, DaemonTestCase, Packet, ProtocolError, detect, needs_loopback_net,
-                     needs_unix_diag)
+                     needs_unix_diag, radius)
 from tactest.daemon import DaemonError, alive, connections, free_port, proc_stat, spawnd_queue
 from tactest.tacacs import HEADER_LEN
+from test_radius import NAS
+from test_radius import POLICY as RADIUS_POLICY
+from test_radius import SECRET as RADIUS_SECRET
 
 POLICY = """
 	user alice { password pap = clear alicepw }
@@ -523,6 +527,59 @@ class WorkerEndsAtTheUserLimit(DaemonTestCase):
             with d.connect(timeout=3.0) as c:
                 c.pap("alice", "alicepw")
         self.assertEqual(held.pap("alice", "alicepw").status_name, "PASS")
+
+
+@unittest.skipUnless(LINUX, "the connection count is read through /proc")
+@needs_loopback_net
+class ListenerEventAtTheUserLimit(DaemonTestCase):
+    """spawnd keeps its UDP listener when the user limit comes between two events of one poll.
+
+    One io_poll() call reports a TACACS+ connection and a RADIUS datagram.
+    The connection takes the last user slot, and spawnd stops reading its
+    listeners (io_clr_i()). io_poll() then found no callback for the
+    datagram and unregistered the UDP listener. The next epoll_ctl() for
+    the listener failed, and spawnd closed it: no RADIUS over UDP after
+    that.
+    """
+
+    CONFIG = None
+    # three slots: the two RADIUS contexts keep two after the test, the checks after the test need the third
+    SPAWND = "\tspawn { instances min = 1 instances max = 1 users min = 1 users max = 3 }\n"
+
+    def wait_connections(self, d, count):
+        deadline = time.monotonic() + 5
+        while connections(d.pid) != count:
+            self.assertLess(time.monotonic(), deadline, "spawnd does not count %d connections" % count)
+            select.select([], [], [], 0.02)
+
+    def test_both_listeners_work_after_the_limit(self):
+        d = self.start_daemon(RADIUS_POLICY, udp=True, spawnd=self.SPAWND)
+        held = [self.connect(daemon=d) for _ in range(2)]
+        for t in held:
+            self.assertEqual(t.pap("alice", "alicepw").status_name, "PASS")
+        self.wait_connections(d, 2)
+        c = self.radius(RADIUS_SECRET, daemon=d, source=NAS)
+        req = radius.Packet(radius.ACCESS_REQUEST)
+        req.attributes = [(radius.USER_NAME, b"alice"),
+                          (radius.USER_PASSWORD, radius.encrypt_password("alicepw", c.secret, req.authenticator))]
+        stop(self, d.pid)
+        try:
+            last = socket.create_connection(d.addr, timeout=5.0)
+            self.addCleanup(last.close)
+            c.send_raw(req.encode(c.secret, message_authenticator=True))
+        finally:
+            os.kill(d.pid, signal.SIGCONT)
+        self.wait_connections(d, 3)
+        last.close()    # the SCM_DONE of the worker turns the listeners on again
+        for t in held:
+            t.close()
+        reply = radius.Packet.decode(c.recv_raw())
+        self.assertEqual(reply.code_name, "Access-Accept", reply)
+        # the event order in the batch decides which listener was lost: check both with new clients
+        r = self.radius(RADIUS_SECRET, daemon=d, source=NAS).access_request("alice", "alicepw", message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        with d.connect() as t:
+            self.assertEqual(t.pap("alice", "alicepw").status_name, "PASS")
 
 
 @unittest.skipUnless(LINUX, "workers are found through /proc")
