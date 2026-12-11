@@ -135,6 +135,7 @@ void spawnd_setup_signals(void);
 void spawnd_process_signals(void);
 void spawnd_unblock_term(void);
 int spawnd_spawn_child(pid_t *);
+int spawnd_send_secret(int);
 int spawnd_note_listener(sockaddr_union *, void *);
 void spawnd_parse_decls(struct sym *);
 int spawnd_send_msg(int, char *, int);

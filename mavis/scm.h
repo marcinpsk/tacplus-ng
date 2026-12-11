@@ -14,7 +14,7 @@
 #include "misc/net.h"
 
 enum scm_token { SCM_DONE = 0, SCM_KEEPALIVE, SCM_MAY_DIE, SCM_DYING, SCM_BAD_CFG, SCM_MAX,
-    SCM_ACCEPT, SCM_UDPDATA, SCM_UDPRETURN, SCM_UDPUSER,
+    SCM_ACCEPT, SCM_UDPDATA, SCM_UDPRETURN, SCM_UDPUSER, SCM_SECRET,
 };
 
 struct scm_data {
@@ -49,8 +49,12 @@ struct scm_data_udp {
 
 #define SCM_UDP_DATA_MAX 4096	// the largest datagram that spawnd passes
 
-#define SCM_SECRET "SPAWND_SECRET"	// environment of a worker: the random secret of its spawnd, in hex
+// To a new worker, before any other message: the random secret of spawnd (the key of the DTLS cookies of tac_plus-ng).
 #define SCM_SECRET_LEN 32
+struct scm_data_secret {
+    enum scm_token type;
+    u_char secret[SCM_SECRET_LEN];
+};
 
 // To spawnd: a datagram of another client that the socket of a UDP client got (spawnd_udp_return()).
 struct scm_data_udpreturn {

@@ -1468,8 +1468,16 @@ class RadiusOverDtls(DtlsCookie, TlsTestCase):
 
     @unittest.skipUnless(LINUX, "/proc/<pid>/environ")
     def test_secret_is_not_in_the_environment(self):
-        """/proc/<pid>/environ of spawnd and of a worker does not show the secret of the cookies, also after a reload."""
-        d = self.start_daemon(self.CONFIG, listen=self.LISTEN, udp=self.UDP, check=False)     # the old workers end
+        """No environment holds the secret of the cookies: not that of a new worker, not that of spawnd after a reload.
+
+        A worker had SPAWND_SECRET in its environment from execve() until it cleared the value, so
+        /proc/<pid>/environ of a worker that started showed it. The wrapper writes the variable names of each worker.
+        """
+        wrapper = self.scratch_file("worker", '#!/bin/sh\nawk \'BEGIN { for (k in ENVIRON) print k }\' > "$0.env.$$"\n'
+                                    'exec %s "$@"\n' % shlex.quote(binary()))
+        os.chmod(wrapper, 0o755)
+        d = self.start_daemon(self.CONFIG, listen=self.LISTEN, udp=self.UDP, check=False,  # the old workers end
+                              spawnd='\tspawn { exec = "%s" }\n' % wrapper)
 
         def environ(pid):
             try:
@@ -1478,12 +1486,23 @@ class RadiusOverDtls(DtlsCookie, TlsTestCase):
             except FileNotFoundError:   # an old worker that ended
                 return b""
 
+        # the first worker has its configuration: only a worker of the new image can answer the probe of d.reload()
+        with d.connect() as c:
+            self.assertTrue(c.pap("tactest-generation-0", "tactest").ok)
         for when in ("start", "reload"):
             if when == "reload":
                 d.reload()
             for pid in [d.pid, *d.workers()]:
                 with self.subTest(when=when, pid=pid):
-                    self.assertIsNone(re.search(rb"SPAWND_SECRET=[0-9a-f]", environ(pid)))
+                    self.assertNotIn(b"SPAWND_SECRET=", environ(pid))
+        directory = os.path.dirname(wrapper)
+        started = [os.path.join(directory, n) for n in os.listdir(directory) if n.startswith("worker.env.")]
+        self.assertGreaterEqual(len(started), 2, "a worker of each image of spawnd")
+        for path in started:
+            with self.subTest(worker=os.path.basename(path)), open(path, "rb") as f:
+                names = set(f.read().split())
+                self.assertIn(b"PATH", names, "awk wrote the names")
+                self.assertFalse({b"SPAWND_SECRET", b"SPAWND_SECRET_FD"} & names)
 
     @needs_loopback_net
     def test_plain_radius_of_a_device_with_auto_detection_in_its_target_realm(self):

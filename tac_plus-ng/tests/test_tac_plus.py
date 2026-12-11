@@ -28,7 +28,7 @@ class TacPlusTestCase(DaemonTestCase):
 
 
 class BackendEnvironment(TacPlusTestCase):
-    """A tac_plus worker takes the secret of spawnd for DTLS cookies (scm_main()): a MAVIS backend does not get it."""
+    """The secret of spawnd for DTLS cookies is in no environment: a MAVIS backend does not get it."""
 
     CONFIG = """
 	mavis module = external {

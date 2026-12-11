@@ -470,11 +470,10 @@ class ReloadKeepsListeners(DaemonTestCase):
 class WorkerEnvironment(DaemonTestCase):
     """A worker that spawnd starts after it set its process title gets the environment of spawnd.
 
-    spawnd adds the secret for the DTLS cookies to its environment
-    (setenv()), and then sets its process title. setproctitle_init() copied
-    the strings of the old environment array, and the title overwrote the
-    strings of the new one. A MAVIS backend without "setenv" gets the
-    environment of its worker.
+    "setenv" of the configuration can move the environment of spawnd before
+    it sets its title. The title must not overwrite the strings of the
+    environment that spawnd gives to its workers. A MAVIS backend without
+    "setenv" gets the environment of its worker.
     """
 
     CONFIG = None
@@ -494,7 +493,8 @@ class WorkerEnvironment(DaemonTestCase):
             return f.read().splitlines()
 
     def test_backend_of_a_new_worker_gets_the_environment_of_spawnd(self):
-        d = self.start_daemon(self.BACKEND, check=False)  # a killed worker
+        # the setenv moves the environment of spawnd; a killed worker
+        d = self.start_daemon(self.BACKEND, check=False, top="setenv TACTEST_TOP = yes\n")
         path = os.path.join(d.tmp, "backend.env")
         self.assertIn(b"ASAN_OPTIONS", self.backend_environment(path), "the backend of the first worker")
         with self.connect(daemon=d) as c:  # spawnd sets its process title

@@ -204,68 +204,68 @@ struct spawnd_context *spawnd_new_context(struct io_context *io)
 }
 
 #define LISTEN_FDS "SPAWND_LISTEN_FDS"
+#define SECRET_FD "SPAWND_SECRET_FD"	// the image after a SIGHUP: the socket with the secret
 static int after_sighup = 0;	// LISTEN_FDS was in the environment
 
-// A random secret for all workers, in their environment: the key of the DTLS cookies of tac_plus-ng. The image after
-// a SIGHUP keeps it (spawnd_keep_listeners()): a second HelloVerifyRequest would give the next ClientHello message_seq 2,
-// which DTLSv1_listen() refuses.
-static int secret_valid(const char *e)
-{
-    return strlen(e) == 2 * SCM_SECRET_LEN && strspn(e, "0123456789abcdef") == 2 * SCM_SECRET_LEN;
-}
+// The secret of the DTLS cookies of tac_plus-ng. No environment holds it: /proc/<pid>/environ shows that of a new process.
+// The image after a SIGHUP keeps it: with a new one, DTLSv1_listen() refuses the next ClientHello (message_seq 2).
+static u_char secret[SCM_SECRET_LEN];
+static int secret_ok = 0;
 
-// The bytes of the environment are cleared before setenv(): setenv() can put the new value into the same memory.
 static void spawnd_secret(void)
 {
-    char hex[2 * SCM_SECRET_LEN + 1] = "";
-    char *e = getenv(SCM_SECRET);
-    if (e) {
-	if (after_sighup && secret_valid(e))	// else a value from the environment of spawnd: not a secret
-	    memcpy(hex, e, sizeof(hex));
-	memset(e, 0, strlen(e));	// /proc/<pid>/environ does not show it
-	unsetenv(SCM_SECRET);
-    }
-    if (!*hex) {
-	u_char r[SCM_SECRET_LEN];
-	int fd = open("/dev/urandom", O_RDONLY);
-	ssize_t len = (fd < 0) ? -1 : read(fd, r, sizeof(r));
-	if (fd > -1)
-	    close(fd);
-	if (len != (ssize_t) sizeof(r)) {
-	    logerr("/dev/urandom: no secret for the workers (%s:%d)", __FILE__, __LINE__);
-	    return;
+    char *e = getenv(SECRET_FD);
+    if (e && after_sighup) {	// else a value from the environment of spawnd: not our socket
+	char *t;
+	long fd = strtol(e, &t, 10);
+	if (t != e && !*t && fd > -1 && fd < INT_MAX) {
+	    secret_ok = read((int) fd, secret, sizeof(secret)) == (ssize_t) sizeof(secret);
+	    close((int) fd);
 	}
-	for (size_t i = 0; i < sizeof(r); i++)
-	    snprintf(hex + 2 * i, 3, "%02x", r[i]);
-	memset(r, 0, sizeof(r));
+	if (!secret_ok)
+	    logerr("%s: no secret of the image before the SIGHUP, a new one (%s:%d)", SECRET_FD, __FILE__, __LINE__);
     }
-    if (setenv(SCM_SECRET, hex, 1))
-	logerr("setenv: no secret for the workers (%s:%d)", __FILE__, __LINE__);
-    memset(hex, 0, sizeof(hex));
+    unsetenv(SECRET_FD);
+    if (secret_ok)
+	return;
+    int fd = open("/dev/urandom", O_RDONLY);
+    secret_ok = fd > -1 && read(fd, secret, sizeof(secret)) == (ssize_t) sizeof(secret);
+    if (fd > -1)
+	close(fd);
+    if (!secret_ok)
+	logerr("/dev/urandom: no secret for the workers (%s:%d)", __FILE__, __LINE__);
 }
 
-static u_char worker_secret[SCM_SECRET_LEN];
-static int worker_secret_ok = 0;
+// The first message on the socket s of a new worker, before fork(). Without a secret, there is no SCM_SECRET.
+int spawnd_send_secret(int s)
+{
+    struct scm_data_secret sd = {.type = SCM_SECRET };
+    if (!secret_ok)
+	return 0;
+    memcpy(sd.secret, secret, sizeof(sd.secret));
+    int res = send(s, &sd, sizeof(sd), 0) == (ssize_t) sizeof(sd) ? 0 : -1;
+    memset(&sd, 0, sizeof(sd));
+    return res;
+}
 
-// A worker takes the secret of spawnd: its children (MAVIS backends) do not get it, and /proc/<pid>/environ does not show it.
+// A worker takes SCM_SECRET from its socket to spawnd. Without it (tactrace.pl), the first message stays.
 static void scm_secret_take(void)
 {
-    char *e = getenv(SCM_SECRET);
-    if (!e)
-	return;
-    worker_secret_ok = secret_valid(e);
-    for (int i = 0; worker_secret_ok && i < SCM_SECRET_LEN; i++) {
-	unsigned int b = 0;
-	sscanf(e + 2 * i, "%2x", &b);
-	worker_secret[i] = (u_char) b;
+    struct scm_data_secret sd = { 0 };
+    ssize_t len;
+    do
+	len = recv(0, &sd, sizeof(sd), MSG_PEEK | MSG_DONTWAIT);
+    while (len < 0 && errno == EINTR);
+    if (len == (ssize_t) sizeof(sd) && sd.type == SCM_SECRET && recv(0, &sd, sizeof(sd), MSG_DONTWAIT) == (ssize_t) sizeof(sd)) {
+	memcpy(secret, sd.secret, sizeof(secret));
+	secret_ok = 1;
     }
-    memset(e, 0, strlen(e));
-    unsetenv(SCM_SECRET);
+    memset(&sd, 0, sizeof(sd));
 }
 
 const u_char *scm_secret(void)
 {
-    return worker_secret_ok ? worker_secret : NULL;
+    return secret_ok ? secret : NULL;
 }
 
 int spawnd_note_listener(sockaddr_union *sa __attribute__((unused)), void *data)
@@ -302,14 +302,23 @@ char **spawnd_keep_listeners(void)
     char **envp = Xcalloc(n + 3, sizeof(char *));
     n = 0;
     for (char **v = common_data.envp; *v; v++)
-	if (strncmp(*v, LISTEN_FDS "=", sizeof(LISTEN_FDS)) && strncmp(*v, SCM_SECRET "=", sizeof(SCM_SECRET)))
+	if (strncmp(*v, LISTEN_FDS "=", sizeof(LISTEN_FDS)) && strncmp(*v, SECRET_FD "=", sizeof(SECRET_FD)))
 	    envp[n++] = *v;
     envp[n++] = e;
-    char *secret = getenv(SCM_SECRET);
-    if (secret) {
-	size_t secret_len = sizeof(SCM_SECRET "=") + strlen(secret);
-	envp[n] = Xcalloc(1, secret_len);
-	snprintf(envp[n], secret_len, "%s=%s", SCM_SECRET, secret);
+    // a socket pair, not a pipe: another process cannot open it through /proc/<pid>/fd; sp[0] stays open across execve()
+    int sp[2];
+    if (secret_ok && socketpair(AF_UNIX, SOCK_STREAM, 0, sp))
+	logerr("socketpair: the image after the SIGHUP makes a new secret (%s:%d)", __FILE__, __LINE__);
+    else if (secret_ok) {
+	if (write(sp[1], secret, sizeof(secret)) == (ssize_t) sizeof(secret)) {
+	    size_t secret_len = sizeof(SECRET_FD "=") + 12;
+	    envp[n] = Xcalloc(1, secret_len);
+	    snprintf(envp[n], secret_len, "%s=%d", SECRET_FD, sp[0]);
+	} else {
+	    logerr("write: the image after the SIGHUP makes a new secret (%s:%d)", __FILE__, __LINE__);
+	    close(sp[0]);
+	}
+	close(sp[1]);
     }
     return envp;
 }
@@ -778,7 +787,7 @@ int spawnd_main(int argc, char **argv, char **envp, char *id)
 	exit(WEXITSTATUS(status));
     }
 
-    setproctitle_init(argv, environ);	// not envp: setenv() in spawnd_secret() can have moved the environment
+    setproctitle_init(argv, environ);	// not envp: setenv of the configuration can have moved the environment
 
     umask(022);
 
@@ -914,7 +923,6 @@ void scm_main(int argc, char **argv, char **envp)
 	spawnd_main(argc, argv, envp, "spawnd");
 	if (!common_data.singleprocess)
 	    exit(0);
-	scm_secret_take();
 	return;
     }
     scm_secret_take();
