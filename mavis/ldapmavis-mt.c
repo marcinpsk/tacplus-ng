@@ -1240,6 +1240,9 @@ static int add_posixgroups(LDAP *ldap, av_ctx *ac, char *gid, char *uid, size_t 
     }
     free(filter_uid);
 
+    // GIDS comes from this lookup only, as in the Perl back-end; also for an answer after a search error
+    av_set(ac, AV_A_GIDS, gid);
+
     // both results before the first name: a name that the list cannot carry must not hide a search error
     LDAPMessage *res[2] = { NULL, NULL };
     int groups = GROUPS_COMPLETE;
@@ -1255,8 +1258,6 @@ static int add_posixgroups(LDAP *ldap, av_ctx *ac, char *gid, char *uid, size_t 
 	return groups;
     }
 
-    // GIDS comes from this lookup only, as in the Perl back-end
-    av_set(ac, AV_A_GIDS, gid);
     for (int i = 0; i < 2; i++) {
 	if (!res[i])
 	    continue;
