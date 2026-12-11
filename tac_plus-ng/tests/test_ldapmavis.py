@@ -2811,20 +2811,21 @@ class LdapMt(LdapCompleteGroupTests, LdapPosixTests, LdapTests, DaemonTestCase):
         self.assertEqual((answers[0].get("6"), answers[0].get("53")), ("ACK", "1"), answers)
 
     def test_group_error_answer_without_group_data(self):
-        """An ERROR answer after a failed group search or a failed bind as LDAP_USER: no GIDS of the request, and no
-        group name that the list cannot carry, which would make the answer a FAIL. A FAIL after a size limit of the
-        memberUid search: no name of the primary group, and GIDS from the lookup (the primary gid)."""
+        """An ERROR answer after a failed group search or a failed bind as LDAP_USER: no GIDS or MEMBEROF of the request,
+        and no group name that the list cannot carry, which would make the answer a FAIL. A FAIL after a size limit of
+        the memberUid search: no name of the primary group, and GIDS from the lookup (the primary gid)."""
         def entry(*attributes):
             return ber(0x64, ber(0x04, b"uid=alice,cn=users," + BASE.encode()),
                        ber(0x30, *(ber(0x30, ber(0x04, name), ber(0x31, ber(0x04, value))) for name, value in
                                    ((b"sAMAccountName", b"alice"), (b"uid", b"alice")) + attributes)))
         ops = ber(0x64, ber(0x04, b"cn=ops,cn=users," + BASE.encode()),
                   ber(0x30, ber(0x30, ber(0x04, b"cn"), ber(0x31, ber(0x04, b"ops")))))
-        for case, attributes, answers, reader_binds, result, gids in (
-                ("memberUid search busy", (), {b"memberUid": ((), b"\x33")}, None, "ERR", None),
-                ("bind as LDAP_USER busy", ((b"tacacsMember", b"two\nlines"),), {}, 2, "ERR", None),
+        memberof = '"cn=old,cn=users,dc=example,dc=com"'
+        for case, attributes, answers, reader_binds, result, gids, kept in (
+                ("memberUid search busy", (), {b"memberUid": ((), b"\x33")}, None, "ERR", None, None),
+                ("bind as LDAP_USER busy", ((b"tacacsMember", b"two\nlines"),), {}, 2, "ERR", None, None),
                 ("memberUid search at a size limit", ((b"gidNumber", b"1000"),),
-                 {b"gidNumber": ((ops,), b"\0"), b"memberUid": ((), b"\x04")}, None, "NAK", "1000")):
+                 {b"gidNumber": ((ops,), b"\0"), b"memberUid": ((), b"\x04")}, None, "NAK", "1000", memberof)):
             with self.subTest(case=case):
                 peer = AdPeer()
                 self.addCleanup(peer.stop)
@@ -2832,9 +2833,11 @@ class LdapMt(LdapCompleteGroupTests, LdapPosixTests, LdapTests, DaemonTestCase):
                 peer.ALICE = entry(*attributes)
                 peer.answers = answers
                 peer.reader_binds = reader_binds
-                (answer,) = self.ask(None, ({"4": "alice", "8": "alicepw", "49": "AUTH", "24": "999"},), url=peer.url,
-                                     LDAP_FILTER=None, LDAP_SKIP_POSIXGROUP="0", LDAP_TACMEMBER="tacacsMember")
-                self.assertEqual((answer.get("6"), answer.get("24"), answer.get("47")), (result, gids, None), answer)
+                request = {"4": "alice", "8": "alicepw", "49": "AUTH", "24": "999", "1": memberof}
+                (answer,) = self.ask(None, (request,), url=peer.url, LDAP_FILTER=None, LDAP_SKIP_POSIXGROUP="0",
+                                     LDAP_TACMEMBER="tacacsMember")
+                self.assertEqual((answer.get("6"), answer.get("24"), answer.get("47"), answer.get("1")),
+                                 (result, gids, None, kept), answer)
 
     def test_refused_password_change_is_final(self):
         """A password change with a wrong old password: NAK and MAVIS_FINAL, so no next module gets the request."""
