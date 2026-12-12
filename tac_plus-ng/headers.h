@@ -436,6 +436,8 @@ struct realm {
     radixtree_t *hosttree;
     tac_realm *parent;
     mavis_ctx *mcx;
+    struct tac_session *mavis_user_requests;
+    struct mavis_chpw_request *mavis_chpw_requests;
     struct log_item *mavis_custom_attr[S_custom_3 - S_custom_0 + 1];
     struct tac_rule *rules;
     tac_host *default_host;
@@ -453,8 +455,6 @@ struct realm {
 	TRISTATE(mavis_mschap);
 	TRISTATE(mavis_pap_prefetch);
 	TRISTATE(mavis_login_prefetch);
-	TRISTATE(mavis_chap_prefetch);
-	TRISTATE(mavis_mschap_prefetch);
 	TRISTATE(script_profile_parent_first);
 	TRISTATE(script_host_parent_first);
 	TRISTATE(script_realm_parent_first);
@@ -613,6 +613,10 @@ struct mavis_data {
     void (*mavisfn)(tac_session *);
     struct timeval start;
     mavis_ctx *mcx;
+    tac_session *next;
+    tac_session **prev;
+    int stale;
+    struct mavis_chpw_request *chpw_request;
 };
 
 struct mavis_ctx_data {
@@ -696,7 +700,8 @@ struct tac_session {
 	    u_char *challenge;
 	    size_t challenge_len;
 	    u_char *nt_response;
-	    char *nt_key; // plain hex text, mavis only
+	    char *nt_key; // Hexadecimal NT hash or PasswordHashHash, MAVIS only
+	    u_char key_is_hashhash;
 	    u_char version;
 	    u_char ident;
 	} mschap;
@@ -711,6 +716,8 @@ struct tac_session {
 	BISTATE(flag_mavis_info);
 	BISTATE(flag_mavis_auth);
 	BISTATE(flag_chalresp);
+	BISTATE(challenge_not_required);
+	BISTATE(passwd_oneshot);
 	BISTATE(flag_mavis_mfa);
 	BISTATE(mavis_pending);
 	BISTATE(revmap_pending);
@@ -964,6 +971,7 @@ void parse_decls(struct sym *);
 void parse_user_final(tac_user *);
 int parse_user_profile_list(struct sym *, tac_user *, enum token, char *, size_t);
 int parse_user_profile_list_check(char *);
+int parse_user_profile_validity(struct sym *, tac_user *, char *, char *);
 int parse_user_profile_fmt(struct sym *, tac_user *, char *, ...)
     __attribute__((format(printf, 3, 4)));
 int parse_host_profile(struct sym *, tac_realm *, tac_host *);
@@ -1005,6 +1013,7 @@ void cleanse_string(char *);
 struct log_item *parse_log_format(struct sym *, mem_t *);
 
 void mavis_lookup(tac_session *, void (*)(tac_session *), const char *const, enum pw_ix);
+void mavis_session_cancel(tac_session *);
 void mavis_dacl_lookup(tac_session *, void (*)(tac_session *), const char *const);
 void mavis_ctx_lookup(struct context *, void (*)(struct context *), const char *const);
 tac_user *lookup_user(tac_session *);

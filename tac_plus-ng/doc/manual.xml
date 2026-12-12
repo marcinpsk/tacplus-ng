@@ -2049,6 +2049,18 @@ enable user acl = custom_enable_acl</screen>
                 will first retrieve the users' profile from the back-end and
                 then authenticate the user based on information eventually
                 found there.</para>
+            <para>In an <literal>MSCH</literal> reply, <literal>PASSWORD</literal>
+                can contain a hexadecimal NT password hash. Use the prefix
+                <literal>hashhash:</literal> when the value is PasswordHashHash,
+                the MD4 hash of the NT password hash. The
+                <literal>mavis_tacplus-ng_ntlmauth.pl</literal> adapter sets this
+                prefix for the session key from Samba.</para>
+            <para>When the session realm has a MAVIS cache period, the daemon keeps the current user for an MSCH reply,
+                also while a password change disables the cache for that user.
+                The current user retains its groups, profile and cached login password.
+                When the session realm has no cache period, the user of the MSCH reply replaces the user of the INFO reply.
+                A child realm takes a <literal>mavis cache timeout</literal> from 0 to 10 as no cache period.
+                In both cases, the daemon checks the account validity dates in the final reply for a user from MAVIS.</para>
             <para>This directive implies <literal>user backend =
                 mavis</literal>.</para>
           </listitem>
@@ -2089,7 +2101,9 @@ enable user acl = custom_enable_acl</screen>
               <emphasis>acl</emphasis>
             </para>
             <para>Query MAVIS user back-end only if
-                <emphasis>acl</emphasis> matches. Defaults to:</para>
+                <emphasis>acl</emphasis> matches.
+                The daemon uses the filter of the session realm, also when the module is in a parent realm.
+                A realm without a filter uses the filter of its parent realm. Defaults to:</para>
             <screen xml:space="preserve">acl __internal__username_acl__ { if (user =~ "[]&lt;&gt;/()|=[]+") deny permit }
 mavis user filter = __internal__username_acl__ </screen>
           </listitem>
@@ -2121,6 +2135,7 @@ mavis user filter = __internal__username_acl__ </screen>
             <para>An ACL in a realm without a module now controls the module of the parent realm.</para>
             <para>A deny gives no backend at all. There is no fallback to the module of a parent realm, also when the realm has its own module.</para>
             <para>A permit in a child realm stops the check of the ACL of the parent realm.</para>
+            <para>The ACL selects the module for user and dACL lookups only. A MAVIS host (device) lookup does not evaluate it and uses the module of the realm, or of the nearest parent realm that has one.</para>
           </listitem>
         </itemizedlist>
       </section>
@@ -2409,7 +2424,7 @@ backend backendtacplus
             </row>
             <row>
               <entry>mavis module</entry>
-              <entry>if not set and no users defined in current realm</entry>
+              <entry>if not set in current realm</entry>
             </row>
             <row>
               <entry>network</entry>
@@ -2429,11 +2444,21 @@ backend backendtacplus
             </row>
             <row>
               <entry>user</entry>
-              <entry>if not found in current realm</entry>
+              <entry>for static users only, if the current realm has no matching user</entry>
             </row>
           </tbody>
         </tgroup>
       </informaltable>
+      <para>A realm without a <literal>mavis module</literal> uses the module of the nearest parent realm that has one.
+        <literal>mavis backend acl</literal> can change this choice.
+        The <literal>REALM</literal> attribute of a query is the name of the session realm, also when the module is in a parent realm.
+        The <literal>user backend</literal> setting of the session realm decides if the daemon asks the module for a user that the configuration does not define.
+        A cached MAVIS user belongs to the realm of the session that sent the query.
+        The daemon parses the answer in that realm. Each realm caches its own MAVIS users.
+        The daemon looks for static users (<literal>user</literal> declarations in the configuration) by name in the current realm, then in each parent realm.</para>
+      <para>A pending password change prevents new cache entries for that user in the session realm.
+        The backend can finish the change after the session disconnects.
+        If the request times out, the outcome is unknown. The cache for that user stays disabled until the worker ends.</para>
     </section>
     <section>
       <title>Railroad Diagrams</title>
@@ -5490,7 +5515,16 @@ mavis module external {
       <screen xml:space="preserve">    set radius[Cisco:Cisco-AVPair] = "ACS:CiscoSecure-Defined-ACL=${dacl:demoacl}"</screen>
       <para>which will instruct the device to query for that ACL via RADIUS.</para>
       <para>The device will see the  <literal>demoacl</literal> portion as something like <literal>#ACSACL#demoacl-00bc614e</literal>, where the suffix is, in hexadecimal, either the manually set version number (<literal>version = 12345678</literal>, that is 0x00bc614e) or the first 4 bytes of the ACL MD5 checksum. The version is always printed as 8 hex digits, never in decimal.</para>
-      <para>MAVIS support is there, too. One of the demo scripts (<literal>mavis_tacplus-ng-demo-database.pl</literal>) shows how to handle that.</para>
+      <para>MAVIS support is there, too. One of the demo scripts (<literal>mavis_tacplus-ng-demo-database.pl</literal>) shows how to handle that.
+        When the session realm has a MAVIS cache period, the daemon caches a dACL from MAVIS in that realm. The <literal>mavis cache timeout</literal> of that realm is the lifetime of the cached entry.
+        Without a cache period, the dACL from MAVIS applies only to the download that received it.
+        Each dACL download asks MAVIS first, also when a cached entry is still valid, if the session realm has
+        <literal>user backend = mavis</literal> and the daemon selects a MAVIS module for the lookup
+        (the module of the session realm or of a parent realm, subject to <literal>mavis backend acl</literal>).
+        An ACK answer removes the cached entry immediately. A valid dACL in the ACK answer becomes the new cached entry.
+        When MAVIS does not answer with ACK, the daemon uses the cached entry until it expires. An answer with a malformed list attribute (for example <literal>TACMEMBER</literal>) rejects the request.
+        A dACL of the configuration with the same name in the session realm takes precedence over the MAVIS answer.
+        The MAVIS answer does not change the dACLs of a parent realm.</para>
       <para>No syntax checking is done for the <literal>data</literal> argument. If you mess up on that then the device will likely reject the connection.</para>
     </section>
     <section>
