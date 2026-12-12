@@ -156,6 +156,10 @@ static int Mavis_send(mavis_ctx * mcx, av_ctx ** ac)
     if (current_module && !strcmp(mcx->identifier, current_module)) {
 	result = mcx->last_result;
 	av_unset(*ac, AV_A_CURRENT_MODULE);
+#if defined(HAVE_mavis_send_in) || defined(HAVE_mavis_recv_out) || defined(HAVE_mavis_recv_in)
+	if (result == MAVIS_DOWN)	// the answer of an external module: "action not-found = reject" as in send_in
+	    result = fixup_result(mcx, ac, result);
+#endif
     }
 
     if (result == MAVIS_DOWN && mcx->down && *ac)
