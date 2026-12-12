@@ -1966,7 +1966,7 @@ class CachedUserRealm(DaemonTestCase):
             if ($$TACTYPE == MSCH) { unset $$MEMBEROF unset $$TACMEMBER unset $$TACPROFILE }
         }
 """)
-        # a child realm takes a cache timeout below 11 as no caching
+        # a child realm takes a cache timeout from 0 to 10 as no caching
         body = "\tmavis cache timeout = 120\n\tms-chap backend = mavis prefetch\n" + module + BACKEND + """
         group blocked { }
         realm dev { mavis cache timeout = 5 }
