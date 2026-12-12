@@ -930,7 +930,7 @@ class CachedUserRealm(DaemonTestCase):
             self.assertEqual(c.ascii_login("alice", "new").status_name, "PASS")
         self.assertEqual(stub.count(), before + 1)
 
-    def test_password_change_updates_only_the_child_cache(self):
+    def test_password_change_updates_the_child_cache_and_expires_the_parent(self):
         backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
         d, stub = self.dev("\tmavis cache timeout = 120\n" + backend, "")
         stub.set(users={"alice": {"password": "apw", "new_password": "new"}})
@@ -939,11 +939,12 @@ class CachedUserRealm(DaemonTestCase):
                 self.assertEqual(c.ascii_login("alice", "apw").status_name, "PASS")
         with d.connect(listener="dev") as c:
             self.assertEqual(c.ascii_login("alice", "", data=["apw", "new", "new"]).status_name, "PASS")
-        for listener, password in ((None, "apw"), ("dev", "new")):
+        stub.set(users={"alice": {"password": "new"}})
+        for listener, password, status in ((None, "apw", "FAIL"), (None, "new", "PASS"), ("dev", "new", "PASS")):
             with d.connect(listener=listener) as c:
-                self.assertEqual(c.ascii_login("alice", password).status_name, "PASS")
+                self.assertEqual(c.ascii_login("alice", password).status_name, status)
         self.assertEqual([(e["type"], e["realm"]) for e in stub.requests()],
-                         [("AUTH", "default"), ("AUTH", "dev"), ("CHPW", "dev")])
+                         [("AUTH", "default"), ("AUTH", "dev"), ("CHPW", "dev"), ("AUTH", "default"), ("AUTH", "default")])
 
     def test_password_change_requirement_for_a_static_user_of_the_child(self):
         """A password change requirement for a static user leaves the parent cache intact."""
@@ -1670,10 +1671,12 @@ class CachedUserRealm(DaemonTestCase):
             self.assertEqual(c.ascii_login("alice", "apw").status_name, "PASS")
         self.assertEqual(stub.count(), before)
 
-    def remote_peer(self, state):
+    def remote_peer(self, state, timeout=1):
+        """A UDP peer of the remote module. Answers of the types in state["hold"] wait in state["held"]."""
         import socket
 
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        state["sock"] = sock
         sock.bind(("127.0.0.1", 0))
         sock.settimeout(0.1)
         stop = threading.Event()
@@ -1702,7 +1705,11 @@ class CachedUserRealm(DaemonTestCase):
                     av[b"1"] = state["mschap_memberof"]
                 if request == "CHAL" and state.get("challenge"):
                     av[b"51"] = state["challenge"]
-                sock.sendto(b"".join(b"%s %s\n" % item for item in av.items()), addr)
+                answer = b"".join(b"%s %s\n" % item for item in av.items())
+                if request in state.get("hold", ()):
+                    state.setdefault("held", []).append((request, answer, addr))
+                    continue
+                sock.sendto(answer, addr)
 
         thread = threading.Thread(target=serve, daemon=True)
         thread.start()
@@ -1712,11 +1719,58 @@ class CachedUserRealm(DaemonTestCase):
         module = f"""
         mavis module = remote {{
             server {{ address = 127.0.0.1 port = {sock.getsockname()[1]} }}
-            timeout = 1
+            timeout = {timeout}
             tries = 1
         }}
 """
         return module, requests
+
+    @staticmethod
+    def release_held(state, request):
+        for i, (r, answer, addr) in enumerate(state.get("held", [])):
+            if r == request:
+                state["sock"].sendto(answer, addr)
+                del state["held"][i]
+                return
+        raise AssertionError("no held %s answer" % request)
+
+    def test_password_change_makes_an_auth_of_another_realm_during_the_change_stale(self):
+        """The AUTH starts while the change is pending and its answer comes after the change ended."""
+        state = {"password": b"apw", "hold": ("CHPW", "AUTH")}
+        module, requests = self.remote_peer(state, timeout=10)
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
+        body = "\tmavis cache timeout = 120\n" + module + backend + PERMIT
+        body += "\trealm dev { mavis cache timeout = 60 }\n"
+        d = self.start_daemon(body, listen={"dev": "realm = dev"})
+
+        def wait_held(*types):
+            deadline = time.monotonic() + 5
+            while [h[0] for h in state.get("held", [])] != list(types) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual([h[0] for h in state.get("held", [])], list(types))
+
+        with d.connect(listener="dev", timeout=15.0) as c, d.connect(timeout=15.0) as other:
+            s = c.session()
+            self.assertEqual(s.start(user="alice").status_name, "GETPASS")
+            self.assertEqual(s.cont("").status_name, "GETDATA")
+            self.assertIn(s.cont("apw").status_name, ("GETPASS", "GETDATA"))
+            self.assertIn(s.cont("new").status_name, ("GETPASS", "GETDATA"))
+            s.send(tacacs.Packet.authen_continue("new"))
+            wait_held("CHPW")
+            auth = other.session()
+            self.assertEqual(auth.start(user="alice").status_name, "GETPASS")
+            auth.send(tacacs.Packet.authen_continue("apw"))
+            wait_held("CHPW", "AUTH")
+            self.release_held(state, "CHPW")
+            self.assertEqual(tacacs.AuthenReply(s.recv()).status_name, "PASS")
+            state["password"] = b"new"
+            # the backend checked the old password before the change
+            self.release_held(state, "AUTH")
+            self.assertEqual(tacacs.AuthenReply(auth.recv()).status_name, "PASS")
+        state["hold"] = ()
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "apw").status_name, "FAIL")
+        self.assertEqual(requests, ["CHPW", "AUTH", "AUTH"])
 
     def test_pending_challenge_rejects_timeout_after_a_cache_fill(self):
         state = {"password": b"otp", "challenge": b"next response"}
@@ -1759,7 +1813,7 @@ class CachedUserRealm(DaemonTestCase):
         state = {"password": b"apw", "drop": ("CHPW",)}
         module, requests = self.remote_peer(state)
         backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
-        body = "\tmavis cache timeout = 120\n" + module + backend + PERMIT
+        body = "\tmavis cache timeout = 0\n" + module + backend + PERMIT
         body += "\trealm dev { mavis cache timeout = 0 }\n"
         d = self.start_daemon(body, listen={"dev": "realm = dev"}, debug=DEBUG_MAVIS)
         with d.connect(listener="dev") as c:
@@ -1770,8 +1824,119 @@ class CachedUserRealm(DaemonTestCase):
             self.assertEqual(c.ascii_login("carol", "apw").status_name, "PASS")
         self.assertEqual(requests, ["CHPW", "CHPW", "AUTH"])
         with open(d.stderr_path) as f:
-            pending = re.findall(r"CHPW records pending in realm dev: (yes|no)", f.read())
+            pending = re.findall(r"CHPW records pending: (yes|no)", f.read())
         self.assertEqual(pending, ["no", "no"])
+
+    def test_timed_out_password_change_expires_the_user_in_all_realms(self):
+        state = {"password": b"apw", "drop": ("CHPW",)}
+        module, requests = self.remote_peer(state)
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
+        body = "\tmavis cache timeout = 120\n" + module + backend + PERMIT + """
+	realm dev {
+		mavis cache timeout = 60
+		realm sub { }
+	}
+	realm lab { }
+"""
+        listen = {name: "realm = %s" % name for name in ("dev", "sub", "lab")}
+        d = self.start_daemon(body, listen=listen)
+        others = (None, "sub", "lab")
+        for listener in others:
+            with d.connect(listener=listener) as c:
+                self.assertEqual(c.ascii_login("alice", "apw").status_name, "PASS")
+        with d.connect(listener="dev") as c:
+            self.assertEqual(c.ascii_login("alice", "", data=["apw", "new", "new"]).status_name, "FAIL")
+        # the backend did the change, but its answer got lost
+        state["password"] = b"new"
+        results = {}
+        for listener in others:
+            with d.connect(listener=listener) as c:
+                results[listener or "default"] = c.ascii_login("alice", "apw").status_name
+        self.assertEqual(results, {"default": "FAIL", "sub": "FAIL", "lab": "FAIL"})
+        self.assertEqual(requests, ["AUTH"] * 3 + ["CHPW"] + ["AUTH"] * 3)
+
+    def test_timed_out_password_change_does_not_cache_an_auth_in_another_realm(self):
+        state = {"password": b"apw", "drop": ("CHPW",)}
+        module, requests = self.remote_peer(state)
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
+        body = "\tmavis cache timeout = 120\n" + module + backend + PERMIT
+        body += "\trealm dev { mavis cache timeout = 60 }\n"
+        d = self.start_daemon(body, listen={"dev": "realm = dev"})
+        with d.connect(listener="dev") as c:
+            self.assertEqual(c.ascii_login("alice", "", data=["apw", "new", "new"]).status_name, "FAIL")
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "apw").status_name, "PASS")
+        state["password"] = b"new"
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "apw").status_name, "FAIL")
+        self.assertEqual(requests, ["CHPW", "AUTH", "AUTH"])
+
+    def test_timeout_in_a_realm_without_a_cache_keeps_the_user_out_of_other_caches(self):
+        """Only the sibling realm "lab" has a cache period."""
+        state = {"password": b"apw", "drop": ("CHPW",)}
+        module, requests = self.remote_peer(state)
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
+        body = "\tmavis cache timeout = 0\n" + module + backend + PERMIT
+        body += "\trealm dev { }\n\trealm lab { mavis cache timeout = 60 }\n"
+        d = self.start_daemon(body, listen={"dev": "realm = dev", "lab": "realm = lab"})
+        with d.connect(listener="dev") as c:
+            self.assertEqual(c.ascii_login("alice", "", data=["apw", "new", "new"]).status_name, "FAIL")
+        with d.connect(listener="lab") as c:
+            self.assertEqual(c.ascii_login("alice", "apw").status_name, "PASS")
+        state["password"] = b"new"
+        with d.connect(listener="lab") as c:
+            self.assertEqual(c.ascii_login("alice", "apw").status_name, "FAIL")
+        self.assertEqual(requests, ["CHPW", "AUTH", "AUTH"])
+
+    def test_pending_password_change_expires_the_user_in_another_realm(self):
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
+        body = "\tmavis cache timeout = 120\n" + Stub.module(childs=(2, 2)) + backend + PERMIT
+        body += "\trealm dev { mavis cache timeout = 60 }\n"
+        d = self.start_daemon(body, listen={"dev": "realm = dev"})
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "apw"}})
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "apw").status_name, "PASS")
+        stub.set(users={"alice": {"password": "apw", "new_password": "new"}}, hold=2)
+        with d.connect(listener="dev") as c:
+            s = c.session()
+            self.assertEqual(s.start(user="alice").status_name, "GETPASS")
+            self.assertEqual(s.cont("").status_name, "GETDATA")
+            self.assertIn(s.cont("apw").status_name, ("GETPASS", "GETDATA"))
+            self.assertIn(s.cont("new").status_name, ("GETPASS", "GETDATA"))
+            s.send(tacacs.Packet.authen_continue("new"))
+            self.wait_for_requests(stub, 2)
+            # the backend can do the change before it answers: the old password must not come from the cache
+            stub.set(users={"alice": {"password": "new"}}, hold=2)
+            with d.connect() as other:
+                self.assertEqual(other.ascii_login("alice", "apw").status_name, "FAIL")
+            stub.release(2)
+            self.assertEqual(tacacs.AuthenReply(s.recv()).status_name, "PASS")
+        self.assertEqual([(e["type"], e["realm"]) for e in stub.requests()],
+                         [("AUTH", "default"), ("CHPW", "dev"), ("AUTH", "default")])
+
+    def test_password_change_makes_an_older_auth_of_another_realm_stale(self):
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
+        body = "\tmavis cache timeout = 120\n" + Stub.module(childs=(2, 2)) + backend + PERMIT
+        body += "\trealm dev { mavis cache timeout = 60 }\n"
+        d = self.start_daemon(body, listen={"dev": "realm = dev"})
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "apw"}}, hold=1)
+        with d.connect() as c:
+            session = c.session()
+            self.assertEqual(session.start(user="alice").status_name, "GETPASS")
+            session.send(tacacs.Packet.authen_continue("apw"))
+            self.wait_for_requests(stub, 1)
+            stub.set(users={"alice": {"password": "apw", "new_password": "new"}})
+            with d.connect(listener="dev") as other:
+                self.assertEqual(other.ascii_login("alice", "", data=["apw", "new", "new"]).status_name, "PASS")
+            stub.set(users={"alice": {"password": "new"}})
+            stub.release(1)
+            self.assertEqual(tacacs.AuthenReply(session.recv()).status_name, "PASS")
+        with d.connect() as c:
+            self.assertEqual(c.ascii_login("alice", "apw").status_name, "FAIL")
+        self.assertEqual([(e["type"], e["realm"]) for e in stub.requests()],
+                         [("AUTH", "default"), ("CHPW", "dev"), ("AUTH", "default")])
 
     def test_malformed_password_change_reply_keeps_older_auth_out_of_the_cache(self):
         module = Stub.module(childs=(2, 2), script="""
@@ -1821,7 +1986,7 @@ class CachedUserRealm(DaemonTestCase):
                     self.assertEqual(c.mschap("alice", "apw").status_name, "FAIL")
 
     def prefetched_reply_after_cache_change(self, method, event, info_profile="{ valid until = 2001-01-01 }",
-                                            reply_profile=None, status="FAIL"):
+                                            reply_profile=None, status="FAIL", chpw_listener=None):
         """The CHAP or MS-CHAP reply arrives after the cached INFO user of the session left the cache.
 
         Without reply_profile the reply has no profile, so only the INFO user has the account dates.
@@ -1838,7 +2003,8 @@ class CachedUserRealm(DaemonTestCase):
 """ % (tactype, action))
         backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
         backend += "\t%s backend = mavis prefetch\n" % {"chap": "chap", "mschap": "ms-chap"}[method]
-        d = self.start_daemon("\tmavis cache timeout = %d\n" % cache + module + backend + PERMIT)
+        d = self.start_daemon("\tmavis cache timeout = %d\n" % cache + module + backend + PERMIT + "\trealm dev { }\n",
+                              listen={"dev": "realm = dev"})
         stub = Stub(d)
         user = {"password": "apw", "new_password": "new", "profile": info_profile}
         stub.set(users={"alice": user}, result={"MSCH": "ACK"}, hold=2)
@@ -1846,7 +2012,7 @@ class CachedUserRealm(DaemonTestCase):
             pending = pool.submit(getattr(c, method), "alice", "apw")
             self.wait_for_requests(stub, 2)
             if event == "chpw":
-                with d.connect() as other:
+                with d.connect(listener=chpw_listener) as other:
                     other.ascii_login("alice", "", data=["apw", "new", "new"])
             else:
                 time.sleep(cache + 1.5)
@@ -1881,6 +2047,13 @@ class CachedUserRealm(DaemonTestCase):
     @unittest.skipUnless("openssl" in features(), "MS-CHAP needs a build with OpenSSL")
     def test_mschap_active_account_passes_after_a_password_change_in_the_session_realm(self):
         self.prefetched_reply_after_cache_change("mschap", "chpw", info_profile="{ }", status="PASS")
+
+    @unittest.skipUnless("openssl" in features(), "MS-CHAP needs a build with OpenSSL")
+    def test_mschap_keeps_info_expiry_after_a_password_change_in_another_realm(self):
+        self.prefetched_reply_after_cache_change("mschap", "chpw", chpw_listener="dev")
+
+    def test_chap_keeps_info_expiry_after_a_password_change_in_another_realm(self):
+        self.prefetched_reply_after_cache_change("chap", "chpw", chpw_listener="dev")
 
     def test_mfa_reply_keeps_the_groups_of_the_cached_user(self):
         """A group from INFO selects the users who need MFA; the CHAP and MFA replies have no groups."""
