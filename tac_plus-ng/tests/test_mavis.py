@@ -2287,6 +2287,58 @@ class MavisTextLiteral(DaemonTestCase):
         self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["zdave=w"]), r)
 
 
+@needs_loopback_net
+class ProfileParserInput(DaemonTestCase):
+    """Profile text of the backend goes through the parser of the configuration: bad text fails the login, the worker stays."""
+
+    CONFIG = Stub.module(childs=(1, 1)) + BACKEND + """
+	device mavis6 {
+		address = 127.0.0.6
+		mavis backend = yes
+	}
+""" + PERMIT
+
+    def assert_refused(self, profiles):
+        stub = Stub(self.daemon)
+        workers = self.daemon.workers()
+        for profile in profiles:
+            with self.subTest(profile=profile):
+                stub.set(users={"alice": {"password": "pw", "profile": profile}})
+                self.assertEqual(self.connect().pap("alice", "pw").status_name, "FAIL")
+        stub.set(users={"alice": {"password": "pw"}})
+        self.assertEqual(self.connect().pap("alice", "pw").status_name, "PASS")
+        self.assertEqual(self.daemon.workers(), workers)
+
+    def test_time_with_more_than_five_fields(self):
+        """A value and then "*" in the last field wrote a sixth field into the stack; text after five fields was ignored."""
+        self.assert_refused(['{ time t { " *0 2**" } }', '{ time t { "* * * * 1*" } }', '{ time t { "* * * * * 1" } }',
+                             '{ time t { "0 0 1 1 1 1" } }'])
+
+    def test_radius_attribute_without_a_dictionary(self):
+        """No RADIUS dictionary is loaded: the lookup of a radius[] attribute read through a NULL dictionary."""
+        self.assert_refused(["{ profile { script { if (radius[User-Name] == x) permit } } }",
+                             "{ profile { script { set radius[User-Name] = x permit } } }"])
+        stub = Stub(self.daemon)
+        stub.set(users={"alice": {"password": "pw"}}, hosts={"127.0.0.6": "{ key = hostkey script { if (radius[x] == y) permit } }"})
+        self.assertRejected(source="127.0.0.6", key="hostkey", msg="the daemon accepted the host")
+        stub.set(users={"alice": {"password": "pw"}}, hosts={"127.0.0.6": "{ key = hostkey }"})
+        self.assertEqual(self.connect(source="127.0.0.6", key="hostkey").pap("alice", "pw").status_name, "PASS")
+
+    def test_empty_block_in_a_script(self):
+        """An empty block is a statement that does nothing; before, the statement after it was written through NULL."""
+        stub = Stub(self.daemon)
+        for script, args in (("{} set priv-lvl = 15 permit", ["priv-lvl=15"]),
+                             ("{ { } {} } set priv-lvl = 15 permit", ["priv-lvl=15"]),
+                             # the statement after a block went to the first statement of the block, and replaced the others
+                             ("{ set priv-lvl = 15 set idletime = 5 } permit", ["priv-lvl=15", "idletime=5"])):
+            with self.subTest(script=script):
+                stub.set(users={"alice": {"password": "pw", "profile": "{ profile { script { %s } } }" % script}})
+                r = self.connect().author("alice", ["service=shell", "cmd="])
+                self.assertEqual((r.status_name, sorted(r.args)), ("PASS_ADD", sorted(args)), r)
+        stub.set(users={"alice": {"password": "pw"}}, hosts={"127.0.0.6": "{ key = hostkey script { {} permit } }"})
+        self.assertEqual(self.connect(source="127.0.0.6", key="hostkey").pap("alice", "pw").status_name, "PASS")
+
+
 class ProfileParseError(DaemonTestCase):
     """A backend profile that does not parse: a PAP client gets the default MAVIS_PARSE_ERROR message."""
 

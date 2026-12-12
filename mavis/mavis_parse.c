@@ -2735,6 +2735,8 @@ int parse_cron(struct mavis_tm *tm, char *t)
 	    t++;
 	    break;
 	case '*':
+	    if (valid || start > -1 || a[field] || (t[1] && t[1] != ' ' && t[1] != '\t' && t[1] != '\n'))
+		return 1;	// "*" is a whole field
 	    a[field] = ~0;
 	    field++;
 	    t++;
@@ -2800,6 +2802,8 @@ int parse_cron(struct mavis_tm *tm, char *t)
 		return 1;
 	}
     }
+    if (*t)
+	return 1;		// more than five fields
     if (start < 0)
 	start = val;
     if (valid)
