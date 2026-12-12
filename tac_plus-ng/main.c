@@ -80,6 +80,7 @@ static void die(int signum)
 
 int die_when_idle = 0;
 static struct context *ctx_spawnd = NULL;
+static void end_plain_udp_contexts(void);
 
 static void cleanup_spawnd(struct context *ctx __attribute__((unused)), int cur __attribute__((unused)))
 {
@@ -87,6 +88,7 @@ static void cleanup_spawnd(struct context *ctx __attribute__((unused)), int cur 
 	io_close(ctx->io, ctx_spawnd->sock);
 	ctx_spawnd = NULL;
     }
+    end_plain_udp_contexts();
 
     if (common_data.users_cur == 0 /*&& logs_flushed(config.default_realm) FIXME */ ) {
 	drop_mcx(config.default_realm);
@@ -138,6 +140,25 @@ void context_lru_append(struct context *ctx)
 	ctx_lru_first = ctx;
     ctx_lru_last = ctx;
     ctx->lru_next = NULL;
+}
+
+// The kernel gives the connected socket of a UDP client its datagrams while the context lives: end it, so the next one goes to spawnd.
+static void end_plain_udp_contexts(void)
+{
+    for (struct context * ctx = ctx_lru_first; ctx; ctx = ctx->lru_next) {
+#ifdef WITH_SSL
+	if (ctx->tls || ctx->use_dtls)	// a session, as TCP
+	    continue;
+#endif
+	if (ctx->udp != BISTATE_YES)
+	    continue;
+	if (ctx->out || ctx->delayed || RB_first(ctx->sessions)) {
+	    io_clr_i(ctx->io, ctx->sock);	// tac_write() ends it after the last reply
+	    ctx->dying = 1;
+	    ctx->udp_drain = 1;
+	} else
+	    cleanup_later(ctx);
+    }
 }
 
 struct scm_data_accept_ext {
@@ -319,7 +340,7 @@ static void periodics(struct context *ctx, int cur __attribute__((unused)))
 
 static void periodics_ctx(struct context *ctx, int cur __attribute__((unused)))
 {
-    if (!ctx->out && !ctx->delayed) {
+    if (!ctx->out && !ctx->delayed && !(ctx->udp_drain && RB_first(ctx->sessions))) {	// replies still to send
 	if ((ctx->udp == BISTATE_NO) && (ctx->host->tcp_timeout || ctx->dying) && (ctx->last_io + ctx->host->tcp_timeout < io_now.tv_sec)) {
 	    cleanup(ctx, ctx->sock);
 	    return;
@@ -346,7 +367,9 @@ static void periodics_ctx(struct context *ctx, int cur __attribute__((unused)))
 
     tac_script_expire_exec_context(ctx);
 
-    if ((ctx->host->cleanup_when_idle == TRISTATE_YES) && !ctx->out && !ctx->delayed &&
+    if (ctx->udp_drain && !ctx->out && !ctx->delayed && !RB_first(ctx->sessions))	// the last session expired
+	cleanup(ctx, ctx->sock);
+    else if ((ctx->host->cleanup_when_idle == TRISTATE_YES) && !ctx->out && !ctx->delayed &&
 	!RB_first(ctx->sessions) && !RB_first(ctx->shellctxcache) &&
 	ctx->eap_hold_until < io_now.tv_sec)
 	cleanup(ctx, ctx->sock);
