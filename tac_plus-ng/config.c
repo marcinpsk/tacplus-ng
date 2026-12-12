@@ -7713,6 +7713,10 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
     ui_method = NULL;
 #endif
     SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
+#ifndef OPENSSL_IS_BORINGSSL
+    if (dtls)
+	dtls_cookie_callbacks(ctx);
+#endif
 
     char *sslkeylogfile = getenv("SSLKEYLOGFILE");
     if (sslkeylogfile) {

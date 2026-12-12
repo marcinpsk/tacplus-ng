@@ -115,6 +115,10 @@ int spawnd_spawn_child(pid_t * pidp)
 	logerr("socketpair (%s:%d)", __FILE__, __LINE__);
 	exit(EX_OSERR);
     }
+    if (spawnd_send_secret(socks[0])) {
+	logerr("send (%s:%d)", __FILE__, __LINE__);
+	exit(EX_OSERR);
+    }
 
     switch ((pid = fork())) {
     case 0:
@@ -210,6 +214,10 @@ static void recv_childmsg(struct spawnd_context *ctx, int cur)
 	    break;
 	case SCM_UDPRETURN:
 	    spawnd_udp_return((struct scm_data_udpreturn *) &u);
+	    break;
+	case SCM_UDPUSER:	// a DTLS 1.3 handshake after the cookie: a user again, after its SCM_DONE
+	    common_data.users_cur += ((struct scm_data *) &u.sd)->count, ctx->use += ((struct scm_data *) &u.sd)->count;
+	    spawnd_users_limit();
 	    break;
 	default:
 	    logmsg("Child used unknown message type %d", (int) u.sd.type);

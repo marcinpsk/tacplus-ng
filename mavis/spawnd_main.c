@@ -203,6 +203,71 @@ struct spawnd_context *spawnd_new_context(struct io_context *io)
     return c;
 }
 
+#define LISTEN_FDS "SPAWND_LISTEN_FDS"
+#define SECRET_FD "SPAWND_SECRET_FD"	// the image after a SIGHUP: the socket with the secret
+static int after_sighup = 0;	// LISTEN_FDS was in the environment
+
+// The secret of the DTLS cookies of tac_plus-ng. No environment holds it: /proc/<pid>/environ shows that of a new process.
+// The image after a SIGHUP keeps it: with a new one, DTLSv1_listen() refuses the next ClientHello (message_seq 2).
+static u_char secret[SCM_SECRET_LEN];
+static int secret_ok = 0;
+
+static void spawnd_secret(void)
+{
+    char *e = getenv(SECRET_FD);
+    if (e && after_sighup) {	// else a value from the environment of spawnd: not our socket
+	char *t;
+	long fd = strtol(e, &t, 10);
+	if (t != e && !*t && fd > -1 && fd < INT_MAX) {
+	    secret_ok = read((int) fd, secret, sizeof(secret)) == (ssize_t) sizeof(secret);
+	    close((int) fd);
+	}
+	if (!secret_ok)
+	    logerr("%s: no secret of the image before the SIGHUP, a new one (%s:%d)", SECRET_FD, __FILE__, __LINE__);
+    }
+    unsetenv(SECRET_FD);
+    if (secret_ok)
+	return;
+    int fd = open("/dev/urandom", O_RDONLY);
+    secret_ok = fd > -1 && read(fd, secret, sizeof(secret)) == (ssize_t) sizeof(secret);
+    if (fd > -1)
+	close(fd);
+    if (!secret_ok)
+	logerr("/dev/urandom: no secret for the workers (%s:%d)", __FILE__, __LINE__);
+}
+
+// The first message on the socket s of a new worker, before fork(). Without a secret, there is no SCM_SECRET.
+int spawnd_send_secret(int s)
+{
+    struct scm_data_secret sd = {.type = SCM_SECRET };
+    if (!secret_ok)
+	return 0;
+    memcpy(sd.secret, secret, sizeof(sd.secret));
+    int res = send(s, &sd, sizeof(sd), 0) == (ssize_t) sizeof(sd) ? 0 : -1;
+    memset(&sd, 0, sizeof(sd));
+    return res;
+}
+
+// A worker takes SCM_SECRET from its socket to spawnd. Without it (tactrace.pl), the first message stays.
+static void scm_secret_take(void)
+{
+    struct scm_data_secret sd = { 0 };
+    ssize_t len;
+    do
+	len = recv(0, &sd, sizeof(sd), MSG_PEEK | MSG_DONTWAIT);
+    while (len < 0 && errno == EINTR);
+    if (len == (ssize_t) sizeof(sd) && sd.type == SCM_SECRET && recv(0, &sd, sizeof(sd), MSG_DONTWAIT) == (ssize_t) sizeof(sd)) {
+	memcpy(secret, sd.secret, sizeof(secret));
+	secret_ok = 1;
+    }
+    memset(&sd, 0, sizeof(sd));
+}
+
+const u_char *scm_secret(void)
+{
+    return secret_ok ? secret : NULL;
+}
+
 int spawnd_note_listener(sockaddr_union *sa __attribute__((unused)), void *data)
 {
     spawnd_data.listener_arr = Xrealloc(spawnd_data.listener_arr, (spawnd_data.listeners_max + 1) * sizeof(struct spawnd_context *));
@@ -216,8 +281,6 @@ int spawnd_note_listener(sockaddr_union *sa __attribute__((unused)), void *data)
  * the new image takes them over, so the ports stay open during a reload.
  * Their descriptors are passed in the environment.
  */
-#define LISTEN_FDS "SPAWND_LISTEN_FDS"
-
 static int *inherited = NULL;
 static int inherited_cur = 0;
 
@@ -236,12 +299,27 @@ char **spawnd_keep_listeners(void)
 
     while (common_data.envp[n])
 	n++;
-    char **envp = Xcalloc(n + 2, sizeof(char *));
+    char **envp = Xcalloc(n + 3, sizeof(char *));
     n = 0;
     for (char **v = common_data.envp; *v; v++)
-	if (strncmp(*v, LISTEN_FDS "=", sizeof(LISTEN_FDS)))
+	if (strncmp(*v, LISTEN_FDS "=", sizeof(LISTEN_FDS)) && strncmp(*v, SECRET_FD "=", sizeof(SECRET_FD)))
 	    envp[n++] = *v;
-    envp[n] = e;
+    envp[n++] = e;
+    // a socket pair, not a pipe: another process cannot open it through /proc/<pid>/fd; sp[0] stays open across execve()
+    int sp[2];
+    if (secret_ok && socketpair(AF_UNIX, SOCK_STREAM, 0, sp))
+	logerr("socketpair: the image after the SIGHUP makes a new secret (%s:%d)", __FILE__, __LINE__);
+    else if (secret_ok) {
+	if (write(sp[1], secret, sizeof(secret)) == (ssize_t) sizeof(secret)) {
+	    size_t secret_len = sizeof(SECRET_FD "=") + 12;
+	    envp[n] = Xcalloc(1, secret_len);
+	    snprintf(envp[n], secret_len, "%s=%d", SECRET_FD, sp[0]);
+	} else {
+	    logerr("write: the image after the SIGHUP makes a new secret (%s:%d)", __FILE__, __LINE__);
+	    close(sp[0]);
+	}
+	close(sp[1]);
+    }
     return envp;
 }
 
@@ -250,6 +328,7 @@ static void get_inherited(void)
     char *e = getenv(LISTEN_FDS);
     if (!e)
 	return;
+    after_sighup = 1;
     while (*e) {
 	char *t;
 	long fd = strtol(e, &t, 10);
@@ -514,6 +593,8 @@ static int fd0_socktype(int *socktype)
     exit(EX_OSERR);
 }
 
+extern char **environ;
+
 int spawnd_main(int argc, char **argv, char **envp, char *id)
 {
     mavis_check_version(MAVIS_API_VERSION, MAVIS_TOKEN_VERSION);
@@ -580,6 +661,7 @@ int spawnd_main(int argc, char **argv, char **envp, char *id)
     spawnd_data.track_data.tracking_size = 1024;
 
     get_inherited();
+    spawnd_secret();	// before the configuration, which can take long to read
 
     // a listener kept across SIGHUP may sit on descriptor 0 -- that's no inetd
     if (!inherited_cur && !fd0_socktype(&socktype))
@@ -705,7 +787,7 @@ int spawnd_main(int argc, char **argv, char **envp, char *id)
 	exit(WEXITSTATUS(status));
     }
 
-    setproctitle_init(argv, envp);
+    setproctitle_init(argv, environ);	// not envp: setenv of the configuration can have moved the environment
 
     umask(022);
 
@@ -839,10 +921,11 @@ void scm_main(int argc, char **argv, char **envp)
 
     if (fd0_socktype(&socktype) || socktype != SOCK_DGRAM) {
 	spawnd_main(argc, argv, envp, "spawnd");
-	if (common_data.singleprocess)
-	    return;
-	exit(0);
+	if (!common_data.singleprocess)
+	    exit(0);
+	return;
     }
+    scm_secret_take();
 
     while ((c = getopt(argc, argv, "vPd:D")) != EOF)
 	switch (c) {
