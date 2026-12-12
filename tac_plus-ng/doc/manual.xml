@@ -2055,9 +2055,10 @@ enable user acl = custom_enable_acl</screen>
                 the MD4 hash of the NT password hash. The
                 <literal>mavis_tacplus-ng_ntlmauth.pl</literal> adapter sets this
                 prefix for the session key from Samba.</para>
-            <para>With a positive MAVIS cache timeout, the daemon keeps the current user for an MSCH reply.
-                It also checks the account validity dates in the final reply.
-                The current user retains its groups, profile and cached login password.</para>
+            <para>When MAVIS caching is enabled, the daemon keeps the current user for an MSCH reply.
+                The current user retains its groups, profile and cached login password.
+                When caching is disabled, the user of the MSCH reply replaces the user of the INFO reply.
+                In both cases, the daemon checks the account validity dates in the final reply.</para>
             <para>This directive implies <literal>user backend =
                 mavis</literal>.</para>
           </listitem>

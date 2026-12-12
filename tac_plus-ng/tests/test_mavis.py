@@ -1960,6 +1960,31 @@ class CachedUserRealm(DaemonTestCase):
             self.assertEqual(c.mschap("alice", "apw").status_name, "FAIL")
 
     @unittest.skipUnless("openssl" in features(), "MS-CHAP needs a build with OpenSSL")
+    def test_mschap_without_caching_in_the_child_realm_replaces_the_info_user(self):
+        module = Stub.module(childs=(1, 1), script="""
+        script out {
+            if ($$TACTYPE == MSCH) { unset $$MEMBEROF unset $$TACMEMBER unset $$TACPROFILE }
+        }
+""")
+        # a child realm takes a cache timeout below 11 as no caching
+        body = "\tmavis cache timeout = 120\n\tms-chap backend = mavis prefetch\n" + module + BACKEND + """
+        group blocked { }
+        realm dev { mavis cache timeout = 5 }
+        ruleset { rule { script { if (memberof == "cn=blocked,dc=example" || member == blocked) { deny } permit } } }
+"""
+        d = self.start_daemon(body, listen={"dev": "realm = dev"})
+        stub = Stub(d)
+        for info in ({"memberof": ["cn=blocked,dc=example"]}, {"member": ["blocked"]}):
+            stub.set(users={"alice": dict(password="apw", **info)}, result={"MSCH": "ACK"})
+            before = stub.count()
+            with d.connect(listener="dev") as c:
+                self.assertEqual(c.mschap("alice", "apw").status_name, "PASS", info)
+            self.assertEqual([(e["type"], e["realm"]) for e in stub.requests()[before:]], [("INFO", "dev"), ("MSCH", "dev")])
+        # with caching, the default realm keeps the INFO user and its groups
+        with d.connect() as c:
+            self.assertEqual(c.mschap("alice", "apw").status_name, "FAIL")
+
+    @unittest.skipUnless("openssl" in features(), "MS-CHAP needs a build with OpenSSL")
     def test_mschap_does_not_repeat_an_unknown_info_group(self):
         module = Stub.module(childs=(1, 1), script="""
         script out {
