@@ -30,6 +30,7 @@
 
 import os
 import select
+import signal
 import socket
 import struct
 import subprocess
@@ -730,6 +731,30 @@ class DroppedDatagram(DaemonTestCase):
         r = c.access_request("alice", "alicepw", message_authenticator=True)
         self.assertEqual(r.code_name, "Access-Accept", r)
 
+    @unittest.skipUnless(LINUX, "the user count of spawnd from its process title")
+    @needs_loopback_net
+    def test_request_that_waits_on_the_socket_of_a_dropped_datagram(self):
+        """The worker gives back the datagrams that wait on the socket of a dropped datagram, also those of its client.
+
+        The client sends a request while the worker has not read its first, bad, datagram: the request waits on the
+        socket that spawnd connected to the client. The worker closed that socket with the request on it.
+        """
+        d = self.start_daemon(POLICY, udp=True)
+        (worker,) = d.workers()
+        os.kill(worker, signal.SIGSTOP)
+        self.addCleanup(os.kill, worker, signal.SIGCONT)
+        c = self.radius(SECRET, daemon=d, source=NAS)
+        self.bad(c)
+        deadline = time.monotonic() + 5.0
+        while d.users() != 1 and time.monotonic() < deadline:
+            select.select([], [], [], 0.05)
+        self.assertEqual(d.users(), 1, "spawnd did not pass the bad datagram")
+        req = c.pap_request("alice", "alicepw")
+        c.send_raw(req.encode(c.secret, message_authenticator=True))
+        os.kill(worker, signal.SIGCONT)
+        r = c.reply(req)
+        self.assertEqual(r.code_name, "Access-Accept", r)
+
     @needs_udp_diag
     @needs_loopback_net
     def test_bad_datagrams_leave_no_socket_open(self):
@@ -767,6 +792,48 @@ class DroppedDatagram(DaemonTestCase):
     def test_datagram_without_a_dictionary_keeps_the_least_recently_used_connection(self):
         self.assertLruConnectionKept("", radius.Packet(radius.ACCESS_REQUEST).encode())
 
+    @unittest.skipUnless(LINUX, "the user count of spawnd from its process title")
+    @needs_udp_diag
+    @needs_loopback_net
+    def test_datagram_shorter_than_the_header_gets_no_context(self):
+        """A datagram with a RADIUS length field equal to its size, but shorter than the RADIUS header, is dropped.
+
+        It made a context that waited for the rest of the header, with a user.
+        """
+        d = self.start_daemon(POLICY, udp=True)
+        for datagram in (b"\x01\x00\x00\x04", b"\x01\x00\x00\x13" + bytes(15)):
+            with self.subTest(len(datagram)):
+                self.radius(SECRET, daemon=d, source=NAS).send_raw(datagram)
+                self.wait_udp_listener_read(d)
+                # spawnd passed the datagram before the connection: after the answer, the worker has read it
+                with d.connect() as c:
+                    self.assertFalse(c.pap("nobody", "x").ok)
+                deadline = time.monotonic() + 3.0
+                while d.users() and time.monotonic() < deadline:
+                    select.select([], [], [], 0.05)
+                self.assertEqual(d.users(), 0, "users of spawnd")
+
+    @needs_loopback_net
+    def test_request_after_a_header_only_request(self):
+        """A request of only a RADIUS header has no data to read: the context must not take the next request for it.
+
+        The read of the empty data waited for the next datagram, took it, and ended the context.
+        """
+        c = self.radius(SECRET, source=NAS)
+        req = c.pap_request("alice", "alicepw")
+        c.send_raw(radius.Packet(radius.ACCESS_REQUEST, identifier=(req.identifier + 1) % 256).encode())
+        c.send_raw(req.encode(c.secret, message_authenticator=True))
+        # a build without OpenSSL does not ask for a Message-Authenticator, and answers the header-only request too
+        r = None
+        for _ in range(2):
+            try:
+                r = c.reply(req)
+                break
+            except radius.ProtocolError:
+                continue
+        self.assertIsNotNone(r, "no reply to the request after the header-only request")
+        self.assertEqual(r.code_name, "Access-Accept", r)
+
     @needs_udp_diag
     @needs_loopback_net
     def test_bad_datagrams_do_not_use_up_the_user_limit(self):
@@ -777,6 +844,130 @@ class DroppedDatagram(DaemonTestCase):
             self.bad(self.radius(SECRET, daemon=d, source=NAS))
         # a datagram that comes while spawnd binds a reply socket goes to that socket: wait until they are gone
         self.assertReplySocketsClosed(before, d)
+        r = self.radius(SECRET, daemon=d, source=NAS).access_request("alice", "alicepw", message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Accept", r)
+
+
+@needs_loopback_net
+class ClientBurst(DaemonTestCase):
+    """Many new RADIUS/UDP clients at once: each request goes to the context of its own client.
+
+    spawnd binds a socket for a new client to the address and port of the
+    listener, and then connects it to the client. A datagram of another client
+    that came between the two stayed on that socket, and the worker read it
+    in the wrong context: the Message-Authenticator check failed, and that
+    client got no reply.
+    """
+
+    CLIENTS = 200
+
+    def burst(self, d):
+        """Every client sends its request before any reply is read; the failures, as text."""
+        clients = []
+        try:
+            for _ in range(self.CLIENTS):
+                clients.append(d.radius(SECRET, source=NAS))
+            requests = [c.pap_request("alice", "alicepw") for c in clients]
+            for c, req in zip(clients, requests):
+                c.send_raw(req.encode(c.secret, message_authenticator=True))
+            deadline = time.monotonic() + 10.0
+            failed = []
+            for c, req in zip(clients, requests):
+                c.sock.settimeout(max(0.1, deadline - time.monotonic()))
+                try:
+                    r = c.reply(req)
+                    if r.code_name != "Access-Accept":
+                        failed.append(r.code_name)
+                except (TimeoutError, radius.ProtocolError) as e:
+                    failed.append(type(e).__name__)
+            return failed
+        finally:
+            for c in clients:
+                c.close()
+
+    @unittest.skipUnless("openssl" in features(), "the Message-Authenticator needs a build with OpenSSL")
+    def test_many_clients_at_once(self):
+        d = self.start_daemon(POLICY, udp=True, spawnd="\tspawn { users max = %d }\n" % (4 * self.CLIENTS))
+        for _ in range(3):
+            failed = self.burst(d)
+            self.assertEqual(failed, [], "%d of %d clients got no Access-Accept" % (len(failed), self.CLIENTS))
+
+    @unittest.skipUnless("openssl" in features(), "the Message-Authenticator needs a build with OpenSSL")
+    @unittest.skipUnless(LINUX, "workers through /proc")
+    def test_many_clients_at_once_with_two_workers(self):
+        d = self.start_daemon(POLICY, udp=True,
+                              spawnd="\tspawn { instances min = 2 instances max = 2 users max = %d }\n" % (2 * self.CLIENTS))
+        self.assertEqual(len(d.workers()), 2)
+        for _ in range(3):
+            failed = self.burst(d)
+            self.assertEqual(failed, [], "%d of %d clients got no Access-Accept" % (len(failed), self.CLIENTS))
+
+
+def shared_sockets(pid):
+    """The descriptors of pid that share one socket, other than its socket to spawnd (descriptor 0 and a dup())."""
+    links = {}
+    for fd in os.listdir("/proc/%d/fd" % pid):
+        try:
+            link = os.readlink("/proc/%d/fd/%s" % (pid, fd))
+        except FileNotFoundError:
+            continue
+        if link.startswith("socket:"):
+            links.setdefault(link, []).append(int(fd))
+    return sorted(fds for fds in links.values() if len(fds) > 1 and 0 not in fds)
+
+
+@needs_loopback_net
+@unittest.skipUnless(LINUX, "descriptors through /proc")
+class NewWorkerForADatagram(DaemonTestCase):
+    """spawnd starts a worker for the datagram of a new UDP client: that worker must not get a copy of the client socket.
+
+    spawnd made the socket of a UDP client without FD_CLOEXEC. A worker that
+    spawnd started while the socket was open kept a copy across exec(). The
+    copy kept the socket open after the context ended, and the later
+    datagrams of that client address and port went to a socket nobody read.
+    """
+
+    def test_new_worker_has_one_copy_of_the_client_socket(self):
+        d = self.start_daemon(POLICY, udp=True, spawnd="\tspawn { instances min = 1 instances max = 2 users min = 1 }\n")
+        (first,) = d.workers()
+        c = self.connect(daemon=d)  # the only worker reaches "users min"
+        deadline = time.monotonic() + 5.0
+        while d.users() != 1 and time.monotonic() < deadline:
+            select.select([], [], [], 0.05)
+        r = self.radius(SECRET, daemon=d, source=NAS).access_request("alice", "alicepw", message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        (new,) = [pid for pid in d.workers() if pid != first]
+        # the context of the client is open: the worker has the socket that spawnd passed, and nothing more
+        self.assertEqual(shared_sockets(new), [], "descriptors of the new worker that share one socket")
+        c.close()
+
+
+@needs_loopback_net
+@unittest.skipUnless(LINUX, "the user count of spawnd from its process title")
+class DatagramAtTheUserLimit(DaemonTestCase):
+    """With "overload = close", spawnd reads its listeners at the user limit: a datagram of a new client is dropped.
+
+    spawnd gave the datagram to the worker selection, which found no worker
+    with a free user slot, and spawnd exited.
+    """
+
+    def test_datagram_at_the_user_limit_is_dropped(self):
+        d = self.start_daemon(POLICY, udp=True,
+                              spawnd="\toverload = close\n\tspawn { instances min = 1 instances max = 1 users max = 2 }\n")
+        held = [self.connect(daemon=d) for _ in range(2)]  # both user slots
+        for c in held:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+        deadline = time.monotonic() + 5.0
+        while d.users() != 2 and time.monotonic() < deadline:
+            select.select([], [], [], 0.05)
+        with self.assertRaises(TimeoutError):
+            self.radius(SECRET, daemon=d, source=NAS, timeout=2.0).access_request("alice", "alicepw", message_authenticator=True)
+        self.assertIsNone(d.proc.poll(), "spawnd exited")
+        for c in held:
+            c.close()
+        deadline = time.monotonic() + 5.0
+        while d.users() != 0 and time.monotonic() < deadline:
+            select.select([], [], [], 0.05)
         r = self.radius(SECRET, daemon=d, source=NAS).access_request("alice", "alicepw", message_authenticator=True)
         self.assertEqual(r.code_name, "Access-Accept", r)
 
