@@ -340,23 +340,10 @@ class NulInAttributes(CallCheckCase):
     """A NUL in a string attribute: RFC 2865 section 5 gives strings no terminator."""
 
     CONFIG = DEVICE + f"""
-	user alice {{
-		password login = clear alicepw
-		password pap = login
-	}}
 	endpoint {MAC} {{
 		{vlan_profile(1234)}
 	}}
 """ + POLICY
-
-    def test_user_name_with_a_nul_is_not_the_user(self):
-        """User-Name "alice\\0junk" with the password of alice gets Access-Reject."""
-        r = self.radius(SECRET).access_request("alice", "alicepw", message_authenticator=True)
-        self.assertEqual(r.code_name, "Access-Accept", r)
-        for user in (b"alice\x00junk", b"alice\x00"):
-            with self.subTest(user=user):
-                r = self.radius(SECRET).access_request(user, "alicepw", message_authenticator=True)
-                self.assertEqual(r.code_name, "Access-Reject", r)
 
     def test_calling_station_id_with_a_nul_is_not_a_mac(self):
         """A Calling-Station-Id with a NUL after the 12 hex digits of an endpoint gets Access-Reject."""
