@@ -10,9 +10,9 @@ Calling-Station-Id is a MAB request: the daemon looks for the endpoint
 of that MAC address, locally or in the MAVIS backend.
 """
 
-import select
 import struct
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 from tactest import DaemonTestCase, Stub, needs_loopback_net, radius
 from tactest.daemon import parse_only
@@ -400,21 +400,17 @@ class MabFailAndTheAckOfAnotherSession(CallCheckCase):
         user = MAC.replace(":", "")
         profile = {user: {"profile": "{ %s }" % vlan_profile(1234)}}
         stub.set(users=profile, result={"MAB": "NAK"}, hold=1)
-        a = self.radius(SECRET)
-        request_a = radius.Packet(radius.ACCESS_REQUEST)
-        request_a.attributes = [(radius.USER_NAME, user.encode()),
-                                (radius.USER_PASSWORD, radius.encrypt_password(user, a.secret, request_a.authenticator)),
-                                (SERVICE_TYPE, CALL_CHECK), (CALLING_STATION_ID, MAC.encode())]
-        a.send_raw(request_a.encode(a.secret, message_authenticator=True))
-        self.assertTrue(wait_until(lambda: stub.requests()), "the backend did not get the MAB request of A")
-        # the answer of B: ACK, not held; the child of A keeps the FAIL until the release
-        stub.set(users=profile, result={"MAB": "ACK"})
-        b = mab(self.radius(SECRET))
-        self.assertEqual(b.code_name, "Access-Accept", b)
-        self.assertEqual(b.get(TUNNEL_PRIVATE_GROUP_ID), [b"1234"])
-        self.assertEqual(select.select([a.sock], [], [], 0)[0], [], "A got a reply before the backend answered A")
-        stub.release(1)
-        r = a.receive(request_a)
+        with ThreadPoolExecutor(1) as pool:
+            a = pool.submit(mab, self.radius(SECRET))
+            self.assertTrue(wait_until(lambda: stub.requests()), "the backend did not get the MAB request of A")
+            # the answer of B: ACK, not held; the child of A keeps the FAIL until the release
+            stub.set(users=profile, result={"MAB": "ACK"})
+            b = mab(self.radius(SECRET))
+            self.assertEqual(b.code_name, "Access-Accept", b)
+            self.assertEqual(b.get(TUNNEL_PRIVATE_GROUP_ID), [b"1234"])
+            self.assertFalse(a.done(), "A got a reply before the backend answered A")
+            stub.release(1)
+            r = a.result()
         journal = stub.requests()
         self.assertEqual([(e["type"], e["result"]) for e in journal], [("MAB", "NAK"), ("MAB", "ACK")])
         self.assertNotEqual(journal[0]["pid"], journal[1]["pid"])
