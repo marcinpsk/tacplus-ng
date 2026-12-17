@@ -1023,6 +1023,23 @@ class HarnessScans(unittest.TestCase):
         self.assertEqual(proc.returncode, 0,
                          "single process daemon was killed instead of exiting on SIGTERM")
 
+    def test_catches_sigterm(self):
+        """The readiness check of a single-process daemon sees the SIGTERM handler on every platform."""
+        script = ("import signal, sys, time\n"
+                  "if sys.argv[1] == 'handler': signal.signal(signal.SIGTERM, lambda *a: None)\n"
+                  "print(flush=True)\n"
+                  "time.sleep(60)\n")
+        for mode, expected in (("handler", True), ("default", False)):
+            with self.subTest(mode=mode):
+                proc = subprocess.Popen([sys.executable, "-c", script, mode], stdout=subprocess.PIPE)
+                self.addCleanup(proc.wait)
+                self.addCleanup(proc.kill)
+                proc.stdout.readline()
+                self.assertEqual(daemon.catches_sigterm(proc.pid), expected)
+                proc.kill()
+                proc.wait()
+                self.assertFalse(daemon.catches_sigterm(proc.pid))
+
     def test_libressl_counts_as_openssl(self):
         for out, expected in (
                 ("tac_plus-ng version x/PCRE2/ARES 1.27.0/OpenSSL 3.0.13/CRYPTO",
