@@ -1725,6 +1725,10 @@ def gone(pid):
     return False
 
 
+# the ps options of hang_report() in ci-bsd: the BSDs and procps have them, BusyBox does not
+PS_CPU_TIME = subprocess.run(["ps", "-ax", "-o", "pid,stat,wchan,time"], stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL).returncode == 0
+
 # a pytest summary line, then a Python process that sleeps and its pid in sleeper.pid
 SLEEPER = ('echo "=== 1 passed in 0.01s ==="\n'
            '"%s" -c "import os, time; open(\'sleeper.pid\', \'w\').write(str(os.getpid())); time.sleep(300)"' % sys.executable)
@@ -1787,7 +1791,10 @@ class CiBsdWatch(unittest.TestCase):
             self.assertRegex(report, r"\b%d\b" % pid)
             # a second CPU time sample tells a process that runs from one that is not scheduled
             self.assertIn("after 1 s:", report)
-            self.assertRegex(report.split("after 1 s:")[1], r"(?m)^\s*%d\s.*\d:\d\d" % pid)
+            with self.subTest("CPU time"):
+                if not PS_CPU_TIME:
+                    self.skipTest("ps has no -ax -o time (BusyBox); ci-bsd runs only on the BSDs")
+                self.assertRegex(report.split("after 1 s:")[1], r"(?m)^\s*%d\s.*\d:\d\d" % pid)
             self.assertTrue(gone(pid))
 
     def test_a_run_near_the_time_limit_gets_a_report_and_goes_on(self):
