@@ -1739,7 +1739,7 @@ class CiBsdWatch(unittest.TestCase):
 
     def watch(self, tmp, run_tests, **settings):
         stub_checkout(tmp, run_tests, ["ci-bsd"])
-        env = dict(os.environ, SUMMARY_WAIT="1", ABORT_WAIT="1", TACTEST_PREFIX=tmp, TACTEST_TIMEOUT="600")
+        env = dict(os.environ, SUMMARY_WAIT="1", ABORT_WAIT="1", REPORT_WAIT="1", TACTEST_PREFIX=tmp, TACTEST_TIMEOUT="600")
         env.update(settings)
         p = run_session(["sh", os.path.join(tmp, "tac_plus-ng", "tests", "ci-bsd"), "watch"], 60, cwd=tmp, env=env)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
@@ -1766,7 +1766,11 @@ class CiBsdWatch(unittest.TestCase):
             with open(os.path.join(tmp, "sleeper.pid")) as f:
                 pid = int(f.read())
             with open(os.path.join(tmp, "build", "hang-report.log")) as f:
-                self.assertRegex(f.read(), r"\b%d\b" % pid)
+                report = f.read()
+            self.assertRegex(report, r"\b%d\b" % pid)
+            # a second CPU time sample tells a process that runs from one that is not scheduled
+            self.assertIn("after 1 s:", report)
+            self.assertRegex(report.split("after 1 s:")[1], r"(?m)^\s*%d\s.*\d:\d\d" % pid)
             self.assertTrue(gone(pid))
 
     def test_a_run_near_the_time_limit_gets_a_report_and_goes_on(self):

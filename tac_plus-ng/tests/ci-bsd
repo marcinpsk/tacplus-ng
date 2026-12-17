@@ -12,7 +12,7 @@
 #   watch    only run run-tests, as run does (test_harness.py tests it)
 #
 # Environment: OPENSSL_PREFIX, OPENSSL_VERSION, PYTHON_PREFIX, PYTHON_VERSION, TACTEST_TIMEOUT;
-# SUMMARY_WAIT and ABORT_WAIT (seconds) for the tests of watch
+# SUMMARY_WAIT, ABORT_WAIT and REPORT_WAIT (seconds) for the tests of watch
 
 set -e
 unset CDPATH
@@ -20,6 +20,7 @@ cd "$(dirname "$0")/../.."
 TOP=$PWD
 SUMMARY_WAIT=${SUMMARY_WAIT:-120}
 ABORT_WAIT=${ABORT_WAIT:-30}
+REPORT_WAIT=${REPORT_WAIT:-10}
 
 now() {
 	date +%s
@@ -47,8 +48,7 @@ prepare() {
 		cd "Python-$PYTHON_VERSION"
 		./configure --prefix="$PYTHON_PREFIX" --with-openssl="$OPENSSL_PREFIX" --with-openssl-rpath=auto
 		gmake -j4
-		# the install compiles the library with parallel Python processes; one run did not end
-		export PYTHONFAULTHANDLER=1
+		# the install compiles the library with parallel Python processes; runs did not end
 		watched 1200 gmake install
 		cd ..
 		rm -rf "Python-$PYTHON_VERSION" "Python-$PYTHON_VERSION.tgz"
@@ -69,12 +69,23 @@ descendants() {
 	done
 }
 
-# the processes, and the kernel stack and open files of process $1 and each process under it
+# the processes, their CPU time again after $REPORT_WAIT s, and the native stack (lldb), kernel stack
+# and open files of process $1 and each process under it
 hang_report() {
-	echo "processes: $1 $(descendants "$1" | tr "\n" " ")"
-	ps -axww -o pid,ppid,pgid,stat,wchan,command || true
-	for p in "$1" $(descendants "$1"); do
+	report="$1 $(descendants "$1" | tr '\n' ' ')"
+	echo "processes: $report"
+	ps -axww -o pid,ppid,pgid,stat,wchan,time,command || true
+	# a process in state R that gets no CPU time is not scheduled, else it runs without end
+	sleep "$REPORT_WAIT"
+	echo "after $REPORT_WAIT s:"
+	ps -ax -o pid,stat,wchan,time | awk -v pids=" $report " 'NR == 1 || index(pids, " " $1 " ")' || true
+	if command -v procstat >/dev/null; then
+		sysctl kern.eventtimer.timer kern.timecounter.hardware || true
+	fi
+	for p in $report; do
 		if command -v procstat >/dev/null; then
+			# compileall runs with python -E, which ignores PYTHONFAULTHANDLER
+			timeout 60 lldb --batch -p "$p" -o "thread backtrace all" || true
 			procstat -kk "$p" || true
 			procstat -f "$p" || true
 		else
