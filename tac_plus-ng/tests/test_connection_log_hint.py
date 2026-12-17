@@ -45,6 +45,7 @@ minor or major version, a stray sequence number.
 """
 
 import re
+import socket
 import time
 import unittest
 
@@ -54,7 +55,7 @@ from test_tls import DEVICES, TLS_REALM, TlsTestCase, policy
 CONNECTION_LOG = """
 	log connection {
 		destination = "$tmp/connection.log"
-		connection format = "$${msgid}|$${hint}"
+		connection format = "$${msgid}|$${peer.address}|$${server.port}|$${hint}"
 	}
 	connection log = connection
 """
@@ -83,7 +84,7 @@ POLICY = CONNECTION_LOG + """
 	}
 """
 
-RECORD = re.compile(r"(CONN-[A-Z]+)\|(.*)$")
+RECORD = re.compile(r"(CONN-[A-Z]+)\|([^|]*)\|([^|]*)\|(.*)$")
 
 
 class HintMixin:
@@ -95,6 +96,8 @@ class HintMixin:
         The test waits for CONN-STOP so that it can't spill into the next test.
         """
         offset = self.daemon.log_size("connection")
+        # the readiness probe of tactest (not on Linux) connects from the address of the main listener to it
+        probe = (self.daemon.address, str(self.daemon.port))
         try:
             client()
         except (tacacs.Closed, tacacs.ProtocolError, TimeoutError, ConnectionError):
@@ -102,7 +105,8 @@ class HintMixin:
         deadline = time.monotonic() + timeout
         while True:
             found = [RECORD.search(line) for line in self.daemon.read_log("connection", offset).splitlines()]
-            found = [m.groups() for m in found if m]
+            found = [(msgid, hint) for msgid, peer, port, hint in (m.groups() for m in found if m)
+                     if (peer, port) != probe]
             if any(msgid == "CONN-STOP" for msgid, _ in found):
                 return found
             if time.monotonic() > deadline:
@@ -177,6 +181,13 @@ class ConnectionLogHint(HintMixin, DaemonTestCase):
 
     def test_key_rotation_neither_key(self):
         self.assertEqual(self.stop_hint(self.request("authen", key="other", source="127.0.0.31")), "key mismatch")
+
+    def test_connection_from_the_listener_address(self):
+        """A connection as the readiness probe of tactest makes it (not on Linux) leaves no record here."""
+        def client():
+            socket.create_connection(self.daemon.addr, timeout=5).close()
+            self.request("authen", key="wrong")()
+        self.assertEqual(self.stop_hint(client), "key mismatch")
 
     def test_unknown_minor_version(self):
         """Refused as an "Illegal packet" as well, but the key is right."""
