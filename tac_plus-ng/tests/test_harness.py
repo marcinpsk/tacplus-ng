@@ -1674,5 +1674,872 @@ class SambaDcStart(unittest.TestCase):
                     with open(os.path.join(tmp, "ci", "build", "samba-dc.rc")) as f:
                         self.assertEqual(f.read(), "3\n")
 
+
+def stub_checkout(tmp, run_tests, scripts=()):
+    """A checkout <tmp> with the scripts of tac_plus-ng/tests named in scripts and the stub run-tests."""
+    tests = os.path.join(tmp, "tac_plus-ng", "tests")
+    os.makedirs(tests)
+    for name in scripts:
+        shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)), name), tests)
+    if run_tests is not None:
+        with open(os.path.join(tests, "run-tests"), "w") as f:
+            f.write("#!/bin/sh\n" + run_tests + "\n")
+        os.chmod(os.path.join(tests, "run-tests"), 0o755)
+    return tests
+
+
+def run_session(args, timeout, **kwargs):
+    """subprocess.run in a new session; on timeout, SIGKILL to the whole process group."""
+    with subprocess.Popen(args, start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                          **kwargs) as proc:
+        try:
+            out, err = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            raise
+    return subprocess.CompletedProcess(args, proc.returncode, out, err)
+
+
+
+@unittest.skipUnless(LINUX, "sock_diag")
+class UdpDiagProbe(unittest.TestCase):
+    """The probe for UDP sock_diag runs for the tests that list UDP sockets, and only for them."""
+
+    DENIED = """import errno, socket, sys
+class Denied(socket.socket):
+    def __init__(self, family=-1, *args, **kw):
+        if family == socket.AF_NETLINK:     # as in a sandbox without netlink
+            raise PermissionError(errno.EPERM, "netlink denied")
+        super().__init__(family, *args, **kw)
+socket.socket = Denied
+sys.path.insert(0, %r)
+import tactest
+"""
+
+    FULL_PORT = """import socket, sys
+socks = []
+for _ in range(100):     # more than one sock_diag message
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("0.0.0.0", 1))  # no local address: in a new namespace, lo is down
+    socks.append(s)
+sys.path.insert(0, %r)
+from tactest import daemon
+print(daemon.sock_diag_missing(socket.IPPROTO_UDP))
+"""
+
+    def test_import_without_netlink(self):
+        p = subprocess.run([sys.executable, "-c", self.DENIED % daemon.TESTS], stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, timeout=60, check=False)
+        self.assertEqual(p.returncode, 0, p.stdout.decode("utf-8", "replace"))
+
+    def test_skip_without_udp_diag(self):
+        """needs_udp_diag skips a test method and a test class where the kernel has no UDP sock_diag."""
+        ran = []
+
+        class Method(unittest.TestCase):
+            @needs_udp_diag
+            def test(self):
+                ran.append(self)
+
+        @needs_udp_diag
+        class Class(unittest.TestCase):
+            def test(self):
+                ran.append(self)
+
+        no_handler = daemon.sock_diag_missing(253)  # the answer of the kernel for a protocol without a handler
+        result = unittest.TestResult()
+        with mock.patch.object(daemon, "sock_diag_missing", lambda protocol: no_handler):
+            unittest.TestSuite([Method("test"), Class("test")]).run(result)
+        self.assertEqual(ran, [])
+        self.assertEqual([reason for _, reason in result.skipped],
+                         ["%s: the kernel needs CONFIG_INET_UDP_DIAG" % no_handler] * 2)
+
+    @unittest.skipUnless(shutil.which("unshare"), "no unshare(1)")
+    def test_probe_of_a_full_port(self):
+        """The sockets of the probed port can fill more than one sock_diag message."""
+        unshare = ["unshare", "--user", "--net", "--map-root-user"]
+        if subprocess.run(unshare + ["true"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
+                          check=False).returncode:
+            self.skipTest("no user and network namespace here")
+        p = subprocess.run(unshare + [sys.executable, "-c", self.FULL_PORT % daemon.TESTS], stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, timeout=60, check=False)
+        self.assertEqual(p.stdout.decode("utf-8", "replace"), "%s\n" % daemon.sock_diag_missing(socket.IPPROTO_UDP),
+                         p.stderr.decode("utf-8", "replace"))
+
+
+@needs_unix_diag
+class UnixSockets(unittest.TestCase):
+    """daemon.unix_socket() gives the peer and the receive queue of a Unix socket, as spawnd_queue() reads them."""
+
+    def test_peer_and_receive_queue(self):
+        a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+        with a, b:
+            ia, ib = os.fstat(a.fileno()).st_ino, os.fstat(b.fileno()).st_ino
+            self.assertEqual(daemon.unix_socket(ib), (ia, 0))
+            a.send(b"12345")
+            self.assertEqual(daemon.unix_socket(ib), (ia, 5))
+            self.assertEqual(daemon.unix_socket(ia), (ib, 0))
+
+    def test_no_unix_socket(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            self.assertIsNone(daemon.unix_socket(os.fstat(s.fileno()).st_ino))
+
+
+@unittest.skipUnless(LINUX, "sock_diag")
+class UnixDiagProbe(unittest.TestCase):
+    """The tests that read Unix sockets through sock_diag skip where the kernel has no CONFIG_UNIX_DIAG."""
+
+    def test_probe(self):
+        """The probe gives a reason exactly where unix_socket() cannot find a live Unix socket."""
+        a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        with a, b:
+            found = daemon.unix_socket(os.fstat(a.fileno()).st_ino) is not None
+        self.assertEqual(daemon.unix_diag_missing() is None, found)
+
+    def test_skip_without_unix_diag(self):
+        result = unittest.TestResult()
+        # without a unix_diag handler the kernel answers ENOENT for each inode: unix_socket() gives None
+        with mock.patch.object(daemon, "unix_socket", lambda inode: None):
+            unittest.TestSuite([UnixDiagProbe("test_probe"), UnixSockets("test_peer_and_receive_queue"),
+                                test_process.DyingWorker("test_connection_while_the_free_worker_may_die")]).run(result)
+        self.assertEqual(result.failures + result.errors, [])
+        self.assertEqual([reason for _, reason in result.skipped],
+                         ["the kernel has no sock_diag for Unix sockets: it needs CONFIG_UNIX_DIAG"] * 2)
+
+
+class WchanProbe(unittest.TestCase):
+    """The tests that read where a process waits skip where the kernel gives no function names."""
+
+    @unittest.skipUnless(LINUX, "wchan() reads /proc")
+    def test_skip_without_wchan(self):
+        ran = []
+
+        class Method(unittest.TestCase):
+            @needs_wchan
+            def test(self):
+                ran.append(self)
+
+        def no_file(pid):
+            raise FileNotFoundError(errno.ENOENT, "No such file or directory", "/proc/%d/wchan" % pid)
+
+        def denied(pid):
+            raise PermissionError(errno.EACCES, "Permission denied", "/proc/%d/wchan" % pid)
+
+        result = unittest.TestResult()
+        # without CONFIG_KALLSYMS there is no wchan file; without access to the symbols, it gives "0"
+        for fake in (no_file, lambda pid: "0", denied):
+            with mock.patch.object(tactest, "wchan", fake):
+                Method("test").run(result)
+        self.assertEqual(ran, [])
+        self.assertEqual([reason for _, reason in result.skipped],
+                         ["no /proc/<pid>/wchan: the kernel needs CONFIG_KALLSYMS",
+                          "/proc/<pid>/wchan gives no function names: no access to the kernel symbols",
+                          "cannot read /proc/<pid>/wchan: Permission denied"])
+
+    @unittest.skipUnless(LINUX, "wchan() reads /proc")
+    def test_one_function_name_is_enough(self):
+        """The probe child gives a name once and then runs again ("0"): the test runs."""
+        ran = []
+
+        class Method(unittest.TestCase):
+            @needs_wchan
+            def test(self):
+                ran.append(self)
+
+        names = iter(["0", "do_wait", "0"])
+        result = unittest.TestResult()
+        with mock.patch.object(tactest, "wchan", lambda pid: next(names, "0")):
+            Method("test").run(result)
+        self.assertEqual(result.skipped, [])
+        self.assertEqual(len(ran), 1)
+
+
+class Sanitizers(unittest.TestCase):
+    """sanitizers(program) reads the binary of that program: a back-end can have other sanitizers than the daemon."""
+
+    def test_each_program_has_its_own_sanitizers(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        os.mkdir(os.path.join(tmp, "sbin"))
+        for name, data in (("tac_plus-ng", b"plain"), ("ldapmavis-mt", b"__asan_init")):
+            path = os.path.join(tmp, "sbin", name)
+            with open(path, "wb") as f:
+                f.write(data)
+            os.chmod(path, 0o755)
+        with mock.patch.dict(os.environ, TACTEST_PREFIX=tmp):
+            self.assertEqual(sanitizers(), set())
+            self.assertEqual(sanitizers("ldapmavis-mt"), {"address"})
+class HarnessScans(unittest.TestCase):
+    """The harness reads directives and features from text, not from comments."""
+
+    def test_commented_out_single_process_is_ignored(self):
+        cases = [
+            ("# single process = yes", False),
+            ("\t#single process = yes", False),
+            ("\t# single process = yes\n\tlisten { port = 49 }", False),
+            ("\t# single process = yes\n\t# single process = yes", False),
+            ("\tsingle process = yes", True),
+            ("single process=yes", True),
+            ("\t# single process = yes\n\tsingle process = yes", True),
+        ]
+        for spawnd, expected in cases:
+            with self.subTest(spawnd=spawnd):
+                d = Daemon(spawnd=spawnd)
+                self.addCleanup(d.remove)
+                self.assertIs(d.single_process, expected)
+
+    def test_single_process_parse_bool_forms_and_last_assignment(self):
+        cases = [
+            ("single process = true", True),
+            ("single process = permit", True),
+            ('single process = "yes"', True),
+            ("single process = deny", False),
+            ("single process = false", False),
+            ("single process = yes\n\tsingle process = no", False),
+            ("single process = no\n\tsingle process = true", True),
+            ("single process = yes}", True),
+            ("single process = yes\n\tlisten { port = 49 }", True),
+        ]
+        for spawnd, expected in cases:
+            with self.subTest(spawnd=spawnd):
+                d = Daemon(spawnd=spawnd)
+                self.addCleanup(d.remove)
+                self.assertIs(d.single_process, expected)
+
+    def test_single_process_in_custom_template(self):
+        """The flag is scanned from the rendered config, so a template counts too."""
+        cases = [
+            (config.BASE.replace("$spawnd", "$spawnd\n\tsingle process = yes"), True),
+            (config.BASE.replace("$spawnd", "$spawnd\n\t# single process = yes"), False),
+            (config.BASE, False),
+        ]
+        for template, expected in cases:
+            with self.subTest(expected=expected):
+                d = Daemon(template=template)
+                self.addCleanup(d.remove)
+                d.port = daemon.free_port(d.address)  # start() assigns the ports before write_config()
+                self.assertIs(d.single_process, expected)
+
+    def test_single_process_stop_uses_sigterm(self):
+        """A single-process daemon exits through its SIGTERM handler, not SIGKILL."""
+        d = Daemon(spawnd="single process = yes")
+        self.addCleanup(d.remove)
+        d.start()
+        problems = d.stop(remove=False)
+        self.assertEqual(problems, [])
+        proc = d.proc
+        assert proc is not None
+        self.assertEqual(proc.returncode, 0,
+                         "single process daemon was killed instead of exiting on SIGTERM")
+
+    def test_libressl_counts_as_openssl(self):
+        for out, expected in (
+                ("tac_plus-ng version x/PCRE2/ARES 1.27.0/OpenSSL 3.0.13/CRYPTO",
+                 {"pcre2", "openssl", "openssl3", "ares", "crypto"}),
+                ("tac_plus-ng version x/PCRE2/LibreSSL 3.3.6/CRYPTO", {"pcre2", "openssl", "libressl", "crypto"}),
+                ("tac_plus-ng version x", set())):
+            with self.subTest(out=out):
+                self.assertEqual(features_from_output(out), expected)
+
+
+def eku_from_x509_text(text):
+    """The value of the "X509v3 Extended Key Usage" section of "openssl x509 -text", or "".
+
+    OpenSSL and LibreSSL print an extension as a header line followed by
+    its value on more-indented lines, so the section ends at the next
+    header or at a line indented no deeper. The value text can also occur
+    in another extension: read the section, not the whole dump.
+    """
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if line.strip().startswith("X509v3 Extended Key Usage:"):
+            indent = len(line) - len(line.lstrip())
+            values = []
+            for value in lines[i + 1:]:
+                if not value.strip():
+                    continue
+                if len(value) - len(value.lstrip()) <= indent:
+                    break
+                values.append(value.strip())
+            # OpenSSL puts several values on one line; LibreSSL puts each on its own line.
+            return ", ".join(values)
+    return ""
+
+
+class EkuSection(unittest.TestCase):
+    """eku_from_x509_text() reads the section of the -text output of OpenSSL and LibreSSL."""
+
+    def test_eku_sections(self):
+        cases = [
+            # OpenSSL 3.0: one value, then the next extension
+            ("OpenSSL", "        X509v3 extensions:\n"
+                        "            X509v3 Basic Constraints: \n"
+                        "                CA:FALSE\n"
+                        "            X509v3 Extended Key Usage: \n"
+                        "                TLS Web Client Authentication\n"
+                        "            X509v3 Authority Key Identifier: \n"
+                        "                AA:BB:CC\n",
+             "TLS Web Client Authentication"),
+            # LibreSSL: no trailing space after the colon, the same indented value
+            ("LibreSSL", "        X509v3 extensions:\n"
+                         "            X509v3 Key Usage: \n"
+                         "                Digital Signature\n"
+                         "            X509v3 Extended Key Usage:\n"
+                         "                TLS Web Server Authentication\n",
+             "TLS Web Server Authentication"),
+            # LibreSSL prints several values on separate lines
+            ("LibreSSL two values", "            X509v3 Extended Key Usage:\n"
+                                    "                TLS Web Server Authentication\n"
+                                    "                TLS Web Client Authentication\n",
+             "TLS Web Server Authentication, TLS Web Client Authentication"),
+            # two values on one line, as both print them
+            ("two values", "            X509v3 Extended Key Usage: \n"
+                           "                TLS Web Server Authentication, TLS Web Client Authentication\n",
+             "TLS Web Server Authentication, TLS Web Client Authentication"),
+            # the value in another extension must not count
+            ("decoy elsewhere", "            X509v3 Subject Alternative Name: \n"
+                                "                DNS:TLS Web Server Authentication.example\n"
+                                "            X509v3 Extended Key Usage: \n"
+                                "                TLS Web Client Authentication\n",
+             "TLS Web Client Authentication"),
+            # no section: an empty result, also with the value elsewhere
+            ("no section", "            X509v3 Basic Constraints: \n"
+                           "                CA:FALSE\n"
+                           "            1.2.3.4: \n"
+                           "                TLS Web Server Authentication\n",
+             ""),
+        ]
+        for name, text, expected in cases:
+            with self.subTest(name=name):
+                self.assertEqual(eku_from_x509_text(text), expected)
+
+
+class CaEku(unittest.TestCase):
+    """CA.issue() tells an omitted eku from an explicit one, also on a server fixture."""
+
+    def setUp(self):
+        if not tls.openssl_available():
+            self.skipTest("no openssl command to make certificates")
+        self.ca = tls.CA("ca-eku")
+        self.addCleanup(self.ca.remove)
+
+    def eku(self, name, **kw):
+        """The extendedKeyUsage of an issued certificate, from the \"X509v3 Extended Key Usage\" section of -text."""
+        crt, _ = self.ca.issue(name, "/CN=" + name, **kw)
+        p = subprocess.run(["openssl", "x509", "-noout", "-text", "-in", crt],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stdout.decode("utf-8", "replace"))
+        return eku_from_x509_text(p.stdout.decode("utf-8", "replace"))
+
+    def test_explicit_client_auth_eku_on_a_server_fixture(self):
+        self.assertEqual(self.eku("server-client-eku", server=True, eku="clientAuth"),
+                         "TLS Web Client Authentication")
+
+    def test_omitted_eku_on_a_server_fixture_is_server_auth(self):
+        self.assertEqual(self.eku("server-default-eku", server=True), "TLS Web Server Authentication")
+
+    def test_none_eku_omits_the_extension(self):
+        self.assertEqual(self.eku("server-no-eku", server=True, eku=None), "")
+
+
+class Features(unittest.TestCase):
+    """features() of a build: the "-v" texts are those of real builds, "-P" answers as their parsers do."""
+
+    NO_PSK = "echo \"probe.cfg:5: Expected 'accept', ... 'sni' or 'verify-depth', but got 'psk'\"; exit 78"
+
+    def features(self, version, psk, parse=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.mkdir(os.path.join(tmp, "sbin"))
+            path = os.path.join(tmp, "sbin", "tac_plus-ng")
+            with open(path, "w") as f:
+                f.write("#!/bin/sh\n[ \"$1\" = -v ] && { echo '%s' >&2; exit 0; }\n" % version)
+                f.write((parse or ("exit 0" if psk else self.NO_PSK)) + "\n")     # "-P": the answer of the parser
+            os.chmod(path, 0o755)
+            with mock.patch.dict(os.environ, {"TACTEST_PREFIX": tmp}):
+                return daemon.features()
+
+    OPENSSL = "tac_plus-ng version 1/PCRE2/ARES 1.34.5/CURL 8.14.1/OpenSSL 3.5.7 9 Jun 2026"
+
+    def test_openssl(self):
+        self.assertEqual(self.features(self.OPENSSL, True), {"ares", "openssl", "openssl3", "pcre2", "psk"})
+
+    def test_openssl_without_psk(self):
+        self.assertEqual(self.features(self.OPENSSL, False), {"ares", "openssl", "openssl3", "pcre2"})
+
+    def test_minimum(self):
+        self.assertEqual(self.features("tac_plus-ng version 1", True), set())
+
+    def test_psk_probe_crash_is_an_error(self):
+        for parse in ("kill -SEGV $$", "echo 'probe.cfg:5: no memory'; exit 1"):
+            with self.subTest(parse=parse), self.assertRaisesRegex(daemon.DaemonError, "PSK probe"):
+                self.features("tac_plus-ng version 1/OpenSSL 3.5.7 9 Jun 2026", None, parse)
+
+    def test_psk_probe_of_the_build(self):
+        """The probe configuration parses exactly when the build has TLS PSK."""
+        if "openssl" not in daemon.features():
+            self.skipTest("built without OpenSSL")
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = os.path.join(tmp, "probe.cfg")
+            with open(cfg, "w") as f:
+                f.write(daemon.PSK_PROBE)
+            code, out = daemon.parse_only(cfg)
+        if "psk" in daemon.features():
+            self.assertEqual((code, out), (0, ""))
+        else:
+            self.assertEqual(code, 78)
+            self.assertIn("but got 'psk'", out)
+            self.assertNotIn("'psk', 'sni'", out)
+
+
+class TestFiles(unittest.TestCase):
+    """A worker reads its configuration when it starts, which can be after the test removed a file in it."""
+
+    def test_no_daemon_starts_inside_a_temporary_directory(self):
+        found = []
+        for path in sorted(glob.glob(os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_*.py"))):
+            with open(path) as f:
+                tree = ast.parse(f.read())
+            for node in ast.walk(tree):
+                if isinstance(node, ast.With) and any(
+                        isinstance(i.context_expr, ast.Call) and getattr(i.context_expr.func, "attr", "") == "TemporaryDirectory"
+                        for i in node.items):
+                    found += ["%s:%d" % (os.path.basename(path), call.lineno) for call in ast.walk(node)
+                              if isinstance(call, ast.Call) and getattr(call.func, "attr", "") == "start_daemon"]
+        self.assertEqual(found, [], "write the files of the daemon with self.scratch_file()")
+
+    def test_tls_options_quote_with_a_function(self):
+        found = []
+        for path in sorted(glob.glob(os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_*.py"))):
+            with open(path) as f:
+                found += ["%s:%d" % (os.path.basename(path), n) for n in quoted_source_values(f.read())]
+        self.assertEqual(found, [], "TLS_OPTIONS is source code: use repr() or perl_string() for a value in it")
+
+    def test_quoted_source_values(self):
+        for source, lines in (("{'TLS_OPTIONS': f\"cafile => '{ca}'\"}", [1]),
+                              ("f(TLS_OPTIONS=f'ca_certs_file=\"{ca}\"')", [1]),
+                              ("{'TLS_OPTIONS': f'cafile => {perl_string(ca)}, {names}'}", []),
+                              ("{'OTHER': f\"x='{ca}'\"}", [])):
+            with self.subTest(source=source):
+                self.assertEqual(quoted_source_values(source), lines)
+
+
+# the formats of FreeBSD sockstat.c formataddr() and OpenBSD fstat.c print_inet6_details()
+SOCKSTAT = """root     tac_plus-n 1234  5  tcp4   127.0.0.1:49000       *:*
+root     tac_plus-n 1234  6  tcp6   ::1:49000             *:*
+root     sshd       99    3  tcp6   *:22                  *:*
+"""
+FSTAT = """USER     CMD          PID   FD MOUNT        INUM  MODE         R/W    SZ|DV
+root     tac_plus-ng  1234    5* internet stream tcp 0x0 127.0.0.1:49000
+root     tac_plus-ng  1234    6* internet6 stream tcp 0x0 [::1]:49000
+root     tac_plus-ng  1234    7* internet stream tcp 0x0 127.0.0.1:49000 <-- 127.0.0.1:5555
+root     tac_plus-ng  1234    8* internet dgram udp 127.0.0.1:1812
+"""
+
+
+# the format of FreeBSD netstat(1) "-an -W -p udp" (inet.c protopr()), written from the source, not captured
+NETSTAT = """Active Internet connections (including servers)
+Proto Recv-Q Send-Q Local Address                                 Foreign Address                               (state)
+udp4       0      0 127.0.0.1.1812                                127.0.0.6.51234
+udp4     300      0 127.0.0.1.1812                                *.*
+udp4       0      0 127.0.0.2.1812                                *.*
+udp4       0      0 127.0.0.1.18120                               *.*
+udp6       0      0 ::1.1812                                      *.*
+udp6       0      0 fe80::1%lo0.1812                              *.*
+udp46      0      0 *.1812                                        *.*
+"""
+
+
+class BsdListeners(unittest.TestCase):
+    """Off Linux, Daemon._listening() reads the TCP sockets of spawnd from sockstat (FreeBSD) or fstat (OpenBSD)."""
+
+    @staticmethod
+    def rows(text):
+        return [line.split() for line in text.splitlines()]
+
+    def test_endpoint(self):
+        self.assertEqual(endpoint("127.0.0.1:49"), ("127.0.0.1", 49))
+        self.assertEqual(endpoint("::1:49"), ("::1", 49))
+        self.assertEqual(endpoint("[::1]:49"), ("::1", 49))
+
+    def test_sockstat_ipv6_without_brackets(self):
+        self.assertEqual(sockstat_listening(self.rows(SOCKSTAT), 1234), {("127.0.0.1", 49000), ("::1", 49000)})
+
+    def test_fstat_without_connected_sockets(self):
+        self.assertEqual(fstat_bound(self.rows(FSTAT)), {("127.0.0.1", 49000), ("::1", 49000)})
+
+    def test_netstat_udp(self):
+        """FreeBSD udp_sockets(): only the sockets bound to this address and port, any spelling of the address."""
+        rows = self.rows(NETSTAT)
+        self.assertEqual(daemon.netstat_udp(rows, "127.0.0.1", 1812), [(("127.0.0.6", 51234), 0), (None, 300)])
+        self.assertEqual(daemon.netstat_udp(rows, "0:0:0:0:0:0:0:1", 1812), [(None, 0)])
+        self.assertEqual(daemon.netstat_udp(rows, "fe80::1", 1812), [(None, 0)])
+        self.assertEqual(daemon.netstat_udp(rows, "127.0.0.3", 1812), [])
+
+
+@unittest.skipUnless(LINUX, "process state from /proc")
+class Sigstop(unittest.TestCase):
+    """sigstop() returns only when the process is stopped, and fails for a process that is gone."""
+
+    def test_returns_when_stopped(self):
+        p = subprocess.Popen(["sleep", "30"])
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        daemon.sigstop(p.pid)
+        self.assertEqual(proc_stat(p.pid)[0], "T")
+
+    def test_process_gone(self):
+        p = subprocess.Popen(["true"])
+        p.wait()
+        with self.assertRaises(ProcessLookupError):
+            daemon.sigstop(p.pid)
+
+
+class ScratchFiles(unittest.TestCase):
+    """A failed test keeps its scratch files, also when run() makes its own result."""
+
+    def test_run_without_a_result_keeps_the_files_of_a_failed_test(self):
+        paths = []
+
+        class Failing(DaemonTestCase):
+            CONFIG = None
+
+            def test_fails(self):
+                paths.append(self.scratch_file("hosts", "127.0.0.9 nas\n"))
+                self.fail("on purpose")
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            out = Failing("test_fails").run()
+        self.addCleanup(shutil.rmtree, os.path.dirname(paths[0]), True)
+        self.assertEqual(len(out.failures), 1)
+        self.assertTrue(os.path.exists(paths[0]), "run() removed the files of a failed test")
+
+
+    def test_pytest_keeps_only_the_failed_tests_scratch_files(self):
+        cases = """\
+from tactest import DaemonTestCase
+
+class ScratchProbe(DaemonTestCase):
+    CONFIG = None
+
+    def test_fail(self):
+        self.scratch_file("failed", "failure")
+        self.fail("intentional failure")
+
+    def test_subtest(self):
+        self.scratch_file("subtest", "subtest failure")
+        with self.subTest(case="failing subtest"):
+            self.fail("intentional subtest failure")
+
+    def test_pass(self):
+        self.scratch_file("passed", "success")
+        with self.subTest(case="passing subtest"):
+            self.assertTrue(True)
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            module = os.path.join(tmp, "test_scratch_probe.py")
+            with open(module, "w") as f:
+                f.write(cases)
+            env = dict(os.environ, TACTEST_WORKDIR=tmp, TACTEST_KEEP="", PYTEST_ADDOPTS="")
+            proc = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", module],
+                                  cwd=os.path.dirname(__file__), env=env, capture_output=True, text=True, timeout=30, check=False)
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("intentional failure", proc.stdout)
+            self.assertIn("intentional subtest failure", proc.stdout)
+            self.assertEqual(sorted(os.path.basename(path) for path in glob.glob(os.path.join(tmp, "tactest-*", "*"))),
+                             ["failed", "subtest"], proc.stdout)
+
+
+# argv: script, "opened" marker, "release" FIFO, python, directory of mavis.py; only shell builtins, so no
+# process of the wrapper dies during the test
+SLOW_START = """\
+#!/bin/sh
+exec 3<"$1"
+: >"$2"
+read -r _ <"$3"
+exec "$4" -u /dev/fd/3 "$5"
+"""
+
+
+class ScratchFileRewrite(DaemonTestCase):
+    """A later daemon of a test writes a scratch file again; a back-end of an earlier daemon still reads it."""
+
+    CONFIG = None
+
+    def test_backend_reads_the_whole_script_it_opened(self):
+        """The back-end opened its script, then the test writes it again: empty, as after a truncate."""
+        with open(mavis_stub.HERE) as f:
+            script = self.scratch_file("backend.py", f.read())
+        start = self.scratch_file("start.sh", SLOW_START, mode=0o755)
+        opened, release = (os.path.join(os.path.dirname(script), name) for name in ("opened", "release"))
+        os.mkfifo(release)
+        argv = " ".join('"%s"' % a for a in (start, "start.sh", script, opened, release, sys.executable,
+                                              os.path.join(daemon.prefix(), "lib", "mavis")))
+        d = self.start_daemon("""
+	mavis module = external {
+		exec = %s
+		setenv TACTEST_STUB_STATE = "$tmp/stub.json"
+		setenv TACTEST_STUB_LOG = "$tmp/stub.log"
+		childs min = 1
+		childs max = 1
+	}
+	user backend = mavis
+	login backend = mavis
+	pap backend = mavis
+	ruleset { rule { script { permit } } }
+""" % argv)
+        mavis_stub.Stub(d).set(users={"alice": {"password": "pw"}})
+        deadline = time.monotonic() + 10
+        while not os.path.exists(opened):
+            self.assertLess(time.monotonic(), deadline, "the back-end did not open its script")
+            time.sleep(0.02)
+        self.scratch_file("backend.py", "")
+        while True:
+            try:
+                os.close(os.open(release, os.O_WRONLY | os.O_NONBLOCK))
+                break
+            except OSError as e:
+                if e.errno != errno.ENXIO:
+                    raise
+            self.assertLess(time.monotonic(), deadline, "the back-end did not wait for the release")
+            time.sleep(0.02)
+        self.assertEqual(self.connect(d).pap("alice", "pw").status_name, "PASS")
+
+
+class NamespaceCollection(unittest.TestCase):
+    def collect(self, module, expression):
+        runner = os.path.join(os.path.dirname(__file__), "run-tests")
+        with tempfile.TemporaryDirectory() as workdir:
+            env = dict(os.environ, TACTEST_PREFIX=daemon.prefix(), TACTEST_WORKDIR=workdir, PYTEST_ADDOPTS="")
+            return subprocess.run([runner, module, "-k", expression, "--collect-only", "-qq"],
+                                  env=env, capture_output=True, text=True, timeout=30, check=False)
+
+    def test_selecting_a_namespace_runner_by_its_name(self):
+        for module, name in (("test_pammavis.py", "test_pam_tests_in_a_mount_namespace"),
+                             ("test_vrf.py", "test_vrf_tests_in_a_network_namespace")):
+            with self.subTest(module=module):
+                proc = self.collect(module, name)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                nodes = [line for line in proc.stdout.splitlines() if "::" in line]
+                self.assertEqual(nodes, [f"{module}::Namespace::{name}"])
+
+    def test_selecting_an_inner_case_collects_its_namespace_runner(self):
+        proc = self.collect("test_vrf.py", "test_listener_binds_into_the_vrf_once_it_exists")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        nodes = [line for line in proc.stdout.splitlines() if "::" in line]
+        self.assertEqual(nodes, ["test_vrf.py::Namespace::test_vrf_tests_in_a_network_namespace"])
+
+    def test_excluding_all_inner_cases_leaves_no_namespace_runner(self):
+        proc = self.collect("test_pammavis.py", "not ascii and not pap and not LegacyRequests")
+        self.assertEqual(proc.returncode, 5, proc.stdout + proc.stderr)
+        self.assertNotIn("::Namespace::", proc.stdout)
+
+
+class SambaDcStart(unittest.TestCase):
+    """samba-dc/start, its README commands and its CI steps, with stand-ins for docker and openssl."""
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    # the DC is up at once on port 1636; each call of docker is logged
+    DOCKER = 'echo "$*" >> "$TACTEST_DOCKER_LOG"; case $1 in port) echo 127.0.0.1:1636;; cp) : > "$3";; inspect) echo true;; esac'
+    OPENSSL = "case $1 in rand) echo 0123456789abcdef01234567;; esac"
+    # without the deadline: the tests do not need timeout(1) on the host
+    TIMEOUT = 'while [ "${1#-}" != "$1" ]; do case $1 in -k|-s) shift;; esac; shift; done; shift; exec "$@"'
+    RUN_TESTS = 'printf "%s\\n" "$TACTEST_SAMBA_DC" "$TACTEST_SAMBA_CA"'
+
+    def checkout(self, tmp, name, docker=DOCKER, openssl=OPENSSL, timeout=TIMEOUT, run_tests=RUN_TESTS):
+        """A checkout <tmp>/<name> with samba-dc/start and a run-tests that prints two settings; returns its run().
+
+        timeout=None: the timeout(1) of the host.
+        """
+        top = os.path.join(tmp, name)
+        tests = os.path.join(top, "tac_plus-ng", "tests")
+        os.makedirs(os.path.join(tests, "samba-dc"))
+        shutil.copy(os.path.join(self.here, "samba-dc", "start"), os.path.join(tests, "samba-dc"))
+        bin_dir = os.path.join(top, "bin")
+        os.mkdir(bin_dir)
+        stubs = [(os.path.join(bin_dir, "docker"), docker), (os.path.join(bin_dir, "openssl"), openssl),
+                 (os.path.join(tests, "run-tests"), run_tests)]
+        if timeout is not None:
+            stubs.append((os.path.join(bin_dir, "timeout"), timeout))
+        for path, body in stubs:
+            with open(path, "w") as f:
+                f.write("#!/bin/sh\n" + body + "\n")
+            os.chmod(path, 0o755)
+        # the settings of a DC of the caller must not reach the commands
+        env = dict({k: v for k, v in os.environ.items() if not k.startswith("TACTEST_SAMBA_")},
+                   PATH=bin_dir + os.pathsep + os.environ["PATH"],
+                   TACTEST_DOCKER_LOG=os.path.join(top, "docker.log"))
+
+        def run(script, timeout=60):
+            return subprocess.run(["sh", "-c", script], cwd=top, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  text=True, timeout=timeout, check=False)
+        return top, run
+
+    def readme_commands(self):
+        with open(os.path.join(self.here, "README")) as f:
+            blocks = [b for b in f.read().split("\n\n") if "tac_plus-ng/tests/samba-dc/start" in b]
+        self.assertEqual(len(blocks), 1, "the README has no single command block for samba-dc/start")
+        return "\n".join(line.strip() for line in blocks[0].splitlines())
+
+    def test_readme_import_keeps_the_path(self):
+        """A blank and a backslash in the checkout path: the echo of dash would make a tab of "\\t"."""
+        for name in ("ad tests", "ad\\tests"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                top, run = self.checkout(tmp, name)
+                p = run(self.readme_commands())
+                self.assertEqual(p.stdout.splitlines(),
+                                 ["ldaps://127.0.0.1:1636", os.path.join(top, "build", "samba-dc", "ca.pem")], p.stderr)
+
+    def test_readme_commands_keep_the_settings_out_of_the_shell(self):
+        """The README commands remove the container also when the tests fail, and exit with the status of the tests."""
+        with tempfile.TemporaryDirectory() as tmp:
+            top, run = self.checkout(tmp, "ad", run_tests="exit 7")
+            p = run(self.readme_commands() + '\nrc=$?; echo "DC=${TACTEST_SAMBA_DC-unset}"; exit $rc')
+            self.assertEqual((p.returncode, p.stdout), (7, "DC=unset\n"), p.stderr)
+            with open(os.path.join(top, "docker.log")) as f:
+                log = f.read().splitlines()
+            self.assertEqual([line.split()[0] for line in log if line.split()[0] in ("run", "rm")], ["rm", "run", "rm"])
+
+    def test_readme_commands_stop_when_start_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, run = self.checkout(tmp, "ad", docker="exit 1")
+            p = run(self.readme_commands())
+            self.assertEqual(p.stdout, "", "run-tests ran without a DC, so the AD tests skip and the run can pass")
+
+    def test_each_checkout_has_its_own_container(self):
+        names = []
+        with tempfile.TemporaryDirectory() as tmp:
+            for checkout in ("a", "b"):
+                top, run = self.checkout(tmp, checkout)
+                p = run("tac_plus-ng/tests/samba-dc/start")
+                self.assertEqual(p.returncode, 0, p.stderr)
+                name = dict(line.split("=", 1) for line in p.stdout.splitlines())["TACTEST_SAMBA_CONTAINER"]
+                with open(os.path.join(top, "docker.log")) as f:
+                    log = f.read().splitlines()
+                self.assertIn("rm -f " + name, log)
+                self.assertEqual([line for line in log if line.startswith("rm ")], ["rm -f " + name])
+                names.append(name)
+        self.assertNotEqual(names[0], names[1], "a start in one checkout removes the DC of the other")
+
+    @unittest.skipUnless(shutil.which("timeout"), "no timeout(1)")
+    def test_tls_probe_has_a_deadline(self):
+        """A DC that accepts but does not answer the TLS handshake: start gives up, prints the logs, removes the DC."""
+        docker = self.DOCKER.replace("inspect) echo true", "inspect) echo false")
+        openssl = "case $1 in rand) echo 0123456789abcdef01234567;; s_client) exec sleep 120;; esac"
+        with tempfile.TemporaryDirectory() as tmp:
+            top, run = self.checkout(tmp, "ad", docker=docker, openssl=openssl, timeout=None)
+            try:
+                p = run("tac_plus-ng/tests/samba-dc/start", timeout=30)
+            except subprocess.TimeoutExpired:
+                self.fail("start waits for the TLS handshake without a deadline")
+            self.assertEqual(p.returncode, 1)
+            self.assertIn("the DC does not answer", p.stderr)
+            with open(os.path.join(top, "docker.log")) as f:
+                log = [line.split() for line in f.read().splitlines()]
+            name = next(words[words.index("--name") + 1] for words in log if words[0] == "run")
+            self.assertEqual([words for words in log if words[0] in ("run", "rm")][-1], ["rm", "-f", name],
+                             "a failed start leaves its container")
+
+    def workflow_steps(self):
+        """The command of the start step and of the "wait for the DC" step of each job of the CI workflow."""
+        with open(os.path.join(self.here, "..", "..", ".github", "workflows", "tac_plus-ng.yml")) as f:
+            lines = f.read().splitlines()
+        start = [line.split("- run: ", 1)[1] for line in lines if "samba-dc/start > build/samba-dc.env" in line]
+        wait = [lines[i + 1].split("run: ", 1)[1] for i, line in enumerate(lines) if line.strip() == "- name: wait for the DC"]
+        self.assertEqual(len(start), len(wait))
+        self.assertTrue(start)
+        return start, wait
+
+    def test_ci_has_one_deadline_for_the_dc(self):
+        """timeout around start is the only deadline: the wait step then always gets the status and prints the log."""
+        start, wait = self.workflow_steps()
+        for line in start:
+            self.assertRegex(line, r"\(set \+e; timeout( -k \d+)? \d+ tac_plus-ng/tests/samba-dc/start ")
+        for line in wait:
+            with self.subTest(line=line):
+                self.assertNotIn("timeout", line, "the wait step can stop before start, and then without the log")
+                for rc, env in (("124", ""), ("0", "TACTEST_SAMBA_DC=x\n")):
+                    with tempfile.TemporaryDirectory() as tmp:
+                        _, run = self.checkout(tmp, "ci")
+                        build = os.path.join(tmp, "ci", "build")
+                        os.mkdir(build)
+                        for name, text in (("samba-dc.rc", rc + "\n"), ("samba-dc.log", "the log\n"),
+                                           ("samba-dc.env", "TACTEST_SAMBA_DC=x\n"), ("github.env", "")):
+                            with open(os.path.join(build, name), "w") as f:
+                                f.write(text)
+                        # -e: a run step of GitHub Actions stops at the first failed command
+                        p = run(f"GITHUB_ENV=build/github.env sh -e -c {shlex.quote(line)}")
+                        self.assertEqual((p.returncode == 0, p.stdout.startswith("the log\n")), (rc == "0", True), p)
+                        with open(os.path.join(build, "github.env")) as f:
+                            self.assertEqual(f.read(), env)
+
+    def test_ci_publishes_the_dc_status_in_one_step(self):
+        """The wait step must never read an empty samba-dc.rc: the status goes to another file, then mv."""
+        start, _ = self.workflow_steps()
+        for line in start:
+            with self.subTest(line=line):
+                self.assertRegex(line, r"echo \$\? > (build/samba-dc\.rc\.\w+); mv \1 build/samba-dc\.rc\)")
+                with tempfile.TemporaryDirectory() as tmp:
+                    _, run = self.checkout(tmp, "ci", docker="exit 3")
+                    run(line.rstrip("&").rstrip())
+                    self.assertEqual(sorted(os.listdir(os.path.join(tmp, "ci", "build"))),
+                                     ["samba-dc", "samba-dc.env", "samba-dc.log", "samba-dc.rc"])
+                    with open(os.path.join(tmp, "ci", "build", "samba-dc.rc")) as f:
+                        self.assertEqual(f.read(), "3\n")
+
+
+def stub_checkout(tmp, run_tests, scripts=()):
+    """A checkout <tmp> with the scripts of tac_plus-ng/tests named in scripts and the stub run-tests."""
+    tests = os.path.join(tmp, "tac_plus-ng", "tests")
+    os.makedirs(tests)
+    for name in scripts:
+        shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)), name), tests)
+    if run_tests is not None:
+        with open(os.path.join(tests, "run-tests"), "w") as f:
+            f.write("#!/bin/sh\n" + run_tests + "\n")
+        os.chmod(os.path.join(tests, "run-tests"), 0o755)
+    return tests
+
+
+def run_session(args, timeout, **kwargs):
+    """subprocess.run in a new session; on timeout, SIGKILL to the whole process group."""
+    with subprocess.Popen(args, start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                          **kwargs) as proc:
+        try:
+            out, err = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            raise
+    return subprocess.CompletedProcess(args, proc.returncode, out, err)
+
+
+def gone(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
+@unittest.skipUnless(shutil.which("timeout"), "run-tests runs pytest without a time limit")
+class RunTestsTimeLimit(unittest.TestCase):
+    def test_a_test_run_that_ignores_sigterm_ends(self):
+        """FreeBSD timeout waits for all descendants: SIGKILL must follow SIGTERM."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tests = stub_checkout(tmp, None, ["run-tests"])
+            bin_dir = os.path.join(tmp, "bin")
+            os.mkdir(bin_dir)
+            with open(os.path.join(bin_dir, "python3"), "w") as f:
+                f.write("#!/bin/sh\ntrap '' TERM\nexec sleep 120\n")
+            os.chmod(os.path.join(bin_dir, "python3"), 0o755)
+            env = dict(os.environ, PATH=bin_dir + os.pathsep + os.environ["PATH"], TACTEST_TIMEOUT="1",
+                       TACTEST_PREFIX=daemon.prefix(), TACTEST_WORKDIR=os.path.join(tmp, "work"))
+            start = time.monotonic()
+            p = run_session([os.path.join(tests, "run-tests")], 90, env=env)
+            self.assertLess(time.monotonic() - start, 60)
+            # GNU timeout exits with the status of the killed command, FreeBSD timeout with 124
+            self.assertIn(p.returncode, (124, 128 + signal.SIGKILL), p.stdout + p.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -89,7 +89,7 @@ export TACTEST_WORKDIR
 mkdir -p "$TACTEST_WORKDIR"
 
 TIMEOUT=
-command -v timeout >/dev/null 2>&1 && TIMEOUT="timeout ${TACTEST_TIMEOUT:-600}"
+command -v timeout >/dev/null 2>&1 && TIMEOUT="timeout -k 30 ${TACTEST_TIMEOUT:-600}"
 
 START=$(now)
 set +e
