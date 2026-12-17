@@ -426,9 +426,11 @@ jobs:
             # the -I in CC comes before the -I/usr/include and -I/usr/local/include of the other libraries
             # libcurl of the packages links the OpenSSL of the base system, so the build leaves curl out
             TACTEST_CC="cc -I$OPENSSL_PREFIX/include"
-            TACTEST_CONFIGURE="--with-ssl --with-ssl-include=$OPENSSL_PREFIX/include --with-ssl-lib=$OPENSSL_PREFIX/lib
-              --with-crypto --with-crypto-include=$OPENSSL_PREFIX/include --with-crypto-lib=$OPENSSL_PREFIX/lib --without-curl"
-            export TACTEST_CC TACTEST_CONFIGURE
+            TACTEST_CONFIGURE="--with-ssl --with-ssl-include=$OPENSSL_PREFIX/include --with-ssl-lib=$OPENSSL_PREFIX/lib"
+            TACTEST_CONFIGURE="$TACTEST_CONFIGURE --with-crypto --with-crypto-include=$OPENSSL_PREFIX/include --with-crypto-lib=$OPENSSL_PREFIX/lib --without-curl"
+            # CC: the compiler of the test clients in C (tactest/rslclient.c), also with OpenSSL 4
+            CC="cc -I$OPENSSL_PREFIX/include -L$OPENSSL_PREFIX/lib -Wl,-rpath,$OPENSSL_PREFIX/lib"
+            export TACTEST_CC TACTEST_CONFIGURE CC
             sh tac_plus-ng/tests/loopback-aliases
             # the VM copies the tree back only after a run without error: keep the exit code for the next step
             mkdir -p build; rc=0; tac_plus-ng/tests/run-tests || rc=$?; echo $rc > build/tests-rc
@@ -518,9 +520,11 @@ jobs:
             # the -I in CC comes before the -I/usr/include and -I/usr/local/include of the other libraries
             # libcurl of the packages links LibreSSL, so the build leaves curl out
             TACTEST_CC="cc -I$OPENSSL_PREFIX/include"
-            TACTEST_CONFIGURE="--with-ssl --with-ssl-include=$OPENSSL_PREFIX/include --with-ssl-lib=$OPENSSL_PREFIX/lib
-              --with-crypto --with-crypto-include=$OPENSSL_PREFIX/include --with-crypto-lib=$OPENSSL_PREFIX/lib --without-curl"
-            export TACTEST_CC TACTEST_CONFIGURE
+            TACTEST_CONFIGURE="--with-ssl --with-ssl-include=$OPENSSL_PREFIX/include --with-ssl-lib=$OPENSSL_PREFIX/lib"
+            TACTEST_CONFIGURE="$TACTEST_CONFIGURE --with-crypto --with-crypto-include=$OPENSSL_PREFIX/include --with-crypto-lib=$OPENSSL_PREFIX/lib --without-curl"
+            # CC: the compiler of the test clients in C (tactest/rslclient.c), also with OpenSSL 4
+            CC="cc -I$OPENSSL_PREFIX/include -L$OPENSSL_PREFIX/lib -Wl,-rpath,$OPENSSL_PREFIX/lib"
+            export TACTEST_CC TACTEST_CONFIGURE CC
             sh tac_plus-ng/tests/loopback-aliases
             # the VM copies the tree back only after a run without error: keep the exit code for the next step
             mkdir -p build; rc=0; tac_plus-ng/tests/run-tests || rc=$?; echo $rc > build/tests-rc
