@@ -434,7 +434,7 @@ REJECT_LOG_FIELDS = ("version", "error_code", "error", "verify_code", "verify", 
 REJECT_LOG = """
 	log connection {
 		destination = "$tmp/connection.log"
-		connection format = "$${msgid}$${FS}$${tls.conn.version}$${FS}$${tls.conn.error.code}$${FS}$${tls.conn.error}$${FS}$${tls.peer.cert.verify.code}$${FS}$${tls.peer.cert.verify}$${FS}$${hint}"
+		connection format = "$${msgid}$${FS}$${server.port}$${FS}$${tls.conn.version}$${FS}$${tls.conn.error.code}$${FS}$${tls.conn.error}$${FS}$${tls.peer.cert.verify.code}$${FS}$${tls.peer.cert.verify}$${FS}$${hint}"
 	}
 	connection log = connection
 """
@@ -526,16 +526,18 @@ class TlsRejectReason(TlsTestCase):
                 cls.other.remove()
 
     def record(self, client, msgid="CONN-REJECT"):
-        """Run client(daemon) against a daemon of this test; the fields of the first msgid record."""
+        """Run client(daemon) against a daemon of this test; the fields of the first msgid record of the tls listener."""
         d = self.start_daemon(TLS_REALM % self.paths + REJECT_LOG + POLICY, listen={"tls": "tls = yes"})
         try:
             client(d)
         except (OSError, ssl.SSLError, tacacs.Closed):
             pass
-        for line in d.wait_log("connection", msgid + "\t").splitlines():
+        # the server port: the readiness probe of tactest (not on Linux) connects to another listener
+        port = str(d.ports["tls"])
+        for line in d.wait_log("connection", "%s\t%s\t" % (msgid, port)).splitlines():
             fields = line.split("\t")
-            if fields[0].endswith(" " + msgid):
-                return dict(zip(REJECT_LOG_FIELDS, fields[1:]))
+            if fields[0].endswith(" " + msgid) and fields[1] == port:
+                return dict(zip(REJECT_LOG_FIELDS, fields[2:]))
 
     def tls_client(self, ctx):
         def client(d):
@@ -608,6 +610,16 @@ class TlsRejectReason(TlsTestCase):
 
     def test_accepted_connection_has_no_error(self):
         r = self.record(self.tls_client(self.context("certnas")), "CONN-START")
+        self.assertEqual(r, dict(version="TLSv1.3", error_code="", error="", verify_code="", verify="", hint=""))
+
+    def test_accepted_connection_after_a_connection_to_another_listener(self):
+        """The record of the tls listener, not the one of the readiness probe of tactest (not on Linux)."""
+        def client(d):
+            with socket.create_connection(d.addr, timeout=5):
+                pass
+            d.wait_log("connection", "CONN-START\t")
+            self.tls_client(self.context("certnas"))(d)
+        r = self.record(client, "CONN-START")
         self.assertEqual(r, dict(version="TLSv1.3", error_code="", error="", verify_code="", verify="", hint=""))
 
 
