@@ -679,10 +679,15 @@ def signal_masks(pid):
 
 def catches_sigterm(pid):
     """True once pid has a SIGTERM handler; False also when pid is gone."""
-    try:
-        return bool(signal_masks(pid)["SigCgt"] & (1 << (signal.SIGTERM - 1)))
-    except OSError:
-        return False
+    if LINUX:
+        try:
+            return bool(signal_masks(pid)["SigCgt"] & (1 << (signal.SIGTERM - 1)))
+        except OSError:
+            return False
+    # FreeBSD and OpenBSD ps print the mask of the caught signals in hex
+    out = subprocess.run(["ps", "-o", "sigcatch=", "-p", str(pid)], stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL).stdout.split()
+    return bool(out) and bool(int(out[0], 16) & (1 << (signal.SIGTERM - 1)))
 
 
 def blocked_syscall(statement):
@@ -1362,9 +1367,10 @@ class Daemon:
             # reads the configuration and sets its SIGTERM handler: a stop()
             # in between ends it by the default action, so wait for the handler.
             # The first turn of the event loop can still exit (a failed watch): wait for the loop too.
-            if self._listening() and (not LINUX or (not self.first_worker or self.workers()
-                                                    or (self.single_process and catches_sigterm(self.pid)))
-                                      and self._in_event_loop()):
+            if self._listening() and ((not LINUX and not self.single_process)
+                                      or (not self.first_worker or self.workers()
+                                          or (self.single_process and catches_sigterm(self.pid)))
+                                      and (not LINUX or self._in_event_loop())):
                 self.snapshot()
                 return None
             select.select([], [], [], 0.02)
