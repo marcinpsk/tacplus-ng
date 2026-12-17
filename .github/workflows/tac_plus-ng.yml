@@ -80,6 +80,9 @@ env:
   # limit of tac_plus-ng/tests/run-tests: the Samba AD, Python LDAP and MAVIS request type tests make the run longer
   # than the default 600 s
   TACTEST_TIMEOUT: 1800
+  # OpenSSL 4 of the ubuntu-openssl-4, freebsd and openbsd jobs; the SHA-256 of the release tarball, from its .sha256 file
+  OPENSSL_VERSION: 4.1.1
+  OPENSSL_SHA256: cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62
   UBUNTU_PACKAGES: build-essential clang llvm perl libpcre2-dev libssl-dev libcrypt-dev python3 openssl libpam0g-dev libldap-dev libradcli-dev libc-ares-dev slapd libnet-ldap-perl libio-socket-ssl-perl libauthen-radius-perl iproute2 strace ldap-utils python3-ldap3 python3-pytest-xdist
 
 jobs:
@@ -163,9 +166,6 @@ jobs:
       TACTEST_REQUIRE_VRF: 1
       # test_pammavis.py fails instead of skipping without a mount namespace
       TACTEST_REQUIRE_PAM: 1
-      # the SHA-256 of the release tarball, from its .sha256 file
-      OPENSSL_VERSION: 4.1.1
-      OPENSSL_SHA256: cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62
     steps:
       # test_vrf.py: a VRF device in an unprivileged user namespace; test_pammavis.py: a user namespace
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 && sudo modprobe vrf
@@ -367,91 +367,188 @@ jobs:
           path: build/tests-work
           if-no-files-found: ignore
 
-  # FreeBSD and OpenBSD run in a QEMU VM on the Linux runner (vmactions), as
-  # root. tests/loopback-aliases adds the 127.0.0.0/8 addresses of the tests.
+  # FreeBSD and OpenBSD run in a QEMU VM on the Linux runner (vmactions), as root. The action copies
+  # $HOME/work into the VM at the same path and back after the run, so $RUNNER_TEMP is the same path
+  # in the VM. tests/loopback-aliases adds the 127.0.0.0/8 addresses of the tests.
+  # Both jobs build tac_plus-ng and the openssl command of the tests with OpenSSL 4 from the release
+  # tarball (DTLS 1.3), not with the TLS library of the base system.
   freebsd:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
       TACTEST_TIMEOUT: 2400
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false   # the VM gets a copy of .git
+      # the rpath of the cached libraries holds this path, so it must not change between runs
+      - run: echo "OPENSSL_PREFIX=$RUNNER_TEMP/openssl-$OPENSSL_VERSION-prefix" >> "$GITHUB_ENV"
+      - id: openssl-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.OPENSSL_PREFIX }}
+          key: openssl-freebsd-15-${{ env.OPENSSL_VERSION }}-${{ env.OPENSSL_SHA256 }}
+      # the VM builds it
+      - if: steps.openssl-cache.outputs.cache-hit != 'true'
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSLO --retry 3 --retry-all-errors "https://github.com/openssl/openssl/releases/download/openssl-$OPENSSL_VERSION/openssl-$OPENSSL_VERSION.tar.gz"
+          echo "$OPENSSL_SHA256  openssl-$OPENSSL_VERSION.tar.gz" | sha256sum -c
       - uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
         with:
           release: "15"
           cpu: 4
           mem: 8192
-          envs: TACTEST_TIMEOUT
-          # OpenSSL and PAM are in the base system. The package system has only radcli 2,
-          # so radmavis-mt (radcli 1) is not built and its tests skip.
+          envs: TACTEST_TIMEOUT OPENSSL_PREFIX OPENSSL_VERSION
+          # PAM is in the base system. The package system has only radcli 2, so radmavis-mt (radcli 1)
+          # is not built and its tests skip. The openssl41 package has no legacy provider (MD4 and DES of MS-CHAP).
           prepare: |
-            pkg install -y gmake perl5 pcre2 python3 openldap26-client c-ares curl
+            set -e
+            pkg install -y gmake perl5 pcre2 python3 openldap26-client c-ares
+            if [ ! -d "$OPENSSL_PREFIX" ]; then
+              cd "${OPENSSL_PREFIX%/*}"
+              tar -xzf "openssl-$OPENSSL_VERSION.tar.gz"
+              cd "openssl-$OPENSSL_VERSION"
+              # the rpath lets the openssl command and libssl find this libcrypto
+              ./Configure --prefix="$OPENSSL_PREFIX" --libdir=lib shared no-tests '-Wl,-rpath,$(LIBRPATH)'
+              gmake -j4
+              gmake install_sw install_ssldirs
+              cd .. && rm -rf "openssl-$OPENSSL_VERSION" "openssl-$OPENSSL_VERSION.tar.gz"
+            fi
           run: |
-            freebsd-version; openssl version
+            freebsd-version
+            # the tests make their certificates with the openssl command, and it is their TLS-PSK and DTLS client
+            PATH=$OPENSSL_PREFIX/bin:$PATH; export PATH
+            command -v openssl; openssl version
+            [ "$(command -v openssl)" = "$OPENSSL_PREFIX/bin/openssl" ] && openssl version | grep -q "^OpenSSL $OPENSSL_VERSION " &&
+              openssl s_client -help 2>&1 | grep -q -- -dtls1_3 || exit 1
+            # the -I in CC comes before the -I/usr/include and -I/usr/local/include of the other libraries
+            # libcurl of the packages links the OpenSSL of the base system, so the build leaves curl out
+            TACTEST_CC="cc -I$OPENSSL_PREFIX/include"
+            TACTEST_CONFIGURE="--with-ssl --with-ssl-include=$OPENSSL_PREFIX/include --with-ssl-lib=$OPENSSL_PREFIX/lib
+              --with-crypto --with-crypto-include=$OPENSSL_PREFIX/include --with-crypto-lib=$OPENSSL_PREFIX/lib --without-curl"
+            export TACTEST_CC TACTEST_CONFIGURE
             sh tac_plus-ng/tests/loopback-aliases
             # the VM copies the tree back only after a run without error: keep the exit code for the next step
             mkdir -p build; rc=0; tac_plus-ng/tests/run-tests || rc=$?; echo $rc > build/tests-rc
             build/*/tests-prefix/sbin/tac_plus-ng -v > build/tac_plus-ng-version 2>&1 || true
+            ldd build/*/tests-prefix/sbin/tac_plus-ng > build/ldd-tac_plus-ng 2>&1 || true
+            # the libssl and libcrypto of each program, for the log
+            for f in build/*/tests-prefix/sbin/*; do
+              if file -b "$f" | grep -q ELF; then echo "$f:"; ldd "$f" | grep -E '/lib(ssl|crypto)\.so' || true; fi
+            done
+      - if: steps.openssl-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.OPENSSL_PREFIX }}
+          key: ${{ steps.openssl-cache.outputs.cache-primary-key }}
       # the tests of these backends, of tac_plus and of the DNS code skip if the build left them out
       - run: ls build/*/tests-prefix/sbin/ldapmavis-mt build/*/tests-prefix/sbin/tac_plus
       - run: grep /ARES build/tac_plus-ng-version
+      - run: grep "/OpenSSL $OPENSSL_VERSION " build/tac_plus-ng-version
+      # tac_plus-ng loads libssl and libcrypto of OpenSSL 4 and no other
+      - name: libssl and libcrypto of tac_plus-ng
+        run: |
+          cat build/ldd-tac_plus-ng
+          awk -v p="$OPENSSL_PREFIX/lib/" '
+            { for (i = 1; i <= NF; i++) if ($i ~ /^\/.*\/lib(ssl|crypto)\.so/) { if (index($i, p) == 1) n++; else { print "not OpenSSL 4: " $i; bad = 1 } } }
+            END { if (n != 2) { print "tac_plus-ng loads " n + 0 " libraries of OpenSSL 4, not 2"; bad = 1 }; exit bad }' build/ldd-tac_plus-ng
       - if: success() || failure()
         run: exit "$(cat build/tests-rc)"
       - if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: tests-work-freebsd
           path: build/tests-work
           if-no-files-found: ignore
 
   openbsd:
-    # the LibreSSL of the base system
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
       TACTEST_TIMEOUT: 2400
+      # an exact release: the cached OpenSSL build links the libc of this release
+      OPENBSD_RELEASE: "8.0"
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false   # the VM gets a copy of .git
+      # the rpath of the cached libraries holds this path, so it must not change between runs
+      - run: echo "OPENSSL_PREFIX=$RUNNER_TEMP/openssl-$OPENSSL_VERSION-prefix" >> "$GITHUB_ENV"
+      - id: openssl-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.OPENSSL_PREFIX }}
+          key: openssl-openbsd-${{ env.OPENBSD_RELEASE }}-${{ env.OPENSSL_VERSION }}-${{ env.OPENSSL_SHA256 }}
+      # the VM builds it
+      - if: steps.openssl-cache.outputs.cache-hit != 'true'
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSLO --retry 3 --retry-all-errors "https://github.com/openssl/openssl/releases/download/openssl-$OPENSSL_VERSION/openssl-$OPENSSL_VERSION.tar.gz"
+          echo "$OPENSSL_SHA256  openssl-$OPENSSL_VERSION.tar.gz" | sha256sum -c
       - uses: vmactions/openbsd-vm@f1ca8bc8ecc5b6ef7218e5b914836e067e1546d3 # v1.4.9
         with:
-          release: "8"
+          release: ${{ env.OPENBSD_RELEASE }}
           cpu: 4
           mem: 8192
-          envs: TACTEST_TIMEOUT
+          envs: TACTEST_TIMEOUT OPENSSL_PREFIX OPENSSL_VERSION
           # only radcli 2 is packaged: radmavis-mt (radcli 1) is not built and its tests skip
+          # the packages have OpenSSL 4.0, not 4.1
           prepare: |
-            pkg_add -I gmake pcre2 python%3 openldap-client-- libcares curl
+            set -e
+            pkg_add -I gmake pcre2 python%3 openldap-client-- libcares
+            if [ ! -d "$OPENSSL_PREFIX" ]; then
+              cd "${OPENSSL_PREFIX%/*}"
+              tar -xzf "openssl-$OPENSSL_VERSION.tar.gz"
+              cd "openssl-$OPENSSL_VERSION"
+              # the rpath lets the openssl command and libssl find this libcrypto
+              ./Configure --prefix="$OPENSSL_PREFIX" --libdir=lib shared no-tests '-Wl,-rpath,$(LIBRPATH)'
+              gmake -j4
+              gmake install_sw install_ssldirs
+              cd .. && rm -rf "openssl-$OPENSSL_VERSION" "openssl-$OPENSSL_VERSION.tar.gz"
+            fi
           run: |
-            uname -a; openssl version
+            uname -a
+            # the tests make their certificates with the openssl command, and it is their TLS-PSK and DTLS client
+            PATH=$OPENSSL_PREFIX/bin:$PATH; export PATH
+            command -v openssl; openssl version
+            [ "$(command -v openssl)" = "$OPENSSL_PREFIX/bin/openssl" ] && openssl version | grep -q "^OpenSSL $OPENSSL_VERSION " &&
+              openssl s_client -help 2>&1 | grep -q -- -dtls1_3 || exit 1
+            # the -I in CC comes before the -I/usr/include and -I/usr/local/include of the other libraries
+            # libcurl of the packages links LibreSSL, so the build leaves curl out
+            TACTEST_CC="cc -I$OPENSSL_PREFIX/include"
+            TACTEST_CONFIGURE="--with-ssl --with-ssl-include=$OPENSSL_PREFIX/include --with-ssl-lib=$OPENSSL_PREFIX/lib
+              --with-crypto --with-crypto-include=$OPENSSL_PREFIX/include --with-crypto-lib=$OPENSSL_PREFIX/lib --without-curl"
+            export TACTEST_CC TACTEST_CONFIGURE
             sh tac_plus-ng/tests/loopback-aliases
             # the VM copies the tree back only after a run without error: keep the exit code for the next step
             mkdir -p build; rc=0; tac_plus-ng/tests/run-tests || rc=$?; echo $rc > build/tests-rc
             build/*/tests-prefix/sbin/tac_plus-ng -v > build/tac_plus-ng-version 2>&1 || true
-            for f in $(find build/*/tests-prefix -type f 2>/dev/null); do
-              if file -b "$f" | grep -q ELF; then ldd "$f" || echo "ldd failed: $f"; fi
-            done > build/ldd 2>&1
+            ldd build/*/tests-prefix/sbin/tac_plus-ng > build/ldd-tac_plus-ng 2>&1 || true
+            # the libssl and libcrypto of each program, for the log
+            for f in build/*/tests-prefix/sbin/*; do
+              if file -b "$f" | grep -q ELF; then echo "$f:"; ldd "$f" | grep -E '/lib(ssl|crypto)\.so' || true; fi
+            done
+      - if: steps.openssl-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.OPENSSL_PREFIX }}
+          key: ${{ steps.openssl-cache.outputs.cache-primary-key }}
       # the tests of these backends, of tac_plus and of the DNS code skip if the build left them out
       - run: ls build/*/tests-prefix/sbin/ldapmavis-mt build/*/tests-prefix/sbin/tac_plus
       - run: grep /ARES build/tac_plus-ng-version
-      - run: grep /LibreSSL build/tac_plus-ng-version
-      # each libssl and libcrypto that a program or module loads is the LibreSSL one in /usr/lib
-      # (ldd of a module can fail: the log shows it, and only a failed program fails the job)
-      - run: |
-          grep -E '^[^[:space:]].*:$|/libcrypto\.so|/libssl\.so|^ldd failed' build/ldd
-          awk '/^[^ \t].*:$/ { f = $0 }
-               /\/lib(crypto|ssl)\.so/ && !/[ \t]\/usr\/lib\/lib(crypto|ssl)\.so/ { print "not LibreSSL: " f " " $NF; bad = 1 }
-               /[ \t]\/usr\/lib\/libcrypto\.so/ && f ~ /\/sbin\/tac_plus-ng:$/ { ng = 1 }
-               /^ldd failed: .*\/s?bin\// { print; bad = 1 }
-               END { if (!ng) { print "tac_plus-ng loads no LibreSSL libcrypto"; bad = 1 }
-                     exit bad }' build/ldd
+      - run: grep "/OpenSSL $OPENSSL_VERSION " build/tac_plus-ng-version
+      # tac_plus-ng loads libssl and libcrypto of OpenSSL 4 and no other
+      - name: libssl and libcrypto of tac_plus-ng
+        run: |
+          cat build/ldd-tac_plus-ng
+          awk -v p="$OPENSSL_PREFIX/lib/" '
+            { for (i = 1; i <= NF; i++) if ($i ~ /^\/.*\/lib(ssl|crypto)\.so/) { if (index($i, p) == 1) n++; else { print "not OpenSSL 4: " $i; bad = 1 } } }
+            END { if (n != 2) { print "tac_plus-ng loads " n + 0 " libraries of OpenSSL 4, not 2"; bad = 1 }; exit bad }' build/ldd-tac_plus-ng
       - if: success() || failure()
         run: exit "$(cat build/tests-rc)"
       - if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: tests-work-openbsd
           path: build/tests-work
