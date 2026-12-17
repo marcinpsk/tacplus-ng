@@ -67,7 +67,7 @@ void h_size(struct context *ctx, char *arg)
 	reply(ctx, MSG_504_size_no_ascii);
     else if (ctx->use_ascii && ctx->ascii_size_limit > -1 && ctx->ascii_size_limit < st.st_size)
 	reply(ctx, MSG_504_size_ascii_exceeded);
-    else if (ctx->use_ascii && ((ctx->ffn = open(t, O_RDONLY | O_LARGEFILE)) > -1)) {
+    else if (ctx->use_ascii && ((ctx->ffn = pickyopen(ctx, t, O_RDONLY | O_LARGEFILE, &st)) > -1)) {
 	fcntl(ctx->ffn, F_SETFD, FD_CLOEXEC);
 	ctx->iomode_fixed = 0;
 	io_sched_add(ctx->io, ctx, (void *) getasciisize, 0, 0);
