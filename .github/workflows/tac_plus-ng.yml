@@ -404,7 +404,8 @@ jobs:
           # is not built and its tests skip. The openssl41 package has no legacy provider (MD4 and DES of MS-CHAP).
           prepare: |
             set -e
-            pkg install -y gmake perl5 pcre2 python3 openldap26-client c-ares
+            # py312: the flavor of the default python3
+            pkg install -y gmake perl5 pcre2 python3 py312-pytest py312-pytest-xdist py312-pytest-subtests openldap26-client c-ares
             if [ ! -d "$OPENSSL_PREFIX" ]; then
               cd "${OPENSSL_PREFIX%/*}"
               tar -xzf "openssl-$OPENSSL_VERSION.tar.gz"
@@ -496,7 +497,7 @@ jobs:
           # the packages have OpenSSL 4.0, not 4.1
           prepare: |
             set -e
-            pkg_add -I gmake pcre2 python%3 openldap-client-- libcares
+            pkg_add -I gmake pcre2 python%3 py3-test py3-test-xdist py3-pytest-subtests openldap-client-- libcares
             if [ ! -d "$OPENSSL_PREFIX" ]; then
               cd "${OPENSSL_PREFIX%/*}"
               tar -xzf "openssl-$OPENSSL_VERSION.tar.gz"
