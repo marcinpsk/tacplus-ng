@@ -28,7 +28,8 @@ POLICY = """
 		rule { script { permit } }
 	}
 """ % (os.path.join(SOURCE, "tac_plus-ng", "sample", "radius-dict.cfg"), SECRET)
-REQUESTS = 400          # far more than the queue limit
+# far more than the queue limit: the BSDs count bytes in socket buffers, so 400 short replies fit there
+REQUESTS = 10000
 CLOSE_TIMEOUT = 10.0
 
 
