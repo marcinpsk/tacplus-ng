@@ -48,8 +48,8 @@ prepare() {
 		cd "Python-$PYTHON_VERSION"
 		./configure --prefix="$PYTHON_PREFIX" --with-openssl="$OPENSSL_PREFIX" --with-openssl-rpath=auto
 		gmake -j4
-		# the install compiles the library with parallel Python processes; runs did not end
-		watched 1200 gmake install
+		# compileall with one process: with -j0 (a process per CPU), 6 of 8 FreeBSD installs did not end
+		watched 1200 gmake install COMPILEALL_OPTS=-j1
 		cd ..
 		rm -rf "Python-$PYTHON_VERSION" "Python-$PYTHON_VERSION.tgz"
 		echo "ci-bsd: the CPython build took $(($(now) - start)) s"
