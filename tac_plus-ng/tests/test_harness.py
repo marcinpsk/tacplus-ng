@@ -1455,13 +1455,13 @@ class ScratchProbe(DaemonTestCase):
 
 
 # argv: script, "opened" marker, "release" FIFO, python, directory of mavis.py; only shell builtins, so no
-# process of the wrapper dies during the test
+# process of the wrapper dies during the test. python reads fd 3 itself: FreeBSD has /dev/fd/3 only with fdescfs.
 SLOW_START = """\
 #!/bin/sh
 exec 3<"$1"
 : >"$2"
 read -r _ <"$3"
-exec "$4" -u /dev/fd/3 "$5"
+exec "$4" -u -c 'import sys; __file__ = sys.argv.pop(1); exec(compile(open(3).read(), __file__, "exec"))' "$1" "$5"
 """
 
 
