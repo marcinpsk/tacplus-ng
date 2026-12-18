@@ -11,9 +11,12 @@ import sys
 import unittest
 
 from tactest import DaemonTestCase, config, prefix
+from tactest.tacacs import ProtocolError
 
 SIZE = 16 * 1024 * 1024
 STACK = 8 * 1024 * 1024
+DEBUG_PACKET = 1 << 5
+DEBUG_HEX = 1 << 6
 DEBUG_ACL = 1 << 9
 DEBUG_MAVIS = 1 << 19
 
@@ -179,3 +182,16 @@ class LargeBackendValuesTacPlus(Backend, DaemonTestCase):
         self.assertEqual(r.status_name, "PASS")
         self.assertTrue(r.replies[0].server_msg.startswith("\n\n" + "c" * 1000), r.replies[0].status_name)
 
+    def test_packet_debug_output_of_a_large_reply(self):
+        """report_string() escaped the packet body into alloca() memory of 4 times its size."""
+        attrs = " ".join('set a%d = "%s"' % (i, "x" * 60000) for i in range(40))
+        profile = "{ service = shell { %s } }" % attrs
+        d = self.backend_daemon({"*": {"48": profile}}, MAVIS, debug=DEBUG_PACKET | DEBUG_HEX)
+        with d.connect() as c:
+            try:
+                c.author("alice", ["service=shell", "cmd="])
+            except ProtocolError:
+                pass    # the arguments do not fit a TACACS+ reply, a defect of its own
+        # the fixed fields, and a length byte and the text of each argument
+        body = 6 + sum(1 + len("a%d=" % i) + 60000 for i in range(40))
+        self.assertTrue("packet body (len: %d)" % body in self.stderr(d), "no debug output of the reply")
