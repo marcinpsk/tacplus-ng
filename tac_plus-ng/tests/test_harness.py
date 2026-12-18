@@ -1470,6 +1470,12 @@ class ScratchFileRewrite(DaemonTestCase):
 
     CONFIG = None
 
+    def release_waiters(self, fifo):
+        """A start.sh that waits in the open of fifo goes on; one that starts later finds no fifo."""
+        fd = os.open(fifo, os.O_RDWR)
+        os.unlink(fifo)
+        os.close(fd)
+
     def test_backend_reads_the_whole_script_it_opened(self):
         """The back-end opened its script, then the test writes it again: empty, as after a truncate."""
         with open(mavis_stub.HERE) as f:
@@ -1477,6 +1483,8 @@ class ScratchFileRewrite(DaemonTestCase):
         start = self.scratch_file("start.sh", SLOW_START, mode=0o755)
         opened, release = (os.path.join(os.path.dirname(script), name) for name in ("opened", "release"))
         os.mkfifo(release)
+        # registered before start_daemon(), so it runs after the daemon stopped
+        self.addCleanup(self.release_waiters, release)
         argv = " ".join('"%s"' % a for a in (start, "start.sh", script, opened, release, sys.executable,
                                               os.path.join(daemon.prefix(), "lib", "mavis")))
         d = self.start_daemon("""
