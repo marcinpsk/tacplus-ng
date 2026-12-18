@@ -138,8 +138,6 @@ void send_author_reply(tac_session * session, u_char status, char *msg, char *da
 {
     int msg_len = msg ? (int) strlen(msg) : 0;
     int data_len = data ? (int) strlen(data) : 0;
-    size_t j = arg_cnt * sizeof(int);
-    int *arglen = alloca(j);
     int user_msg_len = session->user_msg ? (int) strlen(session->user_msg) : 0;
 
     if ((user_msg_len + msg_len) & ~0xffff)
@@ -152,10 +150,9 @@ void send_author_reply(tac_session * session, u_char status, char *msg, char *da
 
     int len = TAC_AUTHOR_REPLY_FIXED_FIELDS_SIZE + msg_len + data_len;
 
-    for (int i = 0; i < arg_cnt; i++) {
-	arglen[i] = (int) strlen(args[i]);
-	len += arglen[i] + 1;
-    }
+    // no array of the lengths: the back-end decides the number of arguments
+    for (int i = 0; i < arg_cnt; i++)
+	len += (int) strlen(args[i]) + 1;
 
     tac_pak *pak = new_pak(session, TAC_PLUS_AUTHOR, len);
 
@@ -169,7 +166,7 @@ void send_author_reply(tac_session * session, u_char status, char *msg, char *da
 
     /* place arg sizes into packet  */
     for (int i = 0; i < arg_cnt; i++)
-	*p++ = arglen[i];
+	*p++ = strlen(args[i]);
 
     if (user_msg_len) {
 	memcpy(p, session->user_msg, user_msg_len);
@@ -185,8 +182,9 @@ void send_author_reply(tac_session * session, u_char status, char *msg, char *da
 
     /* copy arg bodies into packet */
     for (int i = 0; i < arg_cnt; i++) {
-	memcpy(p, args[i], arglen[i]);
-	p += arglen[i];
+	size_t l = strlen(args[i]);
+	memcpy(p, args[i], l);
+	p += l;
     }
 
     write_packet(session->ctx, pak);

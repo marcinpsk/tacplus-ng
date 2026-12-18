@@ -53,9 +53,9 @@ for line in sys.stdin.buffer:
 """
 
 
-def limit_stack():
+def limit_stack(stack=STACK):
     hard = resource.getrlimit(resource.RLIMIT_STACK)[1]
-    soft = STACK if hard == resource.RLIM_INFINITY else min(STACK, hard)
+    soft = stack if hard == resource.RLIM_INFINITY else min(stack, hard)
     resource.setrlimit(resource.RLIMIT_STACK, (soft, hard))
 
 
@@ -74,14 +74,16 @@ PERMIT = MAVIS + """
 class Backend:
     CONFIG = None
 
-    def backend_daemon(self, attrs, policy=PERMIT, script="", before="", once=False, debug=None, check=True):
+    def backend_daemon(self, attrs, policy=PERMIT, script="", before="", once=False, debug=None, check=True,
+                       stack=STACK):
         backend = self.scratch_file("backend.py", BACKEND)
         state = self.scratch_file("state.json", json.dumps(attrs))
         argv = '"%s" "%s" "-u" "%s" "%s"' % (sys.executable, sys.executable, backend, state)
         if once:
             argv += ' "%s"' % os.path.join(os.path.dirname(state), "answered")
         module = "\tmavis module = external {\n%s\t\texec = %s\n\t}\n" % (script, argv)
-        return self.start_daemon(before + module + policy, debug=debug, preexec_fn=limit_stack, check=check)
+        return self.start_daemon(before + module + policy, debug=debug, check=check,
+                                 preexec_fn=lambda: limit_stack(stack))
 
     def stderr(self, d):
         with open(d.stderr_path, errors="replace") as f:
@@ -195,3 +197,15 @@ class LargeBackendValuesTacPlus(Backend, DaemonTestCase):
         # the fixed fields, and a length byte and the text of each argument
         body = 6 + sum(1 + len("a%d=" % i) + 60000 for i in range(40))
         self.assertTrue("packet body (len: %d)" % body in self.stderr(d), "no debug output of the reply")
+
+    def test_authorization_reply_with_many_attributes(self):
+        """send_author_reply() kept the length of each argument in alloca() memory of the argument count."""
+        # a smaller stack: the time to add an argument grows with the argument count (4 bytes of stack each)
+        stack = 512 * 1024
+        sets = " ".join("set a%d = b" % i for i in range(stack // 4 + 50000))
+        d = self.backend_daemon({"*": {"48": "{ service = shell { %s } }" % sets}}, MAVIS, stack=stack)
+        with d.connect(timeout=120) as c:
+            try:
+                c.author("alice", ["service=shell", "cmd="])
+            except ProtocolError:
+                pass    # the arguments do not fit a TACACS+ reply, a defect of its own
