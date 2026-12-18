@@ -44,10 +44,8 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
 
 void report(tac_session * session, int priority, int level, char *fmt, ...)
 {
-    int len = 1024;
-    char *msg = alloca(len);
+    char buf[1024], *msg;
     va_list ap;
-    int nlen;
     static pid_t pid = 0;
     char now[80];
     time_t dummy;
@@ -69,14 +67,8 @@ void report(tac_session * session, int priority, int level, char *fmt, ...)
 	pid = getpid();
 
     va_start(ap, fmt);
-    nlen = vsnprintf(msg, len, fmt, ap);
+    vsnprintf_buf(&msg, buf, sizeof(buf), fmt, ap);
     va_end(ap);
-    if (len <= nlen) {
-	msg = alloca(++nlen);
-	va_start(ap, fmt);
-	vsnprintf(msg, nlen, fmt, ap);
-	va_end(ap);
-    }
 
     if ((common_data.debug & level) || (session && (session->debug & level))) {
 	if (common_data.debugtty || common_data.debug_redirected) {
@@ -98,6 +90,8 @@ void report(tac_session * session, int priority, int level, char *fmt, ...)
 	syslog(priority, "%s %s%s",
 	       (session && session->ctx && session->ctx->nas_address_ascii) ? session->ctx->nas_address_ascii : "-",
 	       priority == LOG_ERR ? "Error " : "", msg);
+    if (msg != buf)
+	free(msg);
 }
 
 void report_hex(tac_session * session, int priority, int level, u_char * ptr, int len)
@@ -127,12 +121,20 @@ void report_hex(tac_session * session, int priority, int level, u_char * ptr, in
 
 void report_string(tac_session * session, int priority, int level, char *pre, char *p, int len)
 {
-    size_t outlen = len * 4 + 1;
-    char *v = alloca(outlen);
+    char buf[4096];
+    size_t outlen = (size_t) len * 4 + 1;
+    char *v = outlen > sizeof(buf) ? malloc(outlen) : NULL;
+    if (!v) {
+	v = buf;		// escape_string() cuts the text to fit
+	if (outlen > sizeof(buf))
+	    outlen = sizeof(buf);
+    }
     char *m = escape_string(p, len, v, &outlen);
 
     report(session, priority, level, "%s%s%s (len: %d): %s%s%s", common_data.font_red, pre, common_data.font_plain, len, common_data.font_blue, m,
 	   common_data.font_plain);
+    if (v != buf)
+	free(v);
     if (level & DEBUG_HEX_FLAG)
 	report_hex(session, priority, level, (u_char *) p, len);
 }
