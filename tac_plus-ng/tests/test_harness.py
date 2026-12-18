@@ -956,6 +956,37 @@ class SigStop(unittest.TestCase):
         self.assertNotEqual(os.read(fd, 1), b"", "the process ended")
 
 
+@unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+class SpawndHookMarker(unittest.TestCase):
+    """tactest/spawnd_hook.c publishes a marker file only with its whole text."""
+
+    def test_short_write_publishes_no_marker(self):
+        """A marker write that the file size limit cuts short leaves no marker: the next write publishes the whole one."""
+        from test_radius_udp_queue import SpawndHook
+        hook = SpawndHook(self)
+        hook.arm("full-write-udp")
+        code = ("import os, resource, signal, socket\n"
+                "signal.signal(signal.SIGXFSZ, signal.SIG_IGN)\n"
+                "s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+                "s.connect(('127.0.0.1', 9))\n"
+                "soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)\n"
+                "for limit in (4, soft):\n"
+                "    resource.setrlimit(resource.RLIMIT_FSIZE, (limit, hard))\n"
+                "    try:\n"
+                "        os.write(s.fileno(), b'x')\n"
+                "    except BlockingIOError:\n"
+                "        pass\n"
+                "    else:\n"
+                "        raise SystemExit('no EAGAIN')\n")
+        with subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                              env=dict(os.environ, LD_PRELOAD=hook.lib, TACTEST_SPAWND_HOOK=hook.dir)) as p:
+            err = p.communicate(timeout=30)[1]
+        self.assertEqual(p.returncode, 0, err)
+        with open(hook.path("full-written-udp")) as f:
+            text = f.read()
+        self.assertRegex(text, r"^%d \d+\.\d{9}$" % p.pid)
+
+
 class WchanProbe(unittest.TestCase):
     """The tests that read where a process waits skip where the kernel gives no function names."""
 
