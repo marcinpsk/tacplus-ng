@@ -496,6 +496,8 @@ action not-found = continue # continue with next MAVIS module, if any</screen>
 customer2:whatever:10000:10002:anon:/home/customers/customer2:/:/C=DE/ST=...
 admin:whatever:10000:10001,10002:real:/home/customers:/admin</screen>
               <para>This configuration directive is mandatory.</para>
+              <para>A line of 8191 bytes or more, or a line with a NUL byte,
+              is logged and skipped.</para>
             </listitem>
             <listitem>
               <para><literal>userid</literal> ( <literal>min</literal> |
@@ -1340,6 +1342,11 @@ mavis module = external {
         <para>Programs utilizing this module will most likely have to run
         under the user id of root if access to the shadow password file is
         required.</para>
+        <para>A line of a password, <literal>ftpusers</literal>,
+        <literal>shells</literal> or <literal>sslusers</literal> file that
+        does not fit into the read buffer (16383 bytes for the password file,
+        8191 bytes for the others) is logged and skipped. A line with a NUL
+        byte is also skipped. The lines after it are read.</para>
         <section>
           <title>Configuration directives</title>
           <para/>
