@@ -269,15 +269,16 @@ static int mavis_send_in(mavis_ctx * mcx, av_ctx ** ac)
 	av_set(*ac, AV_A_RESULT, AV_V_RESULT_FAIL);
 	return MAVIS_FINAL;
     }
-#ifdef HAVE_SHADOWPWD
+#ifdef WITH_SHADOWPWD
     if (!mcx->passwordfile) {
 	struct spwd *spw;
 	uid_t uid;
 
 	uid = geteuid();
-	seteuid(0);
+	// without root getspnam() fails, and the module does not answer
+	UNUSED_RESULT(seteuid(0));
 	spw = getspnam(u);
-	seteuid(uid);
+	UNUSED_RESULT(seteuid(uid));
 
 	if (!spw)
 	    return MAVIS_DOWN;
@@ -296,7 +297,7 @@ static int mavis_send_in(mavis_ctx * mcx, av_ctx ** ac)
 	    return MAVIS_FINAL;
 	}
     } else
-#endif				/* HAVE_SHADOWPWD */
+#endif				/* WITH_SHADOWPWD */
     {
 	int f;
 
