@@ -259,7 +259,8 @@ enum token parse_permission(struct sym *sym)
     }
 }
 
-u_int parse_bool(struct sym *sym)
+// the value of the current token, without a read of the next one
+static u_int bool_value(struct sym *sym)
 {
     // a quoted keyword is an S_string
     enum token sc = (sym->code == S_string) ? keycode(sym->buf) : sym->code;
@@ -270,14 +271,19 @@ u_int parse_bool(struct sym *sym)
     case S_yes:
     case S_permit:
     case S_true:
-	sym_get(sym);
 	return 1;
     case S_no:
     case S_deny:
     case S_false:
-	sym_get(sym);
 	return 0;
     }
+}
+
+u_int parse_bool(struct sym *sym)
+{
+    u_int b = bool_value(sym);
+    sym_get(sym);
+    return b;
 }
 
 int parse_comma(struct sym *sym)
@@ -700,55 +706,74 @@ struct alias {
 
 static rb_tree_t *aliastable = NULL;
 
-void sym_get(struct sym *sym)
+// the next token, with the aliases expanded
+static void sym_get_token(struct sym *sym)
 {
-    if (sym->token_chain) {
-	struct token_list *token_list = sym->token_chain->list;
-	if (!token_list) { /* empty alias: pop the chain */
-	    struct token_chain *chain = sym->token_chain->next;
-	    free(sym->token_chain);
-	    sym->token_chain = chain;
-	    sym_get(sym);
-	    return;
+    // a loop, not a recursion: back-end text can repeat the name of an empty alias many times
+    for (;;) {
+	if (sym->token_chain) {
+	    struct token_list *token_list = sym->token_chain->list;
+	    strncpy(sym->buf, token_list->buf, sizeof(sym->buf));
+	    sym->code = token_list->code;
+	    report_cfg_error(LOG_DEBUG, DEBUG_PARSE_FLAG,
+			     "file=%s line=%u sym=[%s%s%s] buf='%s%s%s' (alias)",
+			     token_list->filename ? token_list->filename : "(unset)", token_list->line,
+			     common_data.font_red, codestring[sym->code].txt, common_data.font_plain, common_data.font_blue, token_list->buf,
+			     common_data.font_plain);
+	    sym->token_chain->list = sym->token_chain->list->next;
+	    if (!sym->token_chain->list) {
+		struct token_chain *chain = sym->token_chain->next;
+		free(sym->token_chain);
+		sym->token_chain = chain;
+	    }
+	} else {
+	    getsym(sym);
+	    report_cfg_error(LOG_DEBUG, DEBUG_PARSE_FLAG,
+			     "file=%s line=%u sym=[%s%s%s] buf='%s%s%s'",
+			     sym->filename ? sym->filename : "(unset)",
+			     sym->line, common_data.font_red,
+			     codestring[sym->code].txt, common_data.font_plain, common_data.font_blue, sym->buf, common_data.font_plain);
 	}
-	strncpy(sym->buf, token_list->buf, sizeof(sym->buf));
-	sym->code = token_list->code;
-	report_cfg_error(LOG_DEBUG, DEBUG_PARSE_FLAG,
-			 "file=%s line=%u sym=[%s%s%s] buf='%s%s%s' (alias)",
-			 token_list->filename ? token_list->filename : "(unset)", token_list->line,
-			 common_data.font_red, codestring[sym->code].txt, common_data.font_plain, common_data.font_blue, token_list->buf,
-			 common_data.font_plain);
-	sym->token_chain->list = sym->token_chain->list->next;
-	if (!sym->token_chain->list) {
-	    struct token_chain *chain = sym->token_chain->next;
-	    free(sym->token_chain);
-	    sym->token_chain = chain;
-	}
-    } else {
-	getsym(sym);
-	report_cfg_error(LOG_DEBUG, DEBUG_PARSE_FLAG,
-			 "file=%s line=%u sym=[%s%s%s] buf='%s%s%s'",
-			 sym->filename ? sym->filename : "(unset)",
-			 sym->line, common_data.font_red,
-			 codestring[sym->code].txt, common_data.font_plain, common_data.font_blue, sym->buf, common_data.font_plain);
-    }
 
-    if (aliastable && sym->code == S_string) {
+	if (!aliastable || sym->code != S_string)
+	    return;
 	int len = strlen(sym->buf);
 	char _a[sizeof(struct alias) + len];
 	struct alias *a = (struct alias *) _a;
 	memcpy(a->name, sym->buf, len + 1);
 	a = RB_lookup(aliastable, (void *) a);
-	if (a) {
+	if (!a)
+	    return;
+	// an empty alias adds no chain, the loop reads the token after it
+	if (a->list) {
 	    struct token_chain *chain = calloc(1, sizeof(struct token_chain));
 	    chain->list = a->list;
 	    chain->next = sym->token_chain;
 	    sym->token_chain = chain;
-	    sym_get(sym);
-	    return;
 	}
     }
+}
 
+static void set_regex_match_case(u_int b)
+{
+    if (b) {
+	common_data.regex_match_case &= ~1LL;
+#ifdef WITH_PCRE2
+	common_data.regex_pcre_flags = 0;
+#endif
+	common_data.regex_posix_flags = 0;
+    } else {
+	common_data.regex_match_case |= 1UL;
+#ifdef WITH_PCRE2
+	common_data.regex_pcre_flags = PCRE2_CASELESS | PCRE2_UTF;
+#endif
+	common_data.regex_posix_flags = REG_ICASE;
+    }
+}
+
+// the braces, an include and the end of an included file
+static void sym_get_end(struct sym *sym)
+{
     if (sym->code == S_openbra) {
 	long long b = common_data.regex_match_case & 1LL;
 	common_data.regex_match_case <<= 1;
@@ -769,24 +794,6 @@ void sym_get(struct sym *sym)
 	    common_data.regex_posix_flags = 0;
 	}
 	return;
-    }
-    if (sym->code == S_regex_match_case) {
-	sym_get(sym);
-	parse(sym, S_equal);
-	int b = parse_bool(sym);
-	if (b) {
-	    common_data.regex_match_case &= ~1LL;
-#ifdef WITH_PCRE2
-	    common_data.regex_pcre_flags = 0;
-#endif
-	    common_data.regex_posix_flags = 0;
-	} else {
-	    common_data.regex_match_case |= 1UL;
-#ifdef WITH_PCRE2
-	    common_data.regex_pcre_flags = PCRE2_CASELESS | PCRE2_UTF;
-#endif
-	    common_data.regex_posix_flags = REG_ICASE;
-	}
     }
     if (sym->code == S_include && !sym->flag_prohibit_include && !sym->flag_parse_pcre) {
 	// a read without escape processing applies to the token after the include, not to the include itself
@@ -838,6 +845,27 @@ void sym_get(struct sym *sym)
 	sym->next = nsym->next;
 	free(nsym);
     }
+}
+
+void sym_get(struct sym *sym)
+{
+    int match_case = -1;
+    sym_get_token(sym);
+    // a loop, not a recursion: back-end text can repeat the setting many times
+    while (sym->code == S_regex_match_case) {
+	sym_get_token(sym);
+	if (sym->code != S_equal)
+	    parse_error_expect(sym, S_equal, S_unknown);
+	sym_get_token(sym);
+	u_int b = bool_value(sym);
+	// the first setting of a series applies, after the scope change of the next token
+	if (match_case < 0)
+	    match_case = b;
+	sym_get_token(sym);
+    }
+    sym_get_end(sym);
+    if (match_case > -1)
+	set_regex_match_case(match_case);
 }
 
 enum token sym_peek(struct sym *sym)
