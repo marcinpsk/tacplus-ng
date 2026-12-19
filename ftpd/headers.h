@@ -194,6 +194,7 @@ void md_init(void);
 
 int acl_add(char *, char *, char *, char *, char *, char *);
 void acl_calc(struct context *);
+int acl_calc_requests(struct context *);
 void acl_init(void);
 void acl_finish(void);
 void acl_conf_readme(struct context *);
@@ -203,7 +204,8 @@ int acl_checksum(struct context *, char *, char *);
 int acl_set_umask(struct context *, char *, char *);
 void acl_set_deflate_level(struct context *);
 void acl_check(struct context *, struct acl_rule *, char *, char *);
-enum token eval_ftp_acl(struct context *, struct ftp_acl *, char *, char *);
+enum token eval_ftp_acl(struct context *, struct ftp_acl *, char *, char *, int);
+enum token eval_acl_set(struct context *, struct acl_set *, char *, char *, int, int *);
 
 
 void read_mimetypes(char *);
@@ -359,6 +361,7 @@ void h_mff(struct context *, char *);
 void h_mfmt(struct context *, char *);
 
 void print_banner(struct context *);
+void logout_421(struct context *);
 
 int is_connected(int);
 void connect_port(struct context *);
@@ -661,6 +664,7 @@ struct context {
     enum list_mode list_mode;
     struct stat pst;
     rb_tree_t *filelist;
+    char *list_path;		/* the directory of filelist */
     struct timeval tv_shape;
     char *stat_reply;
     union {
@@ -719,7 +723,7 @@ struct service_req requests[] = {
     { "ESTA", h_esta, 0, 0, 0, IDX_ESTA, ACL_LOGIN, },
     { "ESTP", h_estp, 0, 0, 0, IDX_ESTP, ACL_LOGIN, },
     { "FEAT", h_feat, 0, 0, 0, IDX_FEAT, ACL_CONNECT, },
-    { "HASH", h_hash, 0, 0, 0, IDX_HASH, ACL_CONNECT, },
+    { "HASH", h_hash, 0, 0, 1, IDX_HASH, ACL_CONNECT, },
     { "HELP", h_hash, 0, 0, 0, IDX_HASH, ACL_CONNECT, },
     { "HELP", h_help, 0, 0, 0, IDX_HELP, ACL_CONNECT, },
     { "HOST", h_host, 1, 0, 0, IDX_HOST, ACL_CONNECT, },
@@ -752,7 +756,7 @@ struct service_req requests[] = {
     { "REIN", h_rein, 0, 0, 0, IDX_REIN, ACL_CONNECT, },
     { "REST", h_rest, 1, 0, 0, IDX_REST, ACL_LOGIN, },
     { "RETR", h_retr, 1, 1, 1, IDX_RETR, ACL_LOGIN, },
-    { "RMD", h_rmd, 1, 1, 0, IDX_RMD, ACL_REAL, },
+    { "RMD", h_rmd, 1, 1, 1, IDX_RMD, ACL_REAL, },
     { "RNFR", h_rnfr, 1, 1, 1, IDX_RNFR, ACL_REAL, },
     { "RNTO", h_rnto, 1, 1, 1, IDX_RNTO, ACL_REAL, },
     { "SITE", h_noop, 1, 0, 0, IDX_SITE, ACL_CONNECT, },
