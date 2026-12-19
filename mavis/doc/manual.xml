@@ -496,6 +496,8 @@ action not-found = continue # continue with next MAVIS module, if any</screen>
 customer2:whatever:10000:10002:anon:/home/customers/customer2:/:/C=DE/ST=...
 admin:whatever:10000:10001,10002:real:/home/customers:/admin</screen>
               <para>This configuration directive is mandatory.</para>
+              <para>A line of 8191 bytes or more, or a line with a NUL byte,
+              is logged and skipped.</para>
             </listitem>
             <listitem>
               <para><literal>userid</literal> ( <literal>min</literal> |
@@ -579,6 +581,13 @@ admin:whatever:10000:10001,10002:real:/home/customers:/admin</screen>
         faster processing of subsequent queries for the same data. For most
         applications, it has to be loaded <emphasis>after</emphasis> the auth
         module.</para>
+        <para>The module keeps only an answer that has a
+        <literal>DBPASSWORD</literal> and no result, because it keeps no
+        result. It does not keep an answer with a result, for example
+        <literal>ACK</literal>, <literal>ERR</literal> or
+        <literal>NAK</literal>, or an answer without a
+        <literal>DBPASSWORD</literal>, for example from the
+        <literal>anonftp</literal> module.</para>
         <section>
           <title>Configuration directives</title>
           <para>Available configuration directives are:</para>
@@ -1340,6 +1349,11 @@ mavis module = external {
         <para>Programs utilizing this module will most likely have to run
         under the user id of root if access to the shadow password file is
         required.</para>
+        <para>A line of a password, <literal>ftpusers</literal>,
+        <literal>shells</literal> or <literal>sslusers</literal> file that
+        does not fit into the read buffer (16383 bytes for the password file,
+        8191 bytes for the others) is logged and skipped. A line with a NUL
+        byte is also skipped. The lines after it are read.</para>
         <section>
           <title>Configuration directives</title>
           <para/>
@@ -1370,6 +1384,11 @@ mavis module = external {
               UNIX accounts are used. On *BSD systems you may wish to set
               <emphasis>path</emphasis> to
               <literal>/etc/master.passwd</literal>.</para>
+              <para>Without this directive, on Linux and Solaris the module
+              reads the password from the shadow password file with
+              <literal>getspnam(3)</literal>. This needs root. If the user
+              is not in that file, the module does not answer. On other
+              systems, set this directive.</para>
             </listitem>
             <listitem>
               <para>
