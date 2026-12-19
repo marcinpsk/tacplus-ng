@@ -400,10 +400,13 @@ static int mavis_reply_profile_inactive(tac_session *session, av_ctx *avc)
     tac_user *reply = new_user(session->username.txt, S_mavis, session->ctx->realm);
     reply->dynamic = 1;
     int res = -1;
+    backend_groups_begin();
     if (!parse_user_profile_multi(avc, &sym, reply, S_member, AV_A_TACMEMBER)
 	&& !parse_user_profile_single(avc, &sym, reply, "%.*s", AV_A_TACPROFILE))
 	res = (reply->valid_from && reply->valid_from > io_now.tv_sec) || (reply->valid_until && reply->valid_until <= io_now.tv_sec);
     free_user(reply);
+    // only the account dates of this profile apply
+    backend_groups_end(0);
     if (res < 0)
 	mavis_parse_error(session);
     return res;
@@ -568,7 +571,8 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 
 		u->is_endpoint = session->is_callcheck;
 
-		// the groups last: an answer that fails in another attribute adds no group to the realm
+		// an answer that the daemon refuses adds no group to the realm
+		backend_groups_begin();
 		if (parse_user_profile_multi(avc, &sym, u, S_ssh_key, AV_A_SSHKEY) ||
 		    parse_user_profile_multi(avc, &sym, u, S_ssh_key_hash, AV_A_SSHKEYHASH) ||
 		    parse_user_profile_multi(avc, &sym, u, S_ssh_key_id, AV_A_SSHKEYID) ||
@@ -577,6 +581,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 		    ) {
 
 		    free_user(u);
+		    backend_groups_end(0);
 		    session->user = NULL;
 		    mavis_parse_error(session);
 		    return;
@@ -599,11 +604,13 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 			       "('%s backend = mavis' at realm or global level or "
 			       "'password %s = mavis' in the user profile may be required)", method, method);
 			free_user(u);
+			backend_groups_end(0);
 			session->user = NULL;
 			session->mavisauth_res = S_deny;
 			return;
 		    }
 		}
+		backend_groups_end(1);
 
 		if (caching_period) {
 		    if (!*usertable)
