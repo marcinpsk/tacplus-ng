@@ -879,6 +879,7 @@ struct context {
 	BISTATE(dtls_retransmitted);	/* the DTLS timer sent the flight again, no datagram of the peer since */
 	BISTATE(dtls_peer_verified);	/* the address of the DTLS peer is verified: no limit for the flights again */
 	BISTATE(use_tls_psk);
+	BISTATE(tls_name_check);	/* tls.peer.cert.name.validation of the device of the peer address, before the handshake */
 	BISTATE(tacacs_seen);	/* an earlier packet was TACACS+ */
 	TRISTATE(tls_autodetect);
     } __attribute__((__packed__));
