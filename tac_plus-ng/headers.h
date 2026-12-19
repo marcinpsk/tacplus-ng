@@ -841,6 +841,8 @@ struct context {
     char **tls_peer_cert_san;
     size_t tls_peer_cert_san_count;
     BIO *rbio;
+    uint64_t dtls_bytes_in;	// while dtls_pending: the bytes from the peer, and those to it
+    uint64_t dtls_bytes_out;
     struct fingerprint *fingerprint;
 #endif
     u_int tls_versions;
@@ -875,8 +877,10 @@ struct context {
 	BISTATE(udp);
 	BISTATE(radius_1_1);
 	BISTATE(alpn_offered);	/* the ClientHello has ALPN */
-	BISTATE(dtls_retransmitted);	/* the DTLS timer sent the flight again, no datagram of the peer since */
-	BISTATE(dtls_peer_verified);	/* the address of the DTLS peer is verified: no limit for the flights again */
+#ifdef OPENSSL_IS_BORINGSSL
+	BISTATE(dtls_retransmitted);	/* the DTLS timer sent the flight again, no datagram of the peer since (no cookie exchange) */
+#endif
+	BISTATE(dtls_pending);	/* a DTLS handshake that waits for the ClientHello with the cookie (DTLS 1.3, or a ClientHello in fragments): no user */
 	BISTATE(use_tls_psk);
 	BISTATE(tacacs_seen);	/* an earlier packet was TACACS+ */
 	TRISTATE(tls_autodetect);
@@ -893,6 +897,8 @@ struct context {
     int udp_listener;		// the spawnd listener of a UDP context, for SCM_UDPRETURN
     struct context *lru_prev;
     struct context *lru_next;
+    struct context *dtls_pending_prev;	// the handshakes that wait for their cookie, the oldest first
+    struct context *dtls_pending_next;
 };
 
 struct logfile;
@@ -1034,6 +1040,9 @@ void rad_udp_inject(struct context *);
 ssize_t recv_inject(struct context *ctx, void *buf, size_t len, int flags, enum io_status *status);
 ssize_t recv_inject_datagram(struct context *ctx, void *buf, size_t len, enum io_status *status);
 size_t rad_datagram_request(const u_char *, size_t);
+#if defined(WITH_SSL) && !defined(OPENSSL_IS_BORINGSSL)
+void dtls_cookie_callbacks(SSL_CTX *);
+#endif
 
 void cleanup_session(tac_session *, int);
 void cleanse_string(char *);
