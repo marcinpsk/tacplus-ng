@@ -58,7 +58,8 @@ static int mavis_recv_out(mavis_ctx * mcx, av_ctx ** ac)
 
 	    memcpy(a, in_dbcertsubj, in_dbcertsubj_len + 1);
 
-	    for (char *t = strtok(a, AV_V_DBCERTSUBJ_SEPARATOR); t && !found; t = strtok(NULL, AV_V_DBCERTSUBJ_SEPARATOR))
+	    // also CR: the separator before LF, still in userdb and script configurations; the cache makes it LF
+	    for (char *t = strtok(a, "\r" AV_V_DBCERTSUBJ_SEPARATOR); t && !found; t = strtok(NULL, "\r" AV_V_DBCERTSUBJ_SEPARATOR))
 		if (!strcasecmp(in_certsubj, t))
 		    found = 1;
 
