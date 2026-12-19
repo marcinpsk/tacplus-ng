@@ -136,6 +136,12 @@ void send_acct_reply(tac_session * session, u_char status, char *msg, char *data
 /* send an authorization reply packet */
 void send_author_reply(tac_session * session, u_char status, char *msg, char *data, int arg_cnt, char **args)
 {
+    if (session->regex_match_error && (status == TAC_PLUS_AUTHOR_STATUS_PASS_ADD || status == TAC_PLUS_AUTHOR_STATUS_PASS_REPL)) {
+	report(session, LOG_ERR, ~0, "user %s: regex match error, authorization fails", session->username);
+	status = TAC_PLUS_AUTHOR_STATUS_FAIL;
+	msg = data = NULL;
+	arg_cnt = 0;
+    }
     int msg_len = msg ? (int) strlen(msg) : 0;
     int data_len = data ? (int) strlen(data) : 0;
     size_t j = arg_cnt * sizeof(int);
@@ -223,6 +229,12 @@ static void delay_packet(struct context *, tac_pak *, int);
 
 void send_authen_reply(tac_session * session, int status, char *msg, int msg_len, u_char * data, int data_len, u_char flags)
 {
+    if (session->regex_match_error && status == TAC_PLUS_AUTHEN_STATUS_PASS) {
+	report(session, LOG_ERR, ~0, "user %s: regex match error, authentication fails", session->username);
+	status = TAC_PLUS_AUTHEN_STATUS_FAIL;
+	msg = NULL, msg_len = 0;	// no banner of a successful login
+	data = NULL, data_len = 0;
+    }
     int delay = 0;
     int user_msg_len = session->user_msg ? (int) strlen(session->user_msg) : 0;
 
