@@ -80,6 +80,13 @@ env:
   # limit of tac_plus-ng/tests/run-tests: the Samba AD, Python LDAP and MAVIS request type tests make the run longer
   # than the default 600 s
   TACTEST_TIMEOUT: 1800
+  # OpenSSL 4 of the ubuntu-openssl-4, freebsd and openbsd jobs; the SHA-256 of the release tarball, from its .sha256 file
+  OPENSSL_VERSION: 4.1.1
+  OPENSSL_SHA256: cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62
+  # CPython of the freebsd and openbsd jobs, with the ssl module against OpenSSL 4 (3.14 cannot build it); the SHA-256
+  # of the release tarball, from python.org
+  PYTHON_VERSION: 3.15.3
+  PYTHON_SHA256: c2ff884704a084b8c9ef7b63f4ab2f1c533901fad36be52cfac6835be8e6baf6
   UBUNTU_PACKAGES: build-essential clang llvm perl libpcre2-dev libssl-dev libcrypt-dev python3 openssl libpam0g-dev libldap-dev libradcli-dev libc-ares-dev slapd libnet-ldap-perl libio-socket-ssl-perl libauthen-radius-perl iproute2 strace ldap-utils python3-ldap3 python3-pytest-xdist
 
 jobs:
@@ -163,9 +170,6 @@ jobs:
       TACTEST_REQUIRE_VRF: 1
       # test_pammavis.py fails instead of skipping without a mount namespace
       TACTEST_REQUIRE_PAM: 1
-      # the SHA-256 of the release tarball, from its .sha256 file
-      OPENSSL_VERSION: 4.1.1
-      OPENSSL_SHA256: cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62
     steps:
       # test_vrf.py: a VRF device in an unprivileged user namespace; test_pammavis.py: a user namespace
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 && sudo modprobe vrf
@@ -365,4 +369,160 @@ jobs:
         with:
           name: tests-work-ubuntu-debug-minimum-${{ matrix.cc }}
           path: build/tests-work
+          if-no-files-found: ignore
+
+  # FreeBSD and OpenBSD run in a QEMU VM on the Linux runner (vmactions), as root. The action copies
+  # $HOME/work into the VM at the same path and back after the run, so $RUNNER_TEMP is the same path
+  # in the VM. tests/loopback-aliases adds the 127.0.0.0/8 addresses of the tests.
+  # Both jobs build tac_plus-ng and the openssl command of the tests with OpenSSL 4 from the release
+  # tarball (DTLS 1.3), not with the TLS library of the base system.
+  freebsd:
+    # a newer host kernel and QEMU than ubuntu-24.04
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    env:
+      TACTEST_TIMEOUT: 2400
+      # an exact release: the cached OpenSSL and CPython builds link the libc of this release
+      FREEBSD_RELEASE: "15.2"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false   # the VM gets a copy of .git
+      # the rpath of the cached programs and libraries holds these paths, so they must not change between runs
+      - run: |
+          echo "OPENSSL_PREFIX=$RUNNER_TEMP/openssl-$OPENSSL_VERSION-prefix" >> "$GITHUB_ENV"
+          echo "PYTHON_PREFIX=$RUNNER_TEMP/python-$PYTHON_VERSION-prefix" >> "$GITHUB_ENV"
+      - id: deps-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ${{ env.OPENSSL_PREFIX }}
+            ${{ env.PYTHON_PREFIX }}
+          key: freebsd-${{ env.FREEBSD_RELEASE }}-openssl-${{ env.OPENSSL_VERSION }}-${{ env.OPENSSL_SHA256 }}-python-${{ env.PYTHON_VERSION }}-${{ env.PYTHON_SHA256 }}
+      # the VM builds them
+      - if: steps.deps-cache.outputs.cache-hit != 'true'
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSLO --retry 3 --retry-all-errors "https://github.com/openssl/openssl/releases/download/openssl-$OPENSSL_VERSION/openssl-$OPENSSL_VERSION.tar.gz"
+          echo "$OPENSSL_SHA256  openssl-$OPENSSL_VERSION.tar.gz" | sha256sum -c
+          curl -fsSLO --retry 3 --retry-all-errors "https://www.python.org/ftp/python/$PYTHON_VERSION/Python-$PYTHON_VERSION.tgz"
+          echo "$PYTHON_SHA256  Python-$PYTHON_VERSION.tgz" | sha256sum -c
+      - uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1.6.1
+        with:
+          release: ${{ env.FREEBSD_RELEASE }}
+          cpu: 4
+          mem: 8192
+          envs: TACTEST_TIMEOUT OPENSSL_PREFIX OPENSSL_VERSION PYTHON_PREFIX PYTHON_VERSION
+          # PAM is in the base system. The package system has only radcli 2, so radmavis-mt (radcli 1)
+          # is not built and its tests skip. The openssl41 package has no legacy provider (MD4 and DES of MS-CHAP).
+          # The python3 package links the OpenSSL 3 of the base system.
+          prepare: |
+            set -e
+            uname -a
+            pkg install -y gmake perl5 pcre2 pkgconf libffi openldap26-client c-ares
+            tac_plus-ng/tests/ci-bsd prepare
+          run: tac_plus-ng/tests/ci-bsd run
+      - if: success() || failure()
+        run: qemu-system-x86_64 --version
+      - if: steps.deps-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ${{ env.OPENSSL_PREFIX }}
+            ${{ env.PYTHON_PREFIX }}
+          key: ${{ steps.deps-cache.outputs.cache-primary-key }}
+      # the tests of these backends, of tac_plus and of the DNS code skip if the build left them out
+      - run: ls build/*/tests-prefix/sbin/ldapmavis-mt build/*/tests-prefix/sbin/tac_plus
+      - run: grep /ARES build/tac_plus-ng-version
+      - run: grep "/OpenSSL $OPENSSL_VERSION " build/tac_plus-ng-version
+      # tac_plus-ng loads libssl and libcrypto of OpenSSL 4 and no other
+      - name: libssl and libcrypto of tac_plus-ng
+        run: |
+          cat build/ldd-tac_plus-ng
+          awk -v p="$OPENSSL_PREFIX/lib/" '
+            { for (i = 1; i <= NF; i++) if ($i ~ /^\/.*\/lib(ssl|crypto)\.so/) { if (index($i, p) == 1) n++; else { print "not OpenSSL 4: " $i; bad = 1 } } }
+            END { if (n != 2) { print "tac_plus-ng loads " n + 0 " libraries of OpenSSL 4, not 2"; bad = 1 }; exit bad }' build/ldd-tac_plus-ng
+      - if: success() || failure()
+        run: exit "$(cat build/tests-rc)"
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: tests-work-freebsd
+          path: |
+            build/tests-work
+            build/run-tests.log
+            build/hang-report.log
+          if-no-files-found: ignore
+
+  openbsd:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      TACTEST_TIMEOUT: 2400
+      # an exact release: the cached OpenSSL build links the libc of this release
+      OPENBSD_RELEASE: "8.0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false   # the VM gets a copy of .git
+      # the rpath of the cached programs and libraries holds these paths, so they must not change between runs
+      - run: |
+          echo "OPENSSL_PREFIX=$RUNNER_TEMP/openssl-$OPENSSL_VERSION-prefix" >> "$GITHUB_ENV"
+          echo "PYTHON_PREFIX=$RUNNER_TEMP/python-$PYTHON_VERSION-prefix" >> "$GITHUB_ENV"
+      - id: deps-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ${{ env.OPENSSL_PREFIX }}
+            ${{ env.PYTHON_PREFIX }}
+          key: openbsd-${{ env.OPENBSD_RELEASE }}-openssl-${{ env.OPENSSL_VERSION }}-${{ env.OPENSSL_SHA256 }}-python-${{ env.PYTHON_VERSION }}-${{ env.PYTHON_SHA256 }}
+      # the VM builds them
+      - if: steps.deps-cache.outputs.cache-hit != 'true'
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSLO --retry 3 --retry-all-errors "https://github.com/openssl/openssl/releases/download/openssl-$OPENSSL_VERSION/openssl-$OPENSSL_VERSION.tar.gz"
+          echo "$OPENSSL_SHA256  openssl-$OPENSSL_VERSION.tar.gz" | sha256sum -c
+          curl -fsSLO --retry 3 --retry-all-errors "https://www.python.org/ftp/python/$PYTHON_VERSION/Python-$PYTHON_VERSION.tgz"
+          echo "$PYTHON_SHA256  Python-$PYTHON_VERSION.tgz" | sha256sum -c
+      - uses: vmactions/openbsd-vm@f1ca8bc8ecc5b6ef7218e5b914836e067e1546d3 # v1.4.9
+        with:
+          release: ${{ env.OPENBSD_RELEASE }}
+          cpu: 4
+          mem: 8192
+          envs: TACTEST_TIMEOUT OPENSSL_PREFIX OPENSSL_VERSION PYTHON_PREFIX PYTHON_VERSION
+          # only radcli 2 is packaged: radmavis-mt (radcli 1) is not built and its tests skip
+          # the packages have OpenSSL 4.0, not 4.1; the python3 package links LibreSSL
+          prepare: |
+            set -e
+            pkg_add -I gmake pcre2 libffi openldap-client-- libcares
+            tac_plus-ng/tests/ci-bsd prepare
+          run: tac_plus-ng/tests/ci-bsd run
+      - if: steps.deps-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ${{ env.OPENSSL_PREFIX }}
+            ${{ env.PYTHON_PREFIX }}
+          key: ${{ steps.deps-cache.outputs.cache-primary-key }}
+      # the tests of these backends, of tac_plus and of the DNS code skip if the build left them out
+      - run: ls build/*/tests-prefix/sbin/ldapmavis-mt build/*/tests-prefix/sbin/tac_plus
+      - run: grep /ARES build/tac_plus-ng-version
+      - run: grep "/OpenSSL $OPENSSL_VERSION " build/tac_plus-ng-version
+      # tac_plus-ng loads libssl and libcrypto of OpenSSL 4 and no other
+      - name: libssl and libcrypto of tac_plus-ng
+        run: |
+          cat build/ldd-tac_plus-ng
+          awk -v p="$OPENSSL_PREFIX/lib/" '
+            { for (i = 1; i <= NF; i++) if ($i ~ /^\/.*\/lib(ssl|crypto)\.so/) { if (index($i, p) == 1) n++; else { print "not OpenSSL 4: " $i; bad = 1 } } }
+            END { if (n != 2) { print "tac_plus-ng loads " n + 0 " libraries of OpenSSL 4, not 2"; bad = 1 }; exit bad }' build/ldd-tac_plus-ng
+      - if: success() || failure()
+        run: exit "$(cat build/tests-rc)"
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: tests-work-openbsd
+          path: |
+            build/tests-work
+            build/run-tests.log
+            build/hang-report.log
           if-no-files-found: ignore

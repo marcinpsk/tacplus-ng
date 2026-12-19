@@ -545,7 +545,8 @@ def libldap():
         out = subprocess.run(["ldd", LDAPMAVIS], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False).stdout
     except OSError:  # no ldd, e.g. on macOS
         out = b""
-    m = re.search(rb"^\s*libldap\S*\s+=>\s+(/\S+)", out, re.MULTILINE)
+    # the path after "=>" (Linux, FreeBSD) or in the last column (OpenBSD)
+    m = re.search(rb"(/\S*/libldap[^/\s]*\.so[^/\s]*)", out)
     return m.group(1).decode() if m else ctypes.util.find_library("ldap")
 
 

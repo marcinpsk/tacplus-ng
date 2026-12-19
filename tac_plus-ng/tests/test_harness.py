@@ -1023,6 +1023,23 @@ class HarnessScans(unittest.TestCase):
         self.assertEqual(proc.returncode, 0,
                          "single process daemon was killed instead of exiting on SIGTERM")
 
+    def test_catches_sigterm(self):
+        """The readiness check of a single-process daemon sees the SIGTERM handler on every platform."""
+        script = ("import signal, sys, time\n"
+                  "if sys.argv[1] == 'handler': signal.signal(signal.SIGTERM, lambda *a: None)\n"
+                  "print(flush=True)\n"
+                  "time.sleep(60)\n")
+        for mode, expected in (("handler", True), ("default", False)):
+            with self.subTest(mode=mode):
+                proc = subprocess.Popen([sys.executable, "-c", script, mode], stdout=subprocess.PIPE)
+                self.addCleanup(proc.wait)
+                self.addCleanup(proc.kill)
+                proc.stdout.readline()
+                self.assertEqual(daemon.catches_sigterm(proc.pid), expected)
+                proc.kill()
+                proc.wait()
+                self.assertFalse(daemon.catches_sigterm(proc.pid))
+
     def test_libressl_counts_as_openssl(self):
         for out, expected in (
                 ("tac_plus-ng version x/PCRE2/ARES 1.27.0/OpenSSL 3.0.13/CRYPTO",
@@ -1438,13 +1455,13 @@ class ScratchProbe(DaemonTestCase):
 
 
 # argv: script, "opened" marker, "release" FIFO, python, directory of mavis.py; only shell builtins, so no
-# process of the wrapper dies during the test
+# process of the wrapper dies during the test. python reads fd 3 itself: FreeBSD has /dev/fd/3 only with fdescfs.
 SLOW_START = """\
 #!/bin/sh
 exec 3<"$1"
 : >"$2"
 read -r _ <"$3"
-exec "$4" -u /dev/fd/3 "$5"
+exec "$4" -u -c 'import sys; __file__ = sys.argv.pop(1); exec(compile(open(3).read(), __file__, "exec"))' "$1" "$5"
 """
 
 
@@ -1453,6 +1470,12 @@ class ScratchFileRewrite(DaemonTestCase):
 
     CONFIG = None
 
+    def release_waiters(self, fifo):
+        """A start.sh that waits in the open of fifo goes on; one that starts later finds no fifo."""
+        fd = os.open(fifo, os.O_RDWR)
+        os.unlink(fifo)
+        os.close(fd)
+
     def test_backend_reads_the_whole_script_it_opened(self):
         """The back-end opened its script, then the test writes it again: empty, as after a truncate."""
         with open(mavis_stub.HERE) as f:
@@ -1460,6 +1483,8 @@ class ScratchFileRewrite(DaemonTestCase):
         start = self.scratch_file("start.sh", SLOW_START, mode=0o755)
         opened, release = (os.path.join(os.path.dirname(script), name) for name in ("opened", "release"))
         os.mkfifo(release)
+        # registered before start_daemon(), so it runs after the daemon stopped
+        self.addCleanup(self.release_waiters, release)
         argv = " ".join('"%s"' % a for a in (start, "start.sh", script, opened, release, sys.executable,
                                               os.path.join(daemon.prefix(), "lib", "mavis")))
         d = self.start_daemon("""
@@ -1673,6 +1698,139 @@ class SambaDcStart(unittest.TestCase):
                                      ["samba-dc", "samba-dc.env", "samba-dc.log", "samba-dc.rc"])
                     with open(os.path.join(tmp, "ci", "build", "samba-dc.rc")) as f:
                         self.assertEqual(f.read(), "3\n")
+
+
+def stub_checkout(tmp, run_tests, scripts=()):
+    """A checkout <tmp> with the scripts of tac_plus-ng/tests named in scripts and the stub run-tests."""
+    tests = os.path.join(tmp, "tac_plus-ng", "tests")
+    os.makedirs(tests)
+    for name in scripts:
+        shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)), name), tests)
+    if run_tests is not None:
+        with open(os.path.join(tests, "run-tests"), "w") as f:
+            f.write("#!/bin/sh\n" + run_tests + "\n")
+        os.chmod(os.path.join(tests, "run-tests"), 0o755)
+    return tests
+
+
+def run_session(args, timeout, **kwargs):
+    """subprocess.run in a new session; on timeout, SIGKILL to the whole process group."""
+    with subprocess.Popen(args, start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                          **kwargs) as proc:
+        try:
+            out, err = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            raise
+    return subprocess.CompletedProcess(args, proc.returncode, out, err)
+
+
+def gone(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
+# the ps options of hang_report() in ci-bsd: the BSDs and procps have them, BusyBox does not
+PS_CPU_TIME = subprocess.run(["ps", "-ax", "-o", "pid,stat,wchan,time"], stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL).returncode == 0
+
+# a pytest summary line, then a Python process that sleeps and its pid in sleeper.pid
+SLEEPER = ('echo "=== 1 passed in 0.01s ==="\n'
+           '"%s" -c "import os, time; open(\'sleeper.pid\', \'w\').write(str(os.getpid())); time.sleep(300)"' % sys.executable)
+
+
+@unittest.skipUnless(shutil.which("timeout"), "run-tests runs pytest without a time limit")
+class RunTestsTimeLimit(unittest.TestCase):
+    def test_a_test_run_that_ignores_sigterm_ends(self):
+        """FreeBSD timeout waits for all descendants: SIGKILL must follow SIGTERM."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tests = stub_checkout(tmp, None, ["run-tests"])
+            bin_dir = os.path.join(tmp, "bin")
+            os.mkdir(bin_dir)
+            with open(os.path.join(bin_dir, "python3"), "w") as f:
+                f.write("#!/bin/sh\ntrap '' TERM\nexec sleep 120\n")
+            os.chmod(os.path.join(bin_dir, "python3"), 0o755)
+            env = dict(os.environ, PATH=bin_dir + os.pathsep + os.environ["PATH"], TACTEST_TIMEOUT="1",
+                       TACTEST_PREFIX=daemon.prefix(), TACTEST_WORKDIR=os.path.join(tmp, "work"))
+            start = time.monotonic()
+            p = run_session([os.path.join(tests, "run-tests")], 90, env=env)
+            self.assertLess(time.monotonic() - start, 60)
+            # GNU timeout exits with the status of the killed command, FreeBSD timeout with 124
+            self.assertIn(p.returncode, (124, 128 + signal.SIGKILL), p.stdout + p.stderr)
+
+
+@unittest.skipUnless(shutil.which("pgrep"), "ci-bsd finds the processes under run-tests with pgrep")
+class CiBsdWatch(unittest.TestCase):
+    """ci-bsd watch, the test run of the BSD jobs, with a stub run-tests."""
+
+    def watch(self, tmp, run_tests, **settings):
+        stub_checkout(tmp, run_tests, ["ci-bsd"])
+        env = dict(os.environ, SUMMARY_WAIT="1", ABORT_WAIT="1", REPORT_WAIT="1", TACTEST_PREFIX=tmp, TACTEST_TIMEOUT="600")
+        env.update(settings)
+        p = run_session(["sh", os.path.join(tmp, "tac_plus-ng", "tests", "ci-bsd"), "watch"], 60, cwd=tmp, env=env)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        with open(os.path.join(tmp, "build", "tests-rc")) as f:
+            return p, f.read().strip()
+
+    def test_the_exit_code_of_run_tests(self):
+        for code in (0, 3):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as tmp:
+                p, rc = self.watch(tmp, 'echo "=== 1 passed in 0.01s ==="; exit %d' % code)
+                self.assertEqual(rc, str(code))
+                self.assertNotIn("ci-bsd:", p.stdout)
+                self.assertFalse(os.path.exists(os.path.join(tmp, "build", "hang-report.log")))
+
+    def test_a_run_that_does_not_end_after_the_summary_fails(self):
+        """run-tests would exit 0 when the stuck process ends, as FreeBSD timeout does."""
+        with tempfile.TemporaryDirectory() as tmp:
+            p, rc = self.watch(tmp, SLEEPER + " &\nwait\nexit 0")
+            self.assertNotEqual(rc, "0")
+            self.assertIn("ci-bsd: run-tests did not end", p.stdout)
+            # faulthandler shows the stack of the stuck Python process
+            with open(os.path.join(tmp, "build", "run-tests.log")) as f:
+                self.assertIn("Fatal Python error: Aborted", f.read())
+            with open(os.path.join(tmp, "sleeper.pid")) as f:
+                pid = int(f.read())
+            with open(os.path.join(tmp, "build", "hang-report.log")) as f:
+                report = f.read()
+            self.assertRegex(report, r"\b%d\b" % pid)
+            # a second CPU time sample tells a process that runs from one that is not scheduled
+            self.assertIn("after 1 s:", report)
+            with self.subTest("CPU time"):
+                if not PS_CPU_TIME:
+                    self.skipTest("ps has no -ax -o time (BusyBox); ci-bsd runs only on the BSDs")
+                self.assertRegex(report.split("after 1 s:")[1], r"(?m)^\s*%d\s.*\d:\d\d" % pid)
+            self.assertTrue(gone(pid))
+
+    def test_a_run_near_the_time_limit_gets_a_report_and_goes_on(self):
+        """The time limit of run-tests stops the run; the report 60 s before does not change the result."""
+        with tempfile.TemporaryDirectory() as tmp:
+            p, rc = self.watch(tmp, 'sleep 4; echo "=== 1 passed in 4s ==="; exit 0', TACTEST_TIMEOUT="62")
+            self.assertEqual(rc, "0")
+            self.assertIn("ci-bsd: run-tests runs near its time limit", p.stdout)
+            with open(os.path.join(tmp, "build", "hang-report.log")) as f:
+                self.assertIn("processes: ", f.read())
+
+    def test_a_shell_that_does_not_end_after_the_summary_is_stopped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p, rc = self.watch(tmp, 'echo "=== 1 passed in 0.01s ==="; while :; do sleep 1; done')
+            self.assertNotEqual(rc, "0")
+            self.assertIn("ci-bsd: run-tests did not end", p.stdout)
+
+    def test_the_time_limit_starts_after_the_build(self):
+        """A build longer than the time limit of the tests gets no report."""
+        with tempfile.TemporaryDirectory() as tmp:
+            run_tests = 'sleep 7; echo "run-tests: build and install took 7 s"; echo "=== 1 passed in 0.01s ==="; exit 0'
+            stub_checkout(tmp, run_tests, ["ci-bsd"])
+            env = {k: v for k, v in os.environ.items() if k != "TACTEST_PREFIX"}
+            p = run_session(["sh", os.path.join(tmp, "tac_plus-ng", "tests", "ci-bsd"), "watch"], 60, cwd=tmp,
+                            env=dict(env, SUMMARY_WAIT="10", ABORT_WAIT="1", TACTEST_TIMEOUT="62"))
+            with open(os.path.join(tmp, "build", "tests-rc")) as f:
+                self.assertEqual(f.read().strip(), "0", p.stdout + p.stderr)
+            self.assertNotIn("ci-bsd:", p.stdout)
 
 if __name__ == "__main__":
     unittest.main()
