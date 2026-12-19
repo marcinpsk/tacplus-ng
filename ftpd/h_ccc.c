@@ -28,6 +28,10 @@ static void do_shutdown(struct context *ctx, int cur)
 
     io_set_cb_e(ctx->io, cur, (void *) cleanup_control);
     io_set_cb_h(ctx->io, cur, (void *) cleanup_control);
+
+    // the commands of a rule with "protected" no longer apply
+    if (acl_calc_requests(ctx))
+	logout_421(ctx);
 }
 
 static void desslify(struct context *ctx, int cur)
