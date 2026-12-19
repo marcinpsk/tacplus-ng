@@ -1037,6 +1037,7 @@ size_t rad_datagram_request(const u_char *, size_t);
 
 void cleanup_session(tac_session *, int);
 void cleanse_string(char *);
+void wipe_in(void *);
 struct log_item *parse_log_format(struct sym *, mem_t *);
 
 void mavis_lookup(tac_session *, void (*)(tac_session *), const char *const, enum pw_ix);
