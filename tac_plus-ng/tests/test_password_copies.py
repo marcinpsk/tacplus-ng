@@ -1,0 +1,268 @@
+"""After the end of a session, the worker keeps no copy of the password in its memory.
+
+The tests read the memory of the worker through /proc/<pid>/mem. The worker
+is a child of the daemon that the test starts, so the read works also with
+Yama ptrace_scope 1. The password is long: the allocator writes its free list
+pointers over the start of a freed block, so the tests look for the end of
+the password.
+"""
+
+import re
+import sys
+import time
+import unittest
+
+from tactest import LINUX, DaemonTestCase, Stub, needs_loopback_net, tacacs
+from test_mavis_refused_answer import BACKEND, Peer, built
+from test_radius import DICTIONARY, SECRET
+
+PASSWORD = "Qx7mZp2Kd9LwR4tVy8NcB3hJ5gFe1sAa"
+# the password above, crypt(3) SHA-512: the configuration holds no copy of it
+PASSWORD_CRYPT = "$$6$$tactestsalt$$QlYgLtuidkP12O.p29VeMPevmUZk495Q.I0fbjR4xnrd01n7OqmK6ZKic9L2h0bBlQLdgs.fLd8GNV9KSnmha0"
+NEW_PASSWORD = "Dq7Qzy6jjKnNX0CPg4dDUPfLtOYwVm3o"
+WRONG_PASSWORD = "Wz3Hq8Lk2Np6Rt9Vx4Bc7Df1Gh5Jm0Ks"
+NAS = "127.0.0.6"
+SCAN_TIMEOUT = 5.0
+
+
+def copies(pid, *passwords):
+    """[(password, address)] for each copy of the last 16 bytes of a password in the writable memory of pid."""
+    needles = {p[-16:].encode(): p for p in passwords}
+    pattern = re.compile(b"|".join(re.escape(n) for n in needles))
+    found = []
+    with open("/proc/%d/maps" % pid) as f:
+        maps = f.read().splitlines()
+    with open("/proc/%d/mem" % pid, "rb", 0) as mem:
+        for line in maps:
+            fields = line.split(None, 5)
+            path = fields[5] if len(fields) > 5 else ""
+            start, end = (int(x, 16) for x in fields[0].split("-"))
+            # the heap, the stacks and anonymous memory; not the files, and not the large reserved areas of ASan
+            if not fields[1].startswith("rw") or path not in ("", "[heap]", "[stack]") or end - start > 1 << 28:
+                continue
+            mem.seek(start)
+            data = mem.read(end - start)
+            # a scan with a gap would find nothing there
+            assert len(data) == end - start, line
+            found += [(needles[m.group()], hex(start + m.start())) for m in pattern.finditer(data)]
+    return found
+
+
+@unittest.skipUnless(LINUX, "the memory of the worker from /proc")
+class PasswordCopiesCase(DaemonTestCase):
+    """Login helpers; a subclass has the configuration and the tests."""
+
+    def assert_no_copies(self, d=None, passwords=(PASSWORD, NEW_PASSWORD, WRONG_PASSWORD)):
+        """The worker erases each password when the session ends; the end of the session follows the close."""
+        (pid,) = (d or self.daemon).workers()
+        deadline = time.monotonic() + SCAN_TIMEOUT
+        while (found := copies(pid, *passwords)) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertEqual(found, [])
+
+
+class LocalUser(PasswordCopiesCase):
+    CONFIG = """
+	include = "%s"
+	device nas {
+		address = %s
+		radius.key = %s
+	}
+	user alice {
+		password login = crypt %s
+		password pap = login
+	}
+	password max-attempts = 2
+	ruleset { rule { script { permit } } }
+""" % (DICTIONARY, NAS, SECRET, PASSWORD_CRYPT)
+    UDP = True
+
+    def test_pap(self):
+        """The password is in the START packet."""
+        with self.connect() as c:
+            self.assertEqual(c.pap("alice", PASSWORD).status_name, "PASS")
+        with self.connect() as c:
+            self.assertEqual(c.pap("alice", WRONG_PASSWORD).status_name, "FAIL")
+        self.assert_no_copies()
+
+    def test_pap_error_before_the_check(self):
+        """An error reply to the START (no user name, a priv_lvl above 15) comes before the password check."""
+        for user, kw in (("", {}), ("alice", {"priv_lvl": 16})):
+            with self.subTest(user=user, **kw):
+                with self.connect() as c:
+                    self.assertEqual(c.pap(user, PASSWORD, **kw).status_name, "ERROR")
+                self.assert_no_copies()
+
+    def test_ascii_login(self):
+        """The password is in a CONTINUE packet; the first password is wrong."""
+        with self.connect() as c:
+            r = c.ascii_login("alice", [WRONG_PASSWORD, PASSWORD])
+        self.assertEqual(r.statuses, ["GETPASS", "GETPASS", "PASS"], r)
+        self.assert_no_copies()
+
+    def test_password_with_a_nul(self):
+        """The daemon erases all bytes of the field, also the bytes after a NUL that ends the password string."""
+        with self.connect() as c:
+            self.assertEqual(c.pap("alice", b"x\0" + PASSWORD.encode()).status_name, "FAIL")
+        self.assert_no_copies()
+        with self.connect() as c:
+            r = c.ascii_login("alice", [b"x\0" + WRONG_PASSWORD.encode(), b"y\0" + NEW_PASSWORD.encode()])
+        self.assertEqual(r.statuses, ["GETPASS", "GETPASS", "FAIL"], r)
+        self.assert_no_copies()
+
+    @needs_loopback_net
+    def test_radius_pap(self):
+        """RADIUS PAP over UDP and TCP: User-Password."""
+        for tcp in (False, True):
+            with self.subTest(tcp=tcp):
+                c = self.radius(SECRET, tcp=tcp, source=NAS)
+                r = c.access_request("alice", PASSWORD, message_authenticator=True)
+                c.close()
+                self.assertEqual(r.code_name, "Access-Accept", r)
+        self.assert_no_copies()
+
+
+class MavisUser(PasswordCopiesCase):
+    """The stub back-end answers with the attributes of the request, the passwords too."""
+
+    CONFIG = None
+
+    def start(self, settings=""):
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + """
+	user backend = mavis
+	login backend = mavis chpass
+	pap backend = mavis
+%s	ruleset { rule { script { permit } } }
+""" % settings)
+        Stub(d).set(users={"bob": {"password": PASSWORD, "new_password": NEW_PASSWORD}})
+        return d
+
+    def test_pap(self):
+        d = self.start()
+        for user, password, status in (("bob", PASSWORD, "PASS"), ("bob", WRONG_PASSWORD, "FAIL"),
+                                       ("nobody", PASSWORD, "FAIL")):
+            with self.subTest(user=user, password=password), d.connect() as c:
+                self.assertEqual(c.pap(user, password).status_name, status)
+        self.assert_no_copies(d)
+
+    def test_ascii_login_of_an_unknown_user(self):
+        """The back-end does not know the user. The reject erases the password before the dialog asks again."""
+        d = self.start("\tpassword max-attempts = 2\n")
+        with d.connect() as c:
+            s = c.session()
+            self.assertEqual(s.start(user="nobody", authen_type=tacacs.AUTHEN_TYPE_ASCII).status_name, "GETPASS")
+            self.assertEqual(s.cont(WRONG_PASSWORD).status_name, "GETPASS")
+            self.assert_no_copies(d)
+            self.assertEqual(s.cont(PASSWORD).status_name, "FAIL")
+        self.assert_no_copies(d)
+
+    def test_password_change(self):
+        """The old password, the new one and its confirmation of the ASCII login dialog."""
+        d = self.start()
+        with d.connect() as c:
+            r = c.ascii_login("bob", "", data=[PASSWORD, NEW_PASSWORD, NEW_PASSWORD])
+        self.assertEqual(r.statuses, ["GETPASS", "GETDATA", "GETDATA", "GETDATA", "PASS"], r)
+        # the back-end got the new password
+        self.assertEqual([(e["result"], e["new_password"]) for e in Stub(d).requests(type="CHPW")], [("ACK", True)])
+        self.assert_no_copies(d)
+
+    def test_password_change_confirmation_with_a_nul(self):
+        """The confirmation matches up to its NUL; the bytes after the NUL go too."""
+        d = self.start()
+        with d.connect() as c:
+            r = c.ascii_login("bob", "", data=[PASSWORD, NEW_PASSWORD, NEW_PASSWORD.encode() + b"\0" + WRONG_PASSWORD.encode()])
+        self.assertEqual(r.statuses, ["GETPASS", "GETDATA", "GETDATA", "GETDATA", "PASS"], r)
+        self.assert_no_copies(d)
+
+    def test_password_change_dialog_after_a_nul(self):
+        """A password that starts with a NUL is an empty one and starts the password change dialog."""
+        d = self.start()
+        with d.connect() as c:
+            r = c.ascii_login("bob", b"\0" + WRONG_PASSWORD.encode(), data=[PASSWORD, NEW_PASSWORD, NEW_PASSWORD])
+        self.assertEqual(r.statuses, ["GETPASS", "GETDATA", "GETDATA", "GETDATA", "PASS"], r)
+        self.assert_no_copies(d)
+
+    def test_password_change_confirmation_differs(self):
+        d = self.start()
+        with d.connect() as c:
+            r = c.ascii_login("bob", "", data=[PASSWORD, NEW_PASSWORD, WRONG_PASSWORD])
+        self.assertEqual(r.statuses, ["GETPASS", "GETDATA", "GETDATA", "GETDATA", "FAIL"], r)
+        self.assertTrue(r.server_msg.startswith("Passwords do not match"), r)
+        self.assertEqual(Stub(d).requests(type="CHPW"), [])
+        self.assert_no_copies(d)
+
+
+# answers ACK with the attributes of the request; for bob also a large comment, so that the external module grows its buffer
+LARGE_ANSWER_BACKEND = r"""
+import sys
+lines = []
+for line in sys.stdin.buffer:
+    if line == b"=\n":
+        av = dict(l.split(b" ", 1) for l in lines)
+        av[b"6"] = b"ACK"
+        if av[b"4"] == b"bob":
+            av[b"17"] = b"x" * 300000
+        sys.stdout.buffer.write(b"".join(b"%s %s\n" % kv for kv in av.items()) + b"=0\n")
+        sys.stdout.buffer.flush()
+        lines = []
+    else:
+        lines.append(line.rstrip(b"\n"))
+"""
+
+
+class EchoBackend(PasswordCopiesCase):
+    """external, external-mt and remote, with a back-end that answers ACK with the attributes of the request."""
+
+    CONFIG = None
+    POLICY = """
+	user backend = mavis
+	pap backend = mavis
+	ruleset { rule { script { permit } } }
+"""
+
+    def external(self, module):
+        backend = self.scratch_file("backend.py", BACKEND)
+        answers = self.scratch_file("answers", "")
+        mode = "mt" if module == "external-mt" else "plain"
+        return f"""
+	mavis module = {module} {{
+		exec = "{sys.executable}" "{sys.executable}" "-u" "{backend}" "{mode}" "" "{answers}"
+	}}
+"""
+
+    def assert_login(self, module):
+        d = self.start_daemon(module + self.POLICY)
+        with d.connect() as c:
+            self.assertEqual(c.pap("bob", PASSWORD).status_name, "PASS")
+        self.assert_no_copies(d)
+
+    def test_external(self):
+        self.assert_login(self.external("external"))
+
+    def test_external_large_answer(self):
+        """The answer is larger than the buffer of 64 KB; the password is at its start.
+
+        The small answer to carol makes the buffer first, so the large answer cannot grow it in place at the top of the heap.
+        """
+        backend = self.scratch_file("large.py", LARGE_ANSWER_BACKEND)
+        d = self.start_daemon(f"""
+	mavis module = external {{
+		exec = "{sys.executable}" "{sys.executable}" "-u" "{backend}"
+	}}
+""" + self.POLICY)
+        with d.connect() as c:
+            self.assertEqual(c.pap("carol", WRONG_PASSWORD).status_name, "PASS")
+        with d.connect() as c:
+            self.assertEqual(c.pap("bob", PASSWORD).status_name, "PASS")
+        self.assert_no_copies(d)
+
+    @unittest.skipUnless(built("external-mt"), "configure builds external-mt only if it finds pthread")
+    def test_external_mt(self):
+        self.assert_login(self.external("external-mt"))
+
+    def test_remote(self):
+        self.assert_login(Peer(self).module())
+
+
+if __name__ == "__main__":
+    unittest.main()

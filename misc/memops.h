@@ -22,6 +22,13 @@ char *XXstrdup(const char *, char *, int);
 void *XXcalloc(size_t, size_t, char *, int);
 void *XXrealloc(void *, size_t, char *, int);
 
+// zero len bytes at p; volatile, so the compiler does not drop the stores before a free()
+static __inline__ void memwipe(void *p, size_t len)
+{
+    for (volatile unsigned char *v = p; len; len--)
+	*v++ = 0;
+}
+
 static __inline__ void Xfree(void *pa)
 {
     void **m = pa;
