@@ -395,12 +395,7 @@ static int verify_cisco_asa_md5(const char *username, const char *password, cons
 
 void cleanse_string(char *s)
 {
-#ifdef WITH_SSL
-    OPENSSL_cleanse(s, strlen(s));
-#else
-    for (volatile char *v = s; *v; v++)
-	*v = 0;
-#endif
+    memwipe(s, strlen(s));
 }
 
 /* A failed password is kept as a salted hash, for "retry with identical password". 0: digest is set. */
