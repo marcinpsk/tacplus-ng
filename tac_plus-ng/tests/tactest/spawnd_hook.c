@@ -25,10 +25,16 @@
  *       the pid and the new name
  *   fail-rename-cache: while it exists, renameat() to a cache file name fails with ENOSPC; the hook writes the pid and
  *       the new name to "rename-failed"
+ *   pause-unlink-cache: the next unlinkat() of a cache file name "xx/<32 hex digits>" waits as above; "paused" has
+ *       the pid and the name
  *   fail-unlink-probe: while it exists, unlinkat() of a name of 32 characters without "/" (the write probe of a
  *       cache module) fails with EPERM, as in a directory with the append-only attribute
  *   fail-entropy: while it exists, getentropy() fails with ENOSYS (no getrandom() in the kernel) and open() of
  *       /dev/urandom fails with ENOENT (no /dev, as in a chroot); the hook writes the pid to "entropy-failed"
+ *   go-on-lock-busy: the next lock request that fails because another process holds the lock creates "go"
+ * Without a file of the test, a lock request (F_SETLK, F_OFD_SETLK) that fails because another process holds the lock
+ * writes the pid to "lock-busy"; the next write lock of that process on the same byte writes the pid to
+ * "lock-after-busy".
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -363,7 +369,7 @@ int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpat
     return real(olddirfd, oldpath, newdirfd, newpath);
 }
 
-// the write probe of a cache module: "<32 hex digits>" in the cache directory
+// the write probe of a cache module: "<32 hex digits>" in the cache directory; a cache file "xx/<32 hex digits>"
 int unlinkat(int dirfd, const char *path, int flags)
 {
     static int (*real)(int, const char *, int);
@@ -372,6 +378,12 @@ int unlinkat(int dirfd, const char *path, int flags)
     if (strlen(path) == 32 && !strchr(path, '/') && armed("fail-unlink-probe", NULL, 0)) {
 	errno = EPERM;
 	return -1;
+    }
+    if (strlen(path) == 35 && path[2] == '/' && getenv("TACTEST_SPAWND_HOOK")) {
+	char text[64];
+	snprintf(text, sizeof(text), "%d %s\n", (int) getpid(), path);
+	if (take(getenv("TACTEST_SPAWND_HOOK"), "pause-unlink-cache"))
+	    hold_text(getenv("TACTEST_SPAWND_HOOK"), text);
     }
     return real(dirfd, path, flags);
 }
@@ -455,5 +467,70 @@ int __open_2(const char *path, int flags)
 int __open64_2(const char *path, int flags)
 {
     return open_2_hooked("__open64_2", path, flags);
+}
+#endif
+
+// field f of the lock argument; is64: a struct flock64 of fcntl64() (glibc, a daemon with -D_FILE_OFFSET_BITS=64)
+#ifdef __GLIBC__
+#define LOCK_FIELD(arg, is64, f) ((is64) ? ((struct flock64 *) (arg))->f : ((struct flock *) (arg))->f)
+#else
+#define LOCK_FIELD(arg, is64, f) ((void) (is64), ((struct flock *) (arg))->f)
+#endif
+
+static int fcntl_hooked(const char *name, int fd, int cmd, void *arg, int is64)
+{
+    int (*real)(int, int, ...) = (int (*)(int, int, ...)) dlsym(RTLD_NEXT, name);
+    if (!real) {
+	errno = ENOSYS;
+	return -1;
+    }
+    int result = real(fd, cmd, arg);
+    int e = errno;
+    int lock = cmd == F_SETLK;
+#ifdef F_SETLK64
+    lock |= cmd == F_SETLK64;
+#endif
+#ifdef F_OFD_SETLK
+    lock |= cmd == F_OFD_SETLK;
+#endif
+    // the byte of the last lock request that had to wait
+    static pid_t busy;
+    static off_t busy_start;
+    char pid[32];
+    snprintf(pid, sizeof(pid), "%d", (int) getpid());
+    if (result == -1 && lock && (e == EAGAIN || e == EACCES) && getenv("TACTEST_SPAWND_HOOK")) {
+	busy = getpid();
+	busy_start = LOCK_FIELD(arg, is64, l_start);
+	create(getenv("TACTEST_SPAWND_HOOK"), "lock-busy", pid, 1);
+	if (take(getenv("TACTEST_SPAWND_HOOK"), "go-on-lock-busy"))
+	    create(getenv("TACTEST_SPAWND_HOOK"), "go", "", 0);
+    } else if (!result && lock && busy == getpid() && LOCK_FIELD(arg, is64, l_type) == F_WRLCK
+	       && LOCK_FIELD(arg, is64, l_start) == busy_start && LOCK_FIELD(arg, is64, l_len) == 1) {
+	busy = 0;
+	create(getenv("TACTEST_SPAWND_HOOK"), "lock-after-busy", pid, 1);
+    }
+    errno = e;
+    return result;
+}
+
+// the third argument as glibc reads it: an int or a pointer, or none
+int fcntl(int fd, int cmd, ...)
+{
+    va_list ap;
+    va_start(ap, cmd);
+    void *arg = va_arg(ap, void *);
+    va_end(ap);
+    return fcntl_hooked("fcntl", fd, cmd, arg, 0);
+}
+
+#ifdef __GLIBC__
+// -D_FILE_OFFSET_BITS=64 makes fcntl() of the daemon a call of fcntl64()
+int fcntl64(int fd, int cmd, ...)
+{
+    va_list ap;
+    va_start(ap, cmd);
+    void *arg = va_arg(ap, void *);
+    va_end(ap);
+    return fcntl_hooked("fcntl64", fd, cmd, arg, 1);
 }
 #endif
