@@ -486,7 +486,8 @@ static void taint_set(mavis_ctx *mcx, char *taint)
 	    RB_search_and_delete(taint_failed, &key);
 	return;
     }
-    logerr("module %s: can't write %s/%s, no cache for its user in this process", MAVIS_name, mcx->hashdir, taint);
+    // taint_write() wrote the cause; errno can be of an earlier call (a short write sets none)
+    logmsg("module %s: can't write %s/%s, no cache for its user in this process", MAVIS_name, mcx->hashdir, taint);
     if (failed || taint_failed_full)
 	return;
     if (RB_count(taint_failed) < PENDING_MAX)
