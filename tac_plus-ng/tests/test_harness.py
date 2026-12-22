@@ -2406,7 +2406,11 @@ class CiBsdWatch(unittest.TestCase):
     def test_a_run_near_the_time_limit_gets_a_report_and_goes_on(self):
         """The time limit of run-tests stops the run; the report 60 s before does not change the result."""
         with tempfile.TemporaryDirectory() as tmp:
-            p, rc = self.watch(tmp, 'sleep 4; echo "=== 1 passed in 4s ==="; exit 0', TACTEST_TIMEOUT="62")
+            # the stub ends only after the report started, so a slow watch loop cannot miss the limit
+            run_tests = ('end=$(($(date +%s) + 40))\n'
+                         'while [ ! -s build/hang-report.log ]; do [ "$(date +%s)" -lt "$end" ] || exit 9; sleep 1; done\n'
+                         'echo "=== 1 passed in 4s ==="; exit 0')
+            p, rc = self.watch(tmp, run_tests, TACTEST_TIMEOUT="62")
             self.assertEqual(rc, "0")
             self.assertIn("ci-bsd: run-tests runs near its time limit", p.stdout)
             with open(os.path.join(tmp, "build", "hang-report.log")) as f:
@@ -2421,11 +2425,26 @@ class CiBsdWatch(unittest.TestCase):
     def test_the_time_limit_starts_after_the_build(self):
         """A build longer than the time limit of the tests gets no report."""
         with tempfile.TemporaryDirectory() as tmp:
-            run_tests = 'sleep 7; echo "run-tests: build and install took 7 s"; echo "=== 1 passed in 0.01s ==="; exit 0'
+            # each pass of the watch loop greps the log two times: the build ends 3 s after the start and
+            # 3 grep calls later, so at least one pass after the limit sees no build end
+            calls = os.path.join(tmp, "grep-calls")
+            open(calls, "w").close()
+            bin_dir = os.path.join(tmp, "bin")
+            os.mkdir(bin_dir)
+            with open(os.path.join(bin_dir, "grep"), "w") as f:
+                f.write("#!/bin/sh\necho >> '%s'\nexec '%s' \"$@\"\n" % (calls, shutil.which("grep")))
+            os.chmod(os.path.join(bin_dir, "grep"), 0o755)
+            run_tests = ('start=$(date +%%s)\n'
+                         'while [ $(($(date +%%s) - start)) -lt 3 ]; do sleep 1; done\n'
+                         'end=$((start + 40)) c=$(wc -l < "%s")\n'
+                         'while [ $(wc -l < "%s") -lt $((c + 3)) ]; do [ "$(date +%%s)" -lt "$end" ] || exit 9; sleep 1; done\n'
+                         'echo "run-tests: build and install took 3 s"; echo "=== 1 passed in 0.01s ==="; exit 0'
+                         % (calls, calls))
             stub_checkout(tmp, run_tests, ["ci-bsd"])
             env = {k: v for k, v in os.environ.items() if k != "TACTEST_PREFIX"}
             p = run_session(["sh", os.path.join(tmp, "tac_plus-ng", "tests", "ci-bsd"), "watch"], 60, cwd=tmp,
-                            env=dict(env, SUMMARY_WAIT="10", ABORT_WAIT="1", TACTEST_TIMEOUT="62"))
+                            env=dict(env, PATH=bin_dir + os.pathsep + env["PATH"], SUMMARY_WAIT="10", ABORT_WAIT="1",
+                                     TACTEST_TIMEOUT="62"))
             with open(os.path.join(tmp, "build", "tests-rc")) as f:
                 self.assertEqual(f.read().strip(), "0", p.stdout + p.stderr)
             self.assertNotIn("ci-bsd:", p.stdout)
