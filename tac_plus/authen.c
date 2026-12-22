@@ -804,6 +804,10 @@ static void do_chpass(tac_session *session)
     set_taglist(session);
 
     if (!session->flag_mavis_auth && ((!session->ctx->aaa_realm->mavis_login_prefetch && !session->user) || (session->user && pw_ix == PW_MAVIS))) {
+	if (session->user) {
+	    enum hint_enum access_hint = hint_default;
+	    cfg_get_access(session, &access_hint);	// a regex match error here withholds CHPW in mavis_lookup()
+	}
 	session->flag_mavis_auth = 1;
 	mavis_lookup(session, do_chpass, AV_V_TACTYPE_CHPW, PW_LOGIN);
 	return;

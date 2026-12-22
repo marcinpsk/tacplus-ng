@@ -808,6 +808,23 @@ class RegexMatchError(TacPlusTestCase):
                 self.assertEqual(r.statuses[-1], status, r)
         self.assertEqual([e["user"] for e in stub.requests(type="CHPW")], ["bob"])
 
+    def test_no_password_change_after_a_match_error_in_the_user_acl(self):
+        """The ACL of a static MAVIS user stops with an error: the CHPW request does not go to the backend."""
+        d = self.start_daemon("""
+	acl = long-port { port =~ /^(a+)+$$/ }
+	user = alice { login = mavis acl = not long-port }
+	user = bob { login = mavis acl = not long-port }
+""" + Stub.module(childs=(1, 1)) + MAVIS_BACKEND)
+        stub = Stub(d)
+        stub.set(users={user: {"password": "pw", "new_password": "new"} for user in ("alice", "bob")})
+        for user, port, status in (("alice", BACKTRACK, "FAIL"), ("bob", "tty0", "PASS")):
+            with self.subTest(port=port), d.connect() as c:
+                s = c.session()
+                r = s.dialog(s.start(user=user, action=2, authen_type=AUTHEN_TYPE_ASCII, port=port),
+                             {"GETDATA": ["pw"], "GETPASS": ["new", "new"]})
+                self.assertEqual(r.statuses[-1], status, r)
+        self.assertEqual([e["user"] for e in stub.requests(type="CHPW")], ["bob"])
+
 
 class LongBackendProfile(TacPlusTestCase):
     """A back-end profile longer than 2 * MAX_INPUT_LINE_LEN parses as a short one."""
