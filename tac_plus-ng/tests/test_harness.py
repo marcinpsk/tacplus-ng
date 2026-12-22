@@ -2341,13 +2341,20 @@ class RunTestsTimeLimit(unittest.TestCase):
             tests = stub_checkout(tmp, None, ["run-tests"])
             bin_dir = os.path.join(tmp, "bin")
             os.mkdir(bin_dir)
+            pid_file = os.path.join(tmp, "sleeper.pid")
             with open(os.path.join(bin_dir, "python3"), "w") as f:
-                f.write("#!/bin/sh\ntrap '' TERM\nexec sleep 120\n")
+                f.write("#!/bin/sh\necho $$ > '%s'\ntrap '' TERM\nexec sleep 120\n" % pid_file)
             os.chmod(os.path.join(bin_dir, "python3"), 0o755)
             env = dict(os.environ, PATH=bin_dir + os.pathsep + os.environ["PATH"], TACTEST_TIMEOUT="1",
                        TACTEST_PREFIX=daemon.prefix(), TACTEST_WORKDIR=os.path.join(tmp, "work"))
             start = time.monotonic()
-            p = run_session([os.path.join(tests, "run-tests")], 90, env=env)
+            try:
+                p = run_session([os.path.join(tests, "run-tests")], 90, env=env)
+            except subprocess.TimeoutExpired:
+                # timeout(1) puts itself and the sleeper in a new process group, out of reach of run_session()
+                with open(pid_file) as f:
+                    os.killpg(os.getpgid(int(f.read())), signal.SIGKILL)
+                raise
             self.assertLess(time.monotonic() - start, 60)
             # GNU timeout exits with the status of the killed command, FreeBSD timeout with 124
             self.assertIn(p.returncode, (124, 128 + signal.SIGKILL), p.stdout + p.stderr)
