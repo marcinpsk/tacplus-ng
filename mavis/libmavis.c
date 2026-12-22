@@ -765,7 +765,8 @@ static int private_check(char *module, char *dir, char *name, struct stat *st, i
 #endif
 
 // a descriptor of name below at after private_check(); O_DIRECTORY in flags for a directory, O_CREAT makes a missing one
-// (a file with mode 0600); without O_CREAT a missing name gives -1 without a message
+// (a file with mode 0600); without O_CREAT a missing name gives -1 without a message; -1 after the message of the check,
+// -2 after the message of an error
 static int private_openat(char *module, char *dir, int at, char *name, int flags)
 {
     struct stat st;
@@ -778,19 +779,26 @@ static int private_openat(char *module, char *dir, int at, char *name, int flags
 	int e = errno;
 	if (e == ENOENT && !(flags & O_CREAT))
 	    return -1;
-	// the message of the check, for example for a symbolic link
-	if (fstatat(at, name, &st, AT_SYMLINK_NOFOLLOW) || !private_check(module, dir, name, &st, directory)) {
-	    errno = e;
-	    logerr("module %s: can't use %s %s%s%s", module, directory ? "directory" : "file", dir ? dir : "", dir ? "/" : "", name);
-	}
-	return -1;
+	if (fstatat(at, name, &st, AT_SYMLINK_NOFOLLOW)) {
+	    // missing, also if the open failed for another cause (for example EMFILE)
+	    if (errno == ENOENT && !(flags & O_CREAT))
+		return -1;
+	} else if (private_check(module, dir, name, &st, directory))
+	    return -1;		// the message of the check, for example for a symbolic link
+	errno = e;
+	logerr("module %s: can't use %s %s%s%s", module, directory ? "directory" : "file", dir ? dir : "", dir ? "/" : "", name);
+	return -2;
     }
     if (fstat(fd, &st)) {
 	logerr("module %s: can't use %s %s%s%s", module, directory ? "directory" : "file", dir ? dir : "", dir ? "/" : "", name);
-    } else if (!private_check(module, dir, name, &st, directory))
-	return fd;
-    close(fd);
-    return -1;
+	close(fd);
+	return -2;
+    }
+    if (private_check(module, dir, name, &st, directory)) {
+	close(fd);
+	return -1;
+    }
+    return fd;
 }
 
 int mavis_private_dir(char *module, char *path)
@@ -812,9 +820,10 @@ int mavis_private_subdir(char *module, char *dir, int at, char *path, int create
     struct stat st;
     if (fstatat(at, name, &st, AT_SYMLINK_NOFOLLOW)
 	&& (errno != ENOENT || !create || (mkdirat(at, name, 0700) && errno != EEXIST) || fstatat(at, name, &st, AT_SYMLINK_NOFOLLOW))) {
-	if (errno != ENOENT || create)
-	    logerr("module %s: can't use directory %s/%s", module, dir, name);
-	return -1;
+	if (errno == ENOENT && !create)
+	    return -1;
+	logerr("module %s: can't use directory %s/%s", module, dir, name);
+	return -2;
     }
     return private_check(module, dir, name, &st, 1);
 }
@@ -822,7 +831,8 @@ int mavis_private_subdir(char *module, char *dir, int at, char *path, int create
 int mavis_private_file(char *module, char *dir, int at, char *path)
 {
     // no other user can change the checked subdirectory: at is private
-    return mavis_private_subdir(module, dir, at, path, 0) ? -1 : private_openat(module, dir, at, path, O_RDONLY);
+    int res = mavis_private_subdir(module, dir, at, path, 0);
+    return res ? res : private_openat(module, dir, at, path, O_RDONLY);
 }
 
 // "<path>-<32 random hex digits>" (an empty path: without "<path>-") below at, made with O_EXCL: no other process has the name
