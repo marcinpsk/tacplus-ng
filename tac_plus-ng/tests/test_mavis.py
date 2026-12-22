@@ -6799,6 +6799,9 @@ class CacheFileNameFields(DaemonTestCase):
         self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["priv-lvl=15"]))
         with d.connect() as c:
             self.assertEqual(c.author("alice 10.1.2.3", ["service=shell", "cmd="], rem_addr="async").status_name, "FAIL")
+        with d.connect() as c:
+            r = c.author("alice", ["service=shell", "cmd="], rem_addr="10.1.2.3")
+        self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["priv-lvl=15"]), "the file of alice")
         self.assertEqual([(e["user"], e["result"]) for e in stub.requests()],
                          [("alice", "ACK"), ("alice 10.1.2.3", "NOTFOUND")])
 
@@ -6815,6 +6818,8 @@ class CacheFileNameFields(DaemonTestCase):
             self.assertEqual(c.pap("alice", "wrong", rem_addr="10.1.2.3").status_name, "FAIL")
         with d.connect() as c:
             self.assertEqual(c.pap("alice 10.1.2.3", "pw", rem_addr="async").status_name, "PASS")
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "pw", rem_addr="10.1.2.3").status_name, "FAIL", "the file of alice")
         self.assertEqual([(e["user"], e["result"]) for e in stub.requests()],
                          [("alice", "NAK"), ("alice 10.1.2.3", "ACK")])
 
