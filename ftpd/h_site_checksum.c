@@ -98,7 +98,7 @@ void checksum_free(struct context *ctx __attribute__((unused)))
 #endif
 }
 
-static void getchecksum(struct context *ctx)
+void getchecksum(struct context *ctx)
 {
     size_t len;
     struct md_method *m = ctx->md_hash ? ctx->md_method_hash : ctx->md_method_checksum;
