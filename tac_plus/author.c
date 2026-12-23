@@ -311,7 +311,8 @@ static int refuse_line_break(tac_session * session)
 	if (strpbrk(data->in_args[i], "\n\r")) {
 	    report(session, LOG_ERR, ~0, "Illegal arg from NAS: argument %d has a line feed or carriage return", i + 1);
 	    data->status = TAC_PLUS_AUTHOR_STATUS_FAIL;
-	    if (get_nas_svc(data, &cmd, &protocol, &svcname) == S_cmd)
+	    // service=cmd gives S_cmd without a command name
+	    if (get_nas_svc(data, &cmd, &protocol, &svcname) == S_cmd && cmd)
 		log_author_cmd(session, cmd, cmd_args(session));
 	    return -1;
 	}

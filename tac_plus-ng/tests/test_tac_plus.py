@@ -1613,6 +1613,11 @@ class CommandWithLineFeed(TacPlusTestCase):
                 log = self.daemon.wait_log("authorization", "running-config\\012version", offset=offset)
                 self.assertRegex(log, r"\t%s\t.*\tdeny\tshow\trunning-config\\012version\n" % user)
 
+    def test_service_cmd_with_a_line_feed(self):
+        """service=cmd has no command name, so the refusal writes no log record."""
+        self.assertEqual(self.connect().author("alice", ["service=cmd", "x=1\ny=2"]).status_name, "FAIL")
+        self.assertEqual(self.author("cmd=show", "cmd-arg=version"), "PASS_ADD")
+
     def test_line_feed_after_a_nul_is_not_part_of_the_value(self):
         """The command arguments are C strings, so the rules do not see this LF."""
         self.assertEqual(self.author("cmd=show", "cmd-arg=version\x00\nreload"), "PASS_ADD")
