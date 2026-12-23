@@ -16,12 +16,15 @@ void h_abor(struct context *ctx, char *arg __attribute__((unused)))
 {
     DebugIn(DEBUG_COMMAND);
 
-    // a pending listing has no data connection yet with PORT
+    // the final replies of the ended commands come before the reply to ABOR; STAT first: its reply is multiline
     int listing = list_end(ctx);
-    if (listing == 2)
+    if (listing & LIST_END_STAT)
 	reply(ctx, ctx->stat_reply);
+    if (file_work_end(ctx))
+	reply(ctx, MSG_451_Command_ended);
 
-    if (ctx->dfn > -1 || listing == 1) {
+    // a pending listing has no data connection yet with PORT
+    if (ctx->dfn > -1 || (listing & LIST_END_DATA)) {
 	ftp_log(ctx, LOG_TRANSFER, "X");
 	if (ctx->transfer_in_progress)
 	    reply(ctx, MSG_426_Transfer_aborted);

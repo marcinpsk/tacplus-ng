@@ -74,6 +74,7 @@ static void md_md5_init(struct context *ctx)
 static void md_evp_init(struct context *ctx)
 {
     struct md_method *m = ctx->md_hash ? ctx->md_method_hash : ctx->md_method_checksum;
+    checksum_free(ctx);
 #if OPENSSL_VERSION_NUMBER < 0x10100000
     ctx->mdctx = EVP_MD_CTX_create();
 #else
@@ -107,8 +108,7 @@ void getchecksum(struct context *ctx)
 
     sigbus_cur = ctx->cfn;
 
-    // a closed file: chunk_get() would read nothing and this callback would never end
-    if (ctx->ffn < 0 || chunk_get(ctx, &ctx->io_offset)) {
+    if (chunk_get(ctx, &ctx->io_offset)) {
 	reply(ctx, MSG_451_Internal_error);
 	goto bye;
     }
