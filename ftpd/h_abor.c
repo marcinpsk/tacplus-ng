@@ -16,7 +16,12 @@ void h_abor(struct context *ctx, char *arg __attribute__((unused)))
 {
     DebugIn(DEBUG_COMMAND);
 
-    if (ctx->dfn > -1) {
+    // a pending listing has no data connection yet with PORT
+    int listing = list_end(ctx);
+    if (listing == 2)
+	reply(ctx, ctx->stat_reply);
+
+    if (ctx->dfn > -1 || listing == 1) {
 	ftp_log(ctx, LOG_TRANSFER, "X");
 	if (ctx->transfer_in_progress)
 	    reply(ctx, MSG_426_Transfer_aborted);
