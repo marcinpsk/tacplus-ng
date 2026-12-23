@@ -1046,6 +1046,12 @@ cache expire FTP = 0</screen>
         more flexibility for free.</para>
         <para>PAMs that perform queries other than the standard
         username/password aren't supported.</para>
+        <para>The <literal>GIDS</literal> attribute gets the group ids of
+        the user. When they do not fit into 1024 bytes (2048 bytes for
+        <literal>pammavis</literal>, 4096 bytes for
+        <literal>pammavis-mt</literal>), the answer is
+        <literal>NAK</literal> (a failure, not a back-end error) with the
+        comment <literal>group list incomplete</literal>.</para>
         <para>Please take care not to use PAM modules with login delays
         enabled. E.g., for the <literal>pam_unix</literal> module, configure
         your PAM subsystem to use the <literal>nodelay</literal> (or whatever
@@ -1367,6 +1373,10 @@ mavis module = external {
         does not fit into the read buffer (16383 bytes for the password file,
         8191 bytes for the others) is logged and skipped. A line with a NUL
         byte is also skipped. The lines after it are read.</para>
+        <para>The <literal>GIDS</literal> attribute gets the group ids of
+        the user. When they do not fit into 1024 bytes, the module answers
+        <literal>NAK</literal> (a failure, not a back-end error) with the
+        comment <literal>group list incomplete</literal>.</para>
         <section>
           <title>Configuration directives</title>
           <para/>
