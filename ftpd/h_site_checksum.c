@@ -28,7 +28,7 @@ static void md_md5_update(struct context *ctx, u_char * s, size_t len)
 #ifdef WITH_SSL
 static void md_evp_update(struct context *ctx, u_char * s, size_t len)
 {
-    EVP_DigestUpdate(ctx->checksum.mdctx, s, len);
+    EVP_DigestUpdate(ctx->mdctx, s, len);
 }
 #endif
 
@@ -54,7 +54,7 @@ static char *md_evp_final(struct context *ctx)
     static char d[2 * EVP_MAX_MD_SIZE + 1];
     u_int md_len;
     u_char md[EVP_MAX_MD_SIZE];
-    EVP_DigestFinal(ctx->checksum.mdctx, md, &md_len);
+    EVP_DigestFinal(ctx->mdctx, md, &md_len);
     tohex((u_char *) md, md_len, d);
     return d;
 }
@@ -75,14 +75,28 @@ static void md_evp_init(struct context *ctx)
 {
     struct md_method *m = ctx->md_hash ? ctx->md_method_hash : ctx->md_method_checksum;
 #if OPENSSL_VERSION_NUMBER < 0x10100000
-    ctx->checksum.mdctx = EVP_MD_CTX_create();
+    ctx->mdctx = EVP_MD_CTX_create();
 #else
-    ctx->checksum.mdctx = EVP_MD_CTX_new();
+    ctx->mdctx = EVP_MD_CTX_new();
 #endif
-    EVP_MD_CTX_init(ctx->checksum.mdctx);
-    EVP_DigestInit_ex(ctx->checksum.mdctx, m->md, NULL);
+    EVP_MD_CTX_init(ctx->mdctx);
+    EVP_DigestInit_ex(ctx->mdctx, m->md, NULL);
 }
 #endif
+
+void checksum_free(struct context *ctx __attribute__((unused)))
+{
+#ifdef WITH_SSL
+    if (ctx->mdctx) {
+#if OPENSSL_VERSION_NUMBER < 0x10100000
+	EVP_MD_CTX_destroy(ctx->mdctx);
+#else
+	EVP_MD_CTX_free(ctx->mdctx);
+#endif
+	ctx->mdctx = NULL;
+    }
+#endif
+}
 
 static void getchecksum(struct context *ctx)
 {
@@ -123,13 +137,7 @@ static void getchecksum(struct context *ctx)
 	ctx->offset = 0;
 	cleanup_file(ctx, ctx->ffn);
 	ctx->dbufi = buffer_free_all(ctx->dbufi);
-#ifdef WITH_SSL
-#if OPENSSL_VERSION_NUMBER < 0x10100000
-	EVP_MD_CTX_destroy(ctx->checksum.mdctx);
-#else
-	EVP_MD_CTX_free(ctx->checksum.mdctx);
-#endif
-#endif
+	checksum_free(ctx);
     }
 
     DebugOut(DEBUG_BUFFER);

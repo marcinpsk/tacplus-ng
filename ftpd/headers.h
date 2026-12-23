@@ -401,6 +401,7 @@ enum list_mode {
 void list(struct context *, char *, enum list_mode);
 void list_stat(struct context *, char *);
 void list_mlst(struct context *, char *);
+void checksum_free(struct context *);
 
 #define CONV_NONE	0
 #define CONV_MD5	1
@@ -673,10 +674,10 @@ struct context {
     union {
 	u_int crc32;
 	myMD5_CTX md5context;
-#ifdef WITH_SSL
-	EVP_MD_CTX *mdctx;
-#endif
     } checksum;
+#ifdef WITH_SSL
+    EVP_MD_CTX *mdctx;		/* NULL unless an EVP checksum method runs */
+#endif
     set64 requests;
     set64 requests_dunno;
     set64 requests_site;
