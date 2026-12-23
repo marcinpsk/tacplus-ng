@@ -136,9 +136,9 @@ static void getchecksum(struct context *ctx)
       bye:
 	io_sched_pop(ctx->io, ctx);
 	ctx->offset = 0;
-	cleanup_file(ctx, ctx->ffn);
 	ctx->dbufi = buffer_free_all(ctx->dbufi);
 	checksum_free(ctx);
+	cleanup_file(ctx, ctx->ffn);	// last: it can free ctx
     }
 
     DebugOut(DEBUG_BUFFER);

@@ -148,6 +148,10 @@ void cleanup_control(struct context *ctx, int cur __attribute__((unused)))
 	if (ctx->ffn < 0 && ctx->dbuf)
 	    cleanup_data(ctx, ctx->dfn);
 
+	// HASH, SITE CHECKSUM or ASCII SIZE: no transfer whose end closes the file
+	if (!ctx->transfer_in_progress && ctx->ffn > -1)
+	    cleanup_file(ctx, ctx->ffn);	// it ends only the file work: the idle and data timers stay
+
 #ifdef WITH_SSL
 	if (ctx->ssl_c) {
 	    io_clr_i(ctx->io, ctx->cfn);
@@ -370,6 +374,7 @@ static void cleanup_context(struct context *ctx, int cur __attribute__((unused))
     buffer_free_all(ctx->cbufo);
     buffer_free_all(ctx->dbuf);
     buffer_free_all(ctx->dbufi);
+    checksum_free(ctx);
     free(ctx);
 
     set_proctitle(die_when_idle ? ACCEPT_NEVER : ACCEPT_YES);
@@ -382,7 +387,6 @@ void cleanup(struct context *ctx, int cur __attribute__((unused)))
     struct io_context *io = ctx->io;
     int cfn = ctx->cfn;
     int dfn = ctx->dfn;
-    int ffn = ctx->ffn;
 
     Debug((DEBUG_PROC, "+ %s(%d)\n", __func__, cur));
 
@@ -393,8 +397,6 @@ void cleanup(struct context *ctx, int cur __attribute__((unused)))
 
     if (dfn > -1 && io_get_ctx(io, dfn))
 	cleanup_data(ctx, dfn);
-    if (ffn > -1 && io_get_ctx(io, ffn))
-	cleanup_file(ctx, ffn);
     if (cfn > -1 && io_get_ctx(io, cfn))
 	cleanup_control(ctx, cfn);
 
