@@ -5714,6 +5714,22 @@ class PasswordChange(DaemonTestCase):
                     self.assertEqual(r.status_name, "FAIL", r)
                     self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("AUTH", "NAK")])
 
+    def test_queries_after_a_malformed_error_answer(self):
+        """An ERROR answer with malformed data stays a backend error: the session sends more queries.
+
+        A NAK answer with the same list stops the queries of the session.
+        """
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis chalresp")
+        user = {"password": "pw", "challenge": "otp 1", "non_ack": {"member": '"ops",'}}
+        for result, status, requests in (("ERROR", "PASS", [("CHAL", "ERROR"), ("AUTH", "ACK")]), ("NAK", "FAIL", [("CHAL", "NAK")])):
+            with self.subTest(result=result):
+                d = self.start_daemon(Stub.module(childs=(1, 1)) + backend + PERMIT)
+                stub = Stub(d)
+                stub.set(users={"alice": user}, result={"alice:CHAL": result})
+                r = d.connect().ascii_login("alice", "pw")
+                self.assertEqual(r.status_name, status, r)
+                self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], requests)
+
 
 class MustChangeNotCached(DaemonTestCase):
     """An INFO answer that tells that the password must change does not go into the MAVIS cache.
