@@ -449,6 +449,10 @@ class RadiusTests(FailedLogin):
                 with self.start_client(r.port).connect() as c:
                     reply = c.ascii_login("alice", "alicepw")
                     self.assertEqual((reply.status_name, reply.server_msg), ("PASS", ""), reply)
+                # radcli ends each message with a LF; the answer carries each LF as a CR
+                p = exchange(self.BACKEND, self.radcli_conf(r.port), b"0 TACPLUS\n4 alice\n8 alicepw\n49 AUTH\n")
+                comments = [line for line in p.stdout.split(b"\n") if line.startswith(b"17 ")]
+                self.assertEqual(comments, [b"17 " + b"".join(m.replace(b"\n", b"\r") + b"\r" for m in messages)], p)
 
     def test_unknown_user(self):
         _, a = self.start_pair()
