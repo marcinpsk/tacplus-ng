@@ -825,6 +825,27 @@ class RegexMatchError(TacPlusTestCase):
                 self.assertEqual(r.statuses[-1], status, r)
         self.assertEqual([e["user"] for e in stub.requests(type="CHPW")], ["bob"])
 
+    def test_context_only_after_a_password_change(self):
+        """The access checks before CHPW set no script context: only a successful change sets it."""
+        d = self.start_daemon("""
+	acl script = mark { context = changed permit }
+	user = alice {
+		login = mavis
+		acl = mark
+		service = shell { script = { if (context == changed) permit deny } }
+	}
+	host = single { address = 127.0.0.1/32 single-connection = yes }
+""" + Stub.module(childs=(1, 1)) + MAVIS_BACKEND)
+        Stub(d).set(users={"alice": {"password": "pw", "new_password": "new"}})
+        with d.connect() as c:
+            for old, status, author in (("bad", "FAIL", "FAIL"), ("pw", "PASS", "PASS_ADD")):
+                with self.subTest(old=old):
+                    s = c.session()
+                    r = s.dialog(s.start(user="alice", action=2, authen_type=AUTHEN_TYPE_ASCII, port="tty0"),
+                                 {"GETDATA": [old], "GETPASS": ["new", "new"]})
+                    self.assertEqual(r.statuses[-1], status, r)
+                    self.assertEqual(c.author("alice", ["service=shell", "cmd=show"], port="tty0").status_name, author)
+
 
 class LongBackendProfile(TacPlusTestCase):
     """A back-end profile longer than 2 * MAX_INPUT_LINE_LEN parses as a short one."""

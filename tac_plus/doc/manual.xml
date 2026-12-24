@@ -3400,8 +3400,10 @@ aaa authentication login default group tacacs+ local</screen>
           a script <literal>message</literal> from before the error.
           tac_plus does the access checks of a user that it knows before the
           request (a static user, or a user from <literal>prefetch</literal>)
-          before the password change. After a match error in these checks or
-          before them, tac_plus sends no password change to MAVIS. For a user
+          before the password change. A script in these checks sets no
+          <literal>context</literal>: only the checks after a successful
+          change set it. After a match error in these checks or before them,
+          tac_plus sends no password change to MAVIS. For a user
           that comes from the MAVIS reply to the password change, the access
           checks come after the change. tac_plus logs the error.</para>
           <para>The following configuration example permits user Fred to run

@@ -5420,7 +5420,8 @@ static enum token tac_script_eval_r(tac_session * session, char *cmd, struct mav
     case S_deny:
 	return m->code;
     case S_context:
-	tac_script_set_exec_context(session, session->username, session->nas_port, m->b.v);
+	if (!session->access_precheck)
+	    tac_script_set_exec_context(session, session->username, session->nas_port, m->b.v);
 	break;
     case S_message:
 	if (format)
