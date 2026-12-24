@@ -3395,9 +3395,10 @@ aaa authentication login default group tacacs+ local</screen>
           byte that is not part of a UTF-8 character. After a match error, a
           script denies, and no more statement of a script runs for the
           request (for example, no <literal>context</literal> is set). The
-          FAIL reply has no message or banner of a successful request. A
-          denied command gets the <literal>message deny</literal> text, not
-          a script <literal>message</literal> from before the error.
+          FAIL reply has no message or banner of a successful request, and
+          no message from MAVIS. A denied command gets the
+          <literal>message deny</literal> text, not a script
+          <literal>message</literal> from before the error.
           tac_plus does the access checks of a user that it knows before the
           request (a static user, or a user from <literal>prefetch</literal>)
           before the password change. A script in these checks sets no
