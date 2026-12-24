@@ -12,6 +12,7 @@
 #include <sys/types.h>
 #include <grp.h>
 #include <errno.h>
+#include <ctype.h>
 #include <stdio.h>
 #include <unistd.h>
 #ifdef HAVE_SECURITY_PAM_APPL_H
@@ -19,7 +20,7 @@
 #else
 #include <pam/pam_appl.h>
 #endif
-#include "groups.h"
+#include "syscred.h"
 #include "misc/version.h"
 
 static char *service = "mavis";
@@ -70,7 +71,14 @@ static int pam_conv(int num_msg, PAM_CONV_ARG2_TYPE ** msg, struct pam_response 
     return PAM_SUCCESS;
 }
 
-static int check_auth(char *user, char *pass, int chpass, const char **pamerr)
+static char *pam_user_copy(pam_handle_t *ph)
+{
+    const void *item = NULL;
+    return pam_get_item(ph, PAM_USER, (void *) &item) == PAM_SUCCESS && item ? Xstrdup((char *) item) : NULL;
+}
+
+// pam_user: copies of PAM_USER after each step (a PAM module can change it)
+static int check_auth(char *user, char *pass, int chpass, const char **pamerr, struct syscred_pam *pam_user)
 {
     struct pam_conv pc = { 0 };
     struct appdata ad;
@@ -78,20 +86,27 @@ static int check_auth(char *user, char *pass, int chpass, const char **pamerr)
     int res;
 
     ad.user = user, ad.pass = pass;
+    *pamerr = NULL;		// no text of an earlier call
+    syscred_pam_free(pam_user);
 
     pc.conv = &pam_conv;
     pc.appdata_ptr = &ad;
 
     res = pam_start(service, user, &pc, &ph);
 
-    if (res != PAM_SUCCESS)
+    if (res != PAM_SUCCESS) {
+	*pamerr = "pam_start() failed";
 	return res;
+    }
 
     res = chpass ? pam_chauthtok(ph, PAM_SILENT) : pam_authenticate(ph, PAM_SILENT);
+    pam_user->name[pam_user->steps++] = pam_user_copy(ph);
 
     /* check whether user account is to be considered healthy */
-    if (res == PAM_SUCCESS)
+    if (res == PAM_SUCCESS) {
 	res = pam_acct_mgmt(ph, PAM_SILENT);
+	pam_user->name[pam_user->steps++] = pam_user_copy(ph);
+    }
 
     *pamerr = pam_strerror(ph, res);
 
@@ -100,26 +115,94 @@ static int check_auth(char *user, char *pass, int chpass, const char **pamerr)
     return res;
 }
 
-// 0: printed; -1: no passwd entry; 1: the group list is not complete, printed the FAIL result; gids: NULL or read before
-static int print_credentials(char *user, const char *gids)
+// the size of GIDS with the NUL; the manual names it
+#define GIDS_LEN 2048
+
+// A request with a password. c is the passwd entry from before PAM.
+static int check_password(av_ctx *ac, struct syscred *c, char *user, int auth, int chpw)
 {
-    struct passwd *pw = getpwnam(user);
-    if (pw) {
-	char buf[2048];
-	if (!gids && !(gids = groups_getlist(pw->pw_name, pw->pw_gid, buf, sizeof(buf)))) {
-	    printf("%d %s\n%d %s\n", AV_A_COMMENT, GROUPS_INCOMPLETE, AV_A_RESULT, AV_V_RESULT_FAIL);
-	    return 1;
-	}
-	printf("%d %lu\n", AV_A_UID, (u_long) pw->pw_uid);
-	printf("%d %lu\n", AV_A_GID, (u_long) pw->pw_gid);
-	printf("%d %s\n", AV_A_GIDS, gids);
-	if (pw->pw_dir)
-	    printf("%d %s\n", AV_A_HOME, pw->pw_dir);
-	if (pw->pw_shell)
-	    printf("%d %s\n", AV_A_SHELL, pw->pw_shell);
-	return 0;
+    const char *pamerr = NULL;
+    struct syscred_pam pam_user = { 0 };
+    char *pass = av_get(ac, AV_A_PASSWORD);
+    char *cap = av_get(ac, AV_A_CALLER_CAP);
+    int res = check_auth(user, pass, 0, &pamerr, &pam_user);
+    int mustchange = res == PAM_AUTHTOK_EXPIRED && auth && cap && strstr(cap, ":chpw:");
+
+    if (res == PAM_USER_UNKNOWN) {
+	syscred_pam_free(&pam_user);
+	return MAVIS_DOWN;
     }
-    return -1;
+    if (res == PAM_SUCCESS || mustchange || (res == PAM_AUTHTOK_EXPIRED && chpw)) {
+	// the entry of the user that PAM accepted, and its groups, before a password change
+	enum syscred_status status = syscred_recheck(user, c);
+	if (status == SYSCRED_OK)
+	    status = syscred_pam_user(&pam_user, user, c);
+	if (status == SYSCRED_OK)
+	    status = syscred_groups(c, GIDS_LEN);
+	syscred_pam_free(&pam_user);
+	if (status != SYSCRED_OK)
+	    return syscred_refuse(ac, c, status);
+	if (chpw) {
+	    pass = av_get(ac, AV_A_PASSWORD_NEW);
+	    res = check_auth(user, pass, 1, &pamerr, &pam_user);
+	    if (res == PAM_SUCCESS && (status = syscred_pam_user(&pam_user, user, c)) != SYSCRED_OK) {
+		syscred_pam_free(&pam_user);
+		return syscred_refuse(ac, c, status);
+	    }
+	}
+    }
+    syscred_pam_free(&pam_user);
+
+    if (res == PAM_SUCCESS || mustchange) {
+	syscred_accept(ac, c);
+	av_set(ac, AV_A_DBPASSWORD, pass);
+	if (res != PAM_SUCCESS)
+	    av_set(ac, AV_A_PASSWORD_MUSTCHANGE, "1");
+	else	// PAM checks each password: the daemon must not keep a hash of it
+	    av_set(ac, AV_A_PASSWORD_ONESHOT, "1");
+	av_set(ac, AV_A_RESULT, AV_V_RESULT_OK);
+    } else {
+	syscred_unset(ac);
+	if (pamerr)
+	    av_set(ac, AV_A_COMMENT, (char *) pamerr);
+	av_set(ac, AV_A_RESULT, AV_V_RESULT_FAIL);
+    }
+    return MAVIS_FINAL;
+}
+
+// Changes ac into the answer, returns the result.
+static int answer(av_ctx *ac)
+{
+    char *user = av_get(ac, AV_A_USER);
+    char *pass = av_get(ac, AV_A_PASSWORD);
+    char *tactype = av_get(ac, AV_A_TACTYPE);
+    int auth = tactype && !strcmp(tactype, AV_V_TACTYPE_AUTH);
+    int info = tactype && !strcmp(tactype, AV_V_TACTYPE_INFO);
+    int chpw = tactype && !strcmp(tactype, AV_V_TACTYPE_CHPW);
+    struct syscred c;
+    enum syscred_status status;
+    int result = MAVIS_FINAL;
+
+    if (tactype && !auth && !info && !chpw)	// this program checks only AUTH and CHPW and answers INFO: the next module, if any, decides
+	return MAVIS_DOWN;
+    if (!user)
+	return MAVIS_DOWN;
+    if ((status = syscred_passwd(user, &c)) != SYSCRED_OK)	// no entry: as in pammavis-mt, the next module decides
+	result = syscred_refuse(ac, &c, status);
+    else if ((auth && !pass) || (chpw && (!pass || !av_get(ac, AV_A_PASSWORD_NEW)))) {
+	syscred_unset(ac);
+	av_set(ac, AV_A_RESULT, AV_V_RESULT_FAIL);
+    } else if (pass && !info)	// INFO has no PAM step, as in pammavis-mt
+	result = check_password(ac, &c, user, auth, chpw);
+    else if ((status = syscred_groups(&c, GIDS_LEN)) != SYSCRED_OK)
+	result = syscred_refuse(ac, &c, status);
+    else {
+	syscred_accept(ac, &c);
+	if (info)
+	    av_set(ac, AV_A_RESULT, AV_V_RESULT_OK);
+    }
+    syscred_free(&c);
+    return result;
 }
 
 int main(int argc, char **argv)
@@ -128,12 +211,7 @@ int main(int argc, char **argv)
     extern int optind;
     int c;
 
-    char buf[4096], *user = NULL, *pass = NULL, *pass_new = NULL;
-    int tact_auth = 0;
-    int tact_info = 0;
-    int tact_chpw = 0;
-    int tact_other = 0;
-    int caller_cap_chpw = 0;
+    char buf[256];
 
     while ((c = getopt(argc, argv, "s:")) != EOF)
 	switch (c) {
@@ -158,121 +236,31 @@ int main(int argc, char **argv)
     if (geteuid())
 	fprintf(stderr, "Not running as root, PAM may or may not work as expected.\n");
 
-    while (fgets(buf, sizeof(buf), stdin)) {
-	int mavis_attr;
-	char mavis_val[4096];
-	if (2 == sscanf(buf, "%d%[^\n]\n", &mavis_attr, mavis_val) && *mavis_val) {
-	    printf("%s", buf);
-	    switch (mavis_attr) {
-	    case AV_A_USER:
-		user = strdup(mavis_val + 1);
-		break;
-	    case AV_A_PASSWORD:
-		pass = strdup(mavis_val + 1);
-		break;
-	    case AV_A_PASSWORD_NEW:
-		pass_new = strdup(mavis_val + 1);
-		break;
-	    case AV_A_TACTYPE:
-		tact_auth = !strcmp(mavis_val + 1, AV_V_TACTYPE_AUTH);
-		tact_info = !strcmp(mavis_val + 1, AV_V_TACTYPE_INFO);
-		tact_chpw = !strcmp(mavis_val + 1, AV_V_TACTYPE_CHPW);
-		tact_other = !tact_auth && !tact_info && !tact_chpw;
-		break;
-	    case AV_A_CALLER_CAP:
-		caller_cap_chpw = strstr(mavis_val + 1, ":chpw:") ? 1 : 0;
-		break;
-	    default:;
-	    }
-	} else if (!strcmp(buf, "=\n")) {
-	    *buf = 0;
-
-	    if (tact_other)	// this program checks only AUTH and CHPW and answers INFO: the next module, if any, decides
-		printf("=%d\n", MAVIS_DOWN);	// the echo above keeps the result
-	    else if (!user || !getpwnam(user))	// as in pammavis-mt: the next module decides
-		printf("=%d\n", MAVIS_DOWN);
-	    else if ((tact_auth && !pass) || (tact_chpw && (!pass || !pass_new)))	// a password is missing, as in pammavis-mt
-		printf("%d %s\n=%d\n", AV_A_RESULT, AV_V_RESULT_FAIL, MAVIS_FINAL);
-	    else if (pass) {
-		const char *pamerr = NULL, *gids = NULL;
-		char gids_buf[2048];
-		int res = check_auth(user, pass, 0, &pamerr);
-		struct passwd *pw;
-		// the group list before the password change, so that a FAIL leaves the password as it is
-		if ((res == PAM_SUCCESS || res == PAM_AUTHTOK_EXPIRED) && tact_chpw && pass_new && (pw = getpwnam(user))
-		    && !(gids = groups_getlist(pw->pw_name, pw->pw_gid, gids_buf, sizeof(gids_buf)))) {
-		    pamerr = GROUPS_INCOMPLETE;
-		    res = PAM_AUTH_ERR;
-		}
-		if ((res == PAM_SUCCESS || res == PAM_AUTHTOK_EXPIRED) && tact_chpw && pass_new) {
-		    free(pass);
-		    pass = pass_new;
-		    pass_new = NULL;
-		    res = check_auth(user, pass, 1, &pamerr);
-		}
-
-		switch (res) {
-		case PAM_SUCCESS:
-		    switch (print_credentials(user, gids)) {
-		    case -1:	// not found by getpwnam()
-			printf("=%d\n", MAVIS_DOWN);
-			break;
-		    case 0:	// PAM checks each password: the daemon must not keep a hash of it
-			printf("%d %s\n%d %s\n%d 1\n=%d\n", AV_A_RESULT, AV_V_RESULT_OK, AV_A_DBPASSWORD, pass,
-			       AV_A_PASSWORD_ONESHOT, MAVIS_FINAL);
-			break;
-		    default:
-			printf("=%d\n", MAVIS_FINAL);
-		    }
-		    break;
-		case PAM_USER_UNKNOWN:
-		    printf("=%d\n", MAVIS_DOWN);
-		    break;
-		case PAM_AUTHTOK_EXPIRED:
-		    if (caller_cap_chpw) {
-			printf("%d %s\n%d %s\n%d 1\n=%d\n", AV_A_RESULT, AV_V_RESULT_OK, AV_A_DBPASSWORD, pass, AV_A_PASSWORD_MUSTCHANGE, MAVIS_FINAL);
-			break;
-		    }
-		default:
-		    if (pamerr)
-			printf("%d %s\n", AV_A_COMMENT, pamerr);
-		    printf("%d %s\n=%d\n", AV_A_RESULT, AV_V_RESULT_FAIL, MAVIS_FINAL);
-		    break;
-		}
-	    } else {
-		int r = print_credentials(user, NULL);
-		if (r < 0)
-		    printf("=%d\n", MAVIS_DOWN);
-		else {
-		    if (tact_info && !r)
-			printf("%d %s\n", AV_A_RESULT, AV_V_RESULT_OK);
-
-		    printf("=%d\n", MAVIS_FINAL);
-		}
-	    }
-
+    av_ctx *ac = av_new(NULL, NULL);
+    char *line = NULL;
+    size_t size = 0;
+    ssize_t len;
+    while ((len = getline(&line, &size, stdin)) > 0) {
+	if (!strcmp(line, "=\n")) {
+	    // the answer replaces the request: it has the pairs of the request that the answer keeps
+	    int result = answer(ac);
+	    size_t n = av_array_to_char_len(ac);
+	    char *out = Xcalloc(1, n);
+	    int l = av_array_to_char(ac, out, n, NULL);
+	    printf("%s=%d\n", l > 0 ? out : "", result);
 	    fflush(stdout);
-
-	    if (user) {
-		free(user);
-		user = NULL;
-	    }
-	    if (pass) {
-		free(pass);
-		pass = NULL;
-	    }
-	    if (pass_new) {
-		free(pass_new);
-		pass_new = NULL;
-	    }
-	    tact_auth = 0;
-	    tact_info = 0;
-	    tact_chpw = 0;
-	    tact_other = 0;
-	    caller_cap_chpw = 0;
+	    free(out);
+	    av_free(ac);
+	    ac = av_new(NULL, NULL);
 	} else {
-	    fprintf(stderr, "%s: Protocol violation. Exiting.\n", argv[0]);
-	    exit(-1);
+	    char *end = line;
+	    if (isdigit((unsigned char) *line))
+		(void) strtol(line, &end, 10);
+	    if (end == line || *end != ' ' || line[len - 1] != '\n' || memchr(line, 0, len)) {
+		fprintf(stderr, "%s: Protocol violation. Exiting.\n", argv[0]);
+		exit(-1);
+	    }
+	    av_char_to_array(ac, line, NULL);
 	}
     }
 
