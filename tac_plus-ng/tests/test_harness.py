@@ -38,6 +38,7 @@ import errno
 import glob
 import io
 import os
+import re
 import resource
 import select
 import shlex
@@ -1721,37 +1722,58 @@ class TcpFds(unittest.TestCase):
                 self.assertEqual(child.wait(10), -signal.SIGKILL)
 
 
-# loads every test module of the directory argv[1] and writes the load errors
+# loads every test module of the directory argv[1], writes the load errors, then the features of tac_plus-ng and the
+# names in /proc/self/environ
 LOAD_ALL_MODULES = """
 import sys, unittest
 loader = unittest.TestLoader()
 loader.discover(sys.argv[1])
 sys.stdout.write("".join(loader.errors))
-sys.exit(1 if loader.errors else 0)
+if loader.errors:
+    sys.exit(1)
+from tactest import daemon
+print("features: " + " ".join(sorted(daemon.features())))
+with open("/proc/self/environ", "rb") as f:
+    print("environ: " + " ".join(sorted(e.split(b"=", 1)[0].decode() for e in f.read().split(b"\\0") if e)))
 """
 
 
 class ModuleLoad(unittest.TestCase):
     """The test modules load where /proc has not all Linux files.
 
-    A tmpfs on /proc holds no files (LINUX is false, as on FreeBSD and OpenBSD), or only self/task (LINUX is true,
-    and /proc/self/uid_map is absent, as on a kernel without CONFIG_USER_NS).
+    A tmpfs on /proc holds only self/environ (LINUX is false, as on FreeBSD and OpenBSD), or also self/task (LINUX
+    is true, and /proc/self/uid_map is absent, as on a kernel without CONFIG_USER_NS). The sanitizer runtime reads
+    its options from /proc/self/environ, so the file holds the *SAN_OPTIONS variables of the child, and no other.
     """
 
     @unittest.skipUnless(LINUX and shutil.which("unshare") and shutil.which("mount"),
                          "a user and mount namespace (Linux, unshare, mount)")
-    @unittest.skipIf("address" in daemon.sanitizers("tac_plus-ng"),
-                     "the modules run tac_plus-ng when they load, and AddressSanitizer needs /proc")
     def test_tmpfs_proc(self):
         tactest.skip_without_namespace(self)
-        for setup in ("mount -t tmpfs none /proc", "mount -t tmpfs none /proc && mkdir -p /proc/self/task"):
+        env = {**os.environ, "TACTEST_PREFIX": daemon.prefix(), "PYTHONIOENCODING": "utf-8"}
+        # tac_plus-ng runs when the modules load; LeakSanitizer stops at its exit without /proc/<pid>/task
+        env["ASAN_OPTIONS"] = ":".join(filter(None, [env.get("ASAN_OPTIONS"), "detect_leaks=0"]))
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        environ = os.path.join(tmp, "environ")
+        with open(environ, "wb") as f:
+            f.write(b"".join(b"%s=%s\0" % (os.fsencode(k), os.fsencode(v))
+                             for k, v in env.items() if k.endswith("SAN_OPTIONS")))
+        proc = "mount -t tmpfs none /proc && mkdir /proc/self && cp %s /proc/self/environ" % shlex.quote(environ)
+        for setup in (proc, proc + " && mkdir /proc/self/task"):
             with self.subTest(setup=setup):
                 p = subprocess.run(tactest.UNSHARE + ["sh", "-c", setup + ' && exec "$@"', "sh",
                                                       sys.executable, "-c", LOAD_ALL_MODULES,
                                                       os.path.dirname(os.path.abspath(__file__))],
-                                   env={**os.environ, "TACTEST_PREFIX": daemon.prefix()}, stdin=subprocess.DEVNULL,
-                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300, check=False)
-                self.assertEqual(p.returncode, 0, p.stdout.decode("utf-8", "replace"))
+                                   env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, timeout=300, check=False)
+                out = p.stdout.decode("utf-8", "replace")
+                self.assertEqual(p.returncode, 0, out)
+                # the sanitizer warnings without /proc do not change what the harness parses
+                features = " ".join(sorted(daemon.features()))
+                self.assertRegex(out, re.compile("features: %s$" % re.escape(features), re.M))
+                names = " ".join(sorted(k for k in env if k.endswith("SAN_OPTIONS")))
+                self.assertRegex(out, re.compile("environ: %s$" % re.escape(names), re.M))
 
 
 class TcpFdsInANamespace(unittest.TestCase):
