@@ -97,6 +97,8 @@ jobs:
       # test_vrf.py skips: the container cannot make namespaces; the Ubuntu jobs run it
       # no Docker in this container: test_ldapmavis_ad.py skips (no TACTEST_SAMBA_DC)
       - run: tac_plus-ng/tests/run-tests
+      - if: always()
+        run: nproc; cat /proc/loadavg
       # the tests of these backends, of tac_plus and of the DNS code skip if the build left them out
       - run: ls build/*/tests-prefix/sbin/ldapmavis-mt build/*/tests-prefix/sbin/radmavis-mt build/*/tests-prefix/sbin/radmavis build/*/tests-prefix/sbin/tac_plus
       - run: test -x /usr/sbin/slapd && perl -MNet::LDAP -MIO::Socket::SSL -MAuthen::Radius -e 1 && /usr/bin/python3 -c 'import ldap3'
@@ -137,6 +139,8 @@ jobs:
       - name: wait for the DC
         run: until [ -f build/samba-dc.rc ]; do sleep 1; done; cat build/samba-dc.log; [ "$(cat build/samba-dc.rc)" = 0 ] && cat build/samba-dc.env >> "$GITHUB_ENV"
       - run: TACTEST_PREFIX=$(echo "$PWD"/build/*/tests-prefix) tac_plus-ng/tests/run-tests
+      - if: always()
+        run: nproc; cat /proc/loadavg
       # the tests of these backends, of tac_plus and of the DNS code skip if the build left them out
       - run: ls build/*/tests-prefix/sbin/ldapmavis-mt build/*/tests-prefix/sbin/radmavis-mt build/*/tests-prefix/sbin/radmavis build/*/tests-prefix/sbin/tac_plus
       - run: test -x /usr/sbin/slapd && perl -MNet::LDAP -MIO::Socket::SSL -MAuthen::Radius -e 1 && /usr/bin/python3 -c 'import ldap3'
@@ -227,6 +231,8 @@ jobs:
       - name: wait for the DC
         run: until [ -f build/samba-dc.rc ]; do sleep 1; done; cat build/samba-dc.log; [ "$(cat build/samba-dc.rc)" = 0 ] && cat build/samba-dc.env >> "$GITHUB_ENV"
       - run: TACTEST_PREFIX=$(echo "$PWD"/build/*/tests-prefix) tac_plus-ng/tests/run-tests
+      - if: always()
+        run: nproc; cat /proc/loadavg
       # the tests of these backends, of tac_plus and of the DNS code skip if the build left them out
       - run: ls build/*/tests-prefix/sbin/ldapmavis-mt build/*/tests-prefix/sbin/radmavis-mt build/*/tests-prefix/sbin/radmavis build/*/tests-prefix/sbin/tac_plus
       - run: test -x /usr/sbin/slapd && perl -MNet::LDAP -MIO::Socket::SSL -MAuthen::Radius -e 1 && /usr/bin/python3 -c 'import ldap3'
@@ -273,6 +279,8 @@ jobs:
           for b in radmavis radmavis-mt; do build/*/tests-prefix/sbin/$b 2>&1 | grep "^Version: .*/freeradius-client$" || exit 1; done
       # Matrix_radmavis: the RADIUS rows of test_mavis_type_matrix.py with the freeradius-client configuration
       - run: TACTEST_PREFIX=$(echo "$PWD"/build/*/tests-prefix) tac_plus-ng/tests/run-tests -k "test_radmavis or Matrix_radmavis"
+      - if: always()
+        run: nproc; cat /proc/loadavg
       - if: failure()
         uses: actions/upload-artifact@v7
         with:
@@ -313,6 +321,8 @@ jobs:
       - name: wait for the DC
         run: until [ -f build/samba-dc.rc ]; do sleep 1; done; cat build/samba-dc.log; [ "$(cat build/samba-dc.rc)" = 0 ] && cat build/samba-dc.env >> "$GITHUB_ENV"
       - run: TACTEST_PREFIX=$(echo "$PWD"/build/*/tests-prefix) tac_plus-ng/tests/run-tests
+      - if: always()
+        run: nproc; cat /proc/loadavg
       # the TLS tests skip in a build without OpenSSL, the DTLS tests also if s_client has no DTLS
       - run: build/*/tests-prefix/sbin/tac_plus-ng -v 2>&1 | grep /OpenSSL
       - run: test -x build/*/tests-prefix/sbin/tactester
@@ -357,6 +367,8 @@ jobs:
       - name: wait for the DC
         run: until [ -f build/samba-dc.rc ]; do sleep 1; done; cat build/samba-dc.log; [ "$(cat build/samba-dc.rc)" = 0 ] && cat build/samba-dc.env >> "$GITHUB_ENV"
       - run: tac_plus-ng/tests/run-tests
+      - if: always()
+        run: nproc; cat /proc/loadavg
         env:
           CC: ${{ matrix.cc }}
           TACTEST_CONFIGURE: --debug --minimum
