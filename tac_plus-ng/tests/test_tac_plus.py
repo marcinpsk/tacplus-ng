@@ -607,6 +607,280 @@ class GroupsFilterOnMalformedList(TacPlusTestCase):
         self.assertEqual((r.status_name, r.server_msg.find("parsing your user profile")), ("ERROR", -1), r)
 
 
+# (a+)+$ backtracks without end on a long run of "a" with another character after it: pcre2_match()
+# stops at the match limit
+BACKTRACK = "a" * 40 + "!"
+
+
+class RegexMatchError(TacPlusTestCase):
+    """A PCRE2 match that stops with an error decides nothing: the request fails.
+
+    "regex-match-case = no" compiles with PCRE2_UTF, so a byte that is not UTF-8 can stop the match
+    with an error, as the match limit does. The error was "no match", so a deny rule did not apply.
+    """
+
+    CONFIG = """
+	regex-match-case = no
+	acl = long-port { port =~ /^(a+)+$$/ }
+	user = alice {
+		pap = clear alicepw
+		service = shell {
+			cmd = reload { deny /^in/ permit ".*" }
+			cmd = debug {
+				deny /^(a+)+$$/
+				permit ".*"
+				message permit = "Allowed"
+				message deny = "Denied"
+			}
+		}
+	}
+	user = bob {
+		service = shell {
+			script = {
+				if (cmd =~ /^clear/) {
+					if (!(cmd =~ /^clear (a+)+$$/)) permit
+					deny
+				}
+				if (cmd =~ /^debug (a+)+$$/) deny
+				if (acl == long-port) deny
+				permit
+			}
+		}
+	}
+	user = carol {
+		pap = clear carolpw
+		login = clear carolpw
+		acl = not long-port
+	}
+	user = dave {
+		service = shell {
+			script = {
+				if (cmd =~ /^clear/) {
+					if (cmd =~ /^clear (a+)+$$/) deny
+					context = cleared
+					permit
+				}
+				if (context == cleared) permit
+				deny
+			}
+		}
+	}
+	group = staff {
+		service = shell {
+			script = {
+				context = observed
+				deny
+			}
+		}
+	}
+	user = gina {
+		service = shell {
+			message deny = "Denied"
+			script = {
+				message = "Noted"
+				if (cmd =~ /^debug (a+)+$$/) deny
+				permit
+			}
+		}
+	}
+	user = frank {
+		member = staff
+		service = shell {
+			script = { if (context == observed) permit }
+			cmd = debug { deny /^(a+)+$$/ }
+		}
+	}
+	host = single {
+		address = 127.0.0.1/32
+		single-connection = yes
+		motd banner = "Welcome"
+	}
+"""
+
+    def author(self, user, *args, port="tty0"):
+        return self.connect().author(user, ["service=shell"] + list(args), port=port).status_name
+
+    def test_command_deny_and_a_byte_that_is_not_utf8(self):
+        self.assertEqual(self.author("alice", "cmd=reload", b"cmd-arg=in\xff"), "FAIL")
+        self.assertEqual(self.author("alice", "cmd=reload", "cmd-arg=in"), "FAIL")
+        self.assertEqual(self.author("alice", "cmd=reload", "cmd-arg=now"), "PASS_ADD")
+
+    def test_command_deny_at_the_match_limit(self):
+        r = self.connect().author("alice", ["service=shell", "cmd=debug", "cmd-arg=" + BACKTRACK])
+        self.assertEqual((r.status_name, r.server_msg), ("FAIL", "Denied"), r)
+        self.wait_log("authorization", "deny")
+        r = self.connect().author("alice", ["service=shell", "cmd=debug", "cmd-arg=all"])
+        self.assertEqual((r.status_name, r.server_msg), ("PASS_ADD", "Allowed"), r)
+
+    def test_script_deny_at_the_match_limit(self):
+        self.assertEqual(self.author("bob", "cmd=debug", "cmd-arg=" + BACKTRACK), "FAIL")
+        self.assertEqual(self.author("bob", "cmd=debug", "cmd-arg=all"), "PASS_ADD")
+
+    def test_script_negation_at_the_match_limit(self):
+        """The negation of a condition that cannot decide does not hold either."""
+        self.assertEqual(self.author("bob", "cmd=clear", "cmd-arg=" + BACKTRACK), "FAIL")
+        self.assertEqual(self.author("bob", "cmd=clear", "cmd-arg=counters"), "PASS_ADD")
+
+    def test_acl_at_the_match_limit(self):
+        self.assertEqual(self.author("bob", "cmd=show", port=BACKTRACK), "FAIL")
+        self.assertEqual(self.author("bob", "cmd=show", port="tty0"), "PASS_ADD")
+
+    def test_login_acl_at_the_match_limit(self):
+        self.assertEqual(self.connect().pap("carol", "carolpw", port=BACKTRACK).status_name, "FAIL")
+        self.wait_log("authentication", "failed (denied)")
+        self.assertEqual(self.connect().pap("carol", "carolpw", port="tty0").status_name, "PASS")
+
+    def test_ascii_login_fail_has_no_banner(self):
+        """The FAIL has no banner of a successful login."""
+        r = self.connect().ascii_login("carol", "carolpw", port=BACKTRACK)
+        self.assertEqual(r.status_name, "FAIL", r.statuses)
+        self.assertNotIn("Welcome", r.server_msg)
+        r = self.connect().ascii_login("carol", "carolpw", port="tty0")
+        self.assertEqual(r.status_name, "PASS", r.statuses)
+        self.assertIn("Welcome", r.server_msg)
+
+    def test_script_message_before_the_match_error(self):
+        """The FAIL has the deny message of the service, not the message of the script before the error."""
+        r = self.connect().author("gina", ["service=shell", "cmd=debug", "cmd-arg=" + BACKTRACK])
+        self.assertEqual((r.status_name, r.server_msg), ("FAIL", "Denied"), r)
+        r = self.connect().author("gina", ["service=shell", "cmd=debug", "cmd-arg=all"])
+        self.assertEqual((r.status_name, r.server_msg), ("PASS_ADD", "Noted"), r)
+
+    def test_later_script_sets_no_context(self):
+        """After a match error, the script of a group that runs later sets no context either."""
+        with self.connect() as c:
+            self.assertEqual(c.author("frank", ["service=shell", "cmd=debug", "cmd-arg=" + BACKTRACK]).status_name, "FAIL")
+            self.assertEqual(c.author("frank", ["service=shell", "cmd=show"]).status_name, "FAIL")
+            self.assertEqual(c.author("frank", ["service=shell", "cmd=show"]).status_name, "PASS_ADD")
+
+    def test_script_stops_at_the_match_error(self):
+        """The script sets no context after a condition that cannot decide; the context stays for the connection."""
+        with self.connect() as c:
+            self.assertEqual(c.author("dave", ["service=shell", "cmd=show"]).status_name, "FAIL")
+            self.assertEqual(c.author("dave", ["service=shell", "cmd=clear", "cmd-arg=" + BACKTRACK]).status_name, "FAIL")
+            self.assertEqual(c.author("dave", ["service=shell", "cmd=show"]).status_name, "FAIL")
+            self.assertEqual(c.author("dave", ["service=shell", "cmd=clear", "cmd-arg=counters"]).status_name, "PASS_ADD")
+            self.assertEqual(c.author("dave", ["service=shell", "cmd=show"]).status_name, "PASS_ADD")
+
+    def test_password_change_after_a_backend_error_fails(self):
+        """The skipped CHPW request gives FAIL, not the ERROR of the CHAL request before it."""
+        d = self.start_daemon("""
+	acl = long-port { port =~ /^(a+)+$$/ }
+	acl = from-localhost { nas = 127.0.0.1 }
+	password acl = not long-port
+""" + Stub.module(childs=(1, 1)) + "\tmavis user filter = from-localhost\n"
+            + MAVIS_BACKEND.replace("mavis chpass", "mavis chalresp chpass"))
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw", "new_password": "new"}}, result={"alice:CHAL": "ERROR"})
+        r = self.connect(d).ascii_login("alice", "", data=["pw", "new", "new"], port=BACKTRACK)
+        self.assertEqual(r.status_name, "FAIL", r.statuses)
+        self.assertEqual([e["type"] for e in stub.requests()], ["CHAL"])
+
+    def test_error_is_logged(self):
+        """The log names the pattern, also in an ACL script."""
+        d = self.start_daemon("""
+	regex-match-case = no
+	acl script = long-cmd { if (cmd =~ /^show (a+)+$$/) deny permit }
+	user = erin { service = shell { script = { if (acl == long-cmd) permit deny } } }
+""", debug=DEBUG_AUTHEN)
+        r = self.connect(d).author("erin", ["service=shell", "cmd=show", "cmd-arg=" + BACKTRACK])
+        self.assertEqual(r.status_name, "FAIL")
+        self.assertEqual(self.connect(d).author("erin", ["service=shell", "cmd=show", "cmd-arg=version"]).status_name, "PASS_ADD")
+        deadline = time.monotonic() + 5
+        while "regex '^show (a+)+$': " not in d.stderr_tail(200) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertIn("regex '^show (a+)+$': ", d.stderr_tail(200))
+
+    def test_no_password_change_after_a_match_error(self):
+        """The CHPW request does not go to the backend: the reply fails."""
+        d = self.start_daemon("""
+	acl = long-port { port =~ /^(a+)+$$/ }
+	acl = from-localhost { nas = 127.0.0.1 }
+	password acl = not long-port
+""" + Stub.module(childs=(1, 1)) + "\tmavis user filter = from-localhost\n" + MAVIS_BACKEND)
+        stub = Stub(d)
+        stub.set(users={user: {"password": "pw", "new_password": "new"} for user in ("alice", "bob")})
+        for user, port, status in (("alice", BACKTRACK, "FAIL"), ("bob", "tty0", "PASS")):
+            with self.subTest(port=port), d.connect() as c:
+                s = c.session()
+                r = s.dialog(s.start(user=user, action=2, authen_type=AUTHEN_TYPE_ASCII, port=port),
+                             {"GETDATA": ["pw"], "GETPASS": ["new", "new"]})
+                self.assertEqual(r.statuses[-1], status, r)
+        self.assertEqual([e["user"] for e in stub.requests(type="CHPW")], ["bob"])
+
+    def test_no_password_change_after_a_match_error_in_the_user_acl(self):
+        """The ACL of a static MAVIS user stops with an error: the CHPW request does not go to the backend."""
+        d = self.start_daemon("""
+	acl = long-port { port =~ /^(a+)+$$/ }
+	user = alice { login = mavis acl = not long-port }
+	user = bob { login = mavis acl = not long-port }
+""" + Stub.module(childs=(1, 1)) + MAVIS_BACKEND)
+        stub = Stub(d)
+        stub.set(users={user: {"password": "pw", "new_password": "new"} for user in ("alice", "bob")})
+        for user, port, status in (("alice", BACKTRACK, "FAIL"), ("bob", "tty0", "PASS")):
+            with self.subTest(port=port), d.connect() as c:
+                s = c.session()
+                r = s.dialog(s.start(user=user, action=2, authen_type=AUTHEN_TYPE_ASCII, port=port),
+                             {"GETDATA": ["pw"], "GETPASS": ["new", "new"]})
+                self.assertEqual(r.statuses[-1], status, r)
+        self.assertEqual([e["user"] for e in stub.requests(type="CHPW")], ["bob"])
+
+    def test_context_only_after_a_password_change(self):
+        """The access checks before CHPW set no script context: only a successful change sets it."""
+        d = self.start_daemon("""
+	acl script = mark { context = changed permit }
+	user = alice {
+		login = mavis
+		acl = mark
+		service = shell { script = { if (context == changed) permit deny } }
+	}
+	host = single { address = 127.0.0.1/32 single-connection = yes }
+""" + Stub.module(childs=(1, 1)) + MAVIS_BACKEND)
+        Stub(d).set(users={"alice": {"password": "pw", "new_password": "new"}})
+        with d.connect() as c:
+            for old, status, author in (("bad", "FAIL", "FAIL"), ("pw", "PASS", "PASS_ADD")):
+                with self.subTest(old=old):
+                    s = c.session()
+                    r = s.dialog(s.start(user="alice", action=2, authen_type=AUTHEN_TYPE_ASCII, port="tty0"),
+                                 {"GETDATA": [old], "GETPASS": ["new", "new"]})
+                    self.assertEqual(r.statuses[-1], status, r)
+                    self.assertEqual(c.author("alice", ["service=shell", "cmd=show"], port="tty0").status_name, author)
+
+    def test_fail_has_no_backend_message(self):
+        """The FAIL after a match error has no user response of the backend."""
+        d = self.start_daemon("""
+	acl = long-port { port =~ /^(a+)+$$/ }
+	user = carol { login = mavis acl = not long-port }
+	user = dave { login = mavis acl = not long-port }
+""" + Stub.module(childs=(1, 1)) + MAVIS_BACKEND)
+        profile = "{ service = shell { script = { if (acl == long-port) deny permit } } }"
+        Stub(d).set(users={user: {"password": "pw", "profile": profile} for user in ("carol", "dave", "erin", "frank")},
+                    message="Backend note")
+        for login, author, port, status in (("carol", "erin", BACKTRACK, "FAIL"), ("dave", "frank", "tty0", "PASS")):
+            with self.subTest(port=port):
+                r = self.connect(d).ascii_login(login, "pw", port=port)
+                self.assertEqual(r.status_name, status, r.statuses)
+                self.assertEqual("Backend note" in r.server_msg, status == "PASS", r.server_msg)
+                r = self.connect(d).author(author, ["service=shell", "cmd=show"], port=port)
+                self.assertEqual(r.status_name, status if status == "FAIL" else "PASS_ADD", r)
+                self.assertEqual("Backend note" in r.server_msg, status == "PASS", r.server_msg)
+
+    def test_acl_with_a_match_error_at_the_end_of_its_script(self):
+        """A script ACL that stops with a match error in its last statement does not match, also with expressions."""
+        d = self.start_daemon("""
+	acl script = mixed { if (cmd =~ /^show (a+)+$$/) deny }
+	acl = mixed { nas = 127.0.0.1 }
+	user = erin { service = shell { script = { if (acl == mixed) permit deny } } }
+""", debug=DEBUG_ACL)
+        self.assertEqual(self.connect(d).author("erin", ["service=shell", "cmd=show", "cmd-arg=" + BACKTRACK]).status_name, "FAIL")
+        self.assertEqual(self.connect(d).author("erin", ["service=shell", "cmd=show", "cmd-arg=version"]).status_name, "PASS_ADD")
+        deadline = time.monotonic() + 5
+        while "ACL mixed: match" not in d.stderr_tail(400) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        log = d.stderr_tail(400)
+        self.assertEqual(log.count("ACL mixed: match"), 1, log)
+
+
 class LongBackendProfile(TacPlusTestCase):
     """A back-end profile longer than 2 * MAX_INPUT_LINE_LEN parses as a short one."""
 

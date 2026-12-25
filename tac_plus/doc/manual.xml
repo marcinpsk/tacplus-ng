@@ -3386,6 +3386,27 @@ aaa authentication login default group tacacs+ local</screen>
           patterns must not be more than 4000000 (for example, 4 patterns of
           the size 1000). A larger profile causes a parse error. PCRE
           patterns do not have these limits.</para>
+          <para>If the match of a pattern stops with an error, the pattern
+          cannot decide, and the request fails. This applies to command
+          arguments, ACLs and scripts, also to a condition with
+          <literal>!</literal> or <literal>not</literal>. For example, PCRE2
+          stops at its match limit. With
+          <literal>regex-match-case = no</literal>, PCRE2 can also stop at a
+          byte that is not part of a UTF-8 character. After a match error, a
+          script denies, and no more statement of a script runs for the
+          request (for example, no <literal>context</literal> is set). The
+          FAIL reply has no message or banner of a successful request, and
+          no message from MAVIS. A denied command gets the
+          <literal>message deny</literal> text, not a script
+          <literal>message</literal> from before the error.
+          tac_plus does the access checks of a user that it knows before the
+          request (a static user, or a user from <literal>prefetch</literal>)
+          before the password change. A script in these checks sets no
+          <literal>context</literal>: only the checks after a successful
+          change set it. After a match error in these checks or before them,
+          tac_plus sends no password change to MAVIS. For a user
+          that comes from the MAVIS reply to the password change, the access
+          checks come after the change. tac_plus logs the error.</para>
           <para>The following configuration example permits user Fred to run
           the following commands:</para>
           <screen xml:space="preserve">telnet 131.108.13.<emphasis>any_number</emphasis>
