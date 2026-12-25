@@ -1542,6 +1542,153 @@ class TemplateTags(TacPlusTestCase):
         self.assertEqual(self.connect().author("alice", ["service=shell", "cmd="]).status_name, "PASS_ADD")
 
 
+LINE_FEED_CONDITIONS = [
+    ("script-pcre2", "port =~ /^console$$/"),
+    ("script-posix", 'port =~ "^console$$"'),
+    ("acl-pcre2", "acl == acl-pcre2"),
+    ("acl-posix", "acl == acl-posix"),
+]
+
+
+class CommandWithLineFeed(TacPlusTestCase):
+    """tac_plus: a regex applies to the full value; an authorization argument with a LF or CR fails.
+
+    Before, a LF let an anchored rule match the next line. The tac_plus-ng
+    counterparts are in test_regex_line_feed.py.
+    """
+
+    CONFIG = """
+	acl = acl-pcre2 { port =~ /^console$$/ }
+	acl = acl-posix { port =~ "^console$$" }
+	user = alice {
+		service = shell {
+			cmd = show {
+				permit /^version$$/
+				permit "^clock$$"
+			}
+			cmd = ping { permit /^x/ }
+			cmd = dir { permit /(*ANY)^flash:$$/ }
+		}
+	}
+""" + users(LINE_FEED_CONDITIONS)
+    ALL_FAIL = {name: "FAIL" for name, _ in LINE_FEED_CONDITIONS}
+
+    def author(self, *args):
+        return self.connect().author("alice", ["service=shell", *args]).status_name
+
+    def statuses(self, port):
+        c = self.connect()
+        return {name: c.author(name, ["service=shell", "cmd="], port=port).status_name for name, _ in LINE_FEED_CONDITIONS}
+
+    def test_pcre2_rule_does_not_match_the_second_line(self):
+        self.assertEqual(self.author("cmd=show", "cmd-arg=running-config\nversion"), "FAIL")
+
+    def test_posix_rule_does_not_match_the_second_line(self):
+        self.assertEqual(self.author("cmd=show", "cmd-arg=running-config\nclock"), "FAIL")
+
+    def test_pcre2_rule_with_any_newline_does_not_match_the_second_line(self):
+        """(*ANY) makes VT a newline: this reaches the command regex, as the check refuses only LF and CR."""
+        self.assertEqual(self.author("cmd=dir", "cmd-arg=nvram:\x0bflash:"), "FAIL")
+
+    def test_pcre2_rule_with_any_newline_does_not_match_before_a_last_newline(self):
+        self.assertEqual(self.author("cmd=dir", "cmd-arg=flash:\x0b"), "FAIL")
+
+    def test_line_feed_after_a_permitted_prefix(self):
+        """/^x/ matches the first line; only the refusal of the LF stops the second one."""
+        self.assertEqual(self.author("cmd=ping", "cmd-arg=x\nreload"), "FAIL")
+
+    def test_carriage_return_after_a_permitted_prefix(self):
+        self.assertEqual(self.author("cmd=ping", "cmd-arg=x\rreload"), "FAIL")
+
+    def test_line_feed_in_another_argument(self):
+        self.assertEqual(self.author("cmd=ping", "cmd-arg=x", "x=1\ny=2"), "FAIL")
+
+    def test_refused_command_is_in_the_authorization_log(self):
+        """The log record has the escaped arguments, also for a user that is not in the configuration."""
+        for user in ("alice", "nobody"):
+            with self.subTest(user=user):
+                offset = self.daemon.log_size("authorization")
+                r = self.connect().author(user, ["service=shell", "cmd=show", "cmd-arg=running-config\nversion"])
+                self.assertEqual(r.status_name, "FAIL", r)
+                log = self.daemon.wait_log("authorization", "running-config\\012version", offset=offset)
+                self.assertRegex(log, r"\t%s\t.*\tdeny\tshow\trunning-config\\012version\n" % user)
+
+    def test_service_cmd_with_a_line_feed(self):
+        """service=cmd has no command name, so the refusal writes no log record."""
+        self.assertEqual(self.connect().author("alice", ["service=cmd", "x=1\ny=2"]).status_name, "FAIL")
+        self.assertEqual(self.author("cmd=show", "cmd-arg=version"), "PASS_ADD")
+
+    def test_line_feed_after_a_nul_is_not_part_of_the_value(self):
+        """The command arguments are C strings, so the rules do not see this LF."""
+        self.assertEqual(self.author("cmd=show", "cmd-arg=version\x00\nreload"), "PASS_ADD")
+
+    def test_commands_without_line_feed_match_as_before(self):
+        self.assertEqual(self.author("cmd=show", "cmd-arg=version"), "PASS_ADD")
+        self.assertEqual(self.author("cmd=show", "cmd-arg=clock"), "PASS_ADD")
+        self.assertEqual(self.author("cmd=ping", "cmd-arg=xyz"), "PASS_ADD")
+        self.assertEqual(self.author("cmd=dir", "cmd-arg=flash:"), "PASS_ADD")
+        self.assertEqual(self.author("cmd=show", "cmd-arg=running-config"), "FAIL")
+
+    def test_port_rules_do_not_match_the_second_line(self):
+        self.assertEqual(self.statuses("tty1\nconsole"), self.ALL_FAIL)
+
+    def test_port_rules_do_not_match_before_a_last_line_feed(self):
+        self.assertEqual(self.statuses("console\n"), self.ALL_FAIL)
+
+    def test_ports_without_line_feed_match_as_before(self):
+        self.assertEqual(self.statuses("console"), {name: "PASS_ADD" for name, _ in LINE_FEED_CONDITIONS})
+        self.assertEqual(self.statuses("tty1"), self.ALL_FAIL)
+
+
+class RewriteWithLineFeed(TacPlusTestCase):
+    """tac_plus: a rewrite regex with ^ and $ does not match one line of a user name with a line feed."""
+
+    CONFIG = """
+	rewrite = names {
+		rewrite /^admin$$/ alice
+	}
+	host = rewriting {
+		address = 127.0.0.1/32
+		rewrite user = names
+	}
+"""
+
+    def logged_user(self, user):
+        from tactest.tacacs import ACCT_FLAG_START
+        offset = self.daemon.log_size("accounting")
+        r = self.connect().acct(user, ["task_id=1", "service=shell", "cmd=marker"], flags=ACCT_FLAG_START)
+        self.assertEqual(r.status_name, "SUCCESS", r)
+        return self.daemon.wait_log("accounting", "marker", offset=offset)
+
+    def test_user_with_a_line_feed(self):
+        log = self.logged_user("guest\nadmin")
+        self.assertIn("admin", log)
+        self.assertNotIn("alice", log)
+
+    def test_user_with_a_last_line_feed(self):
+        log = self.logged_user("admin\n")
+        self.assertIn("admin", log)
+        self.assertNotIn("alice", log)
+
+    def test_user_without_line_feed_is_rewritten_as_before(self):
+        self.assertIn("alice", self.logged_user("admin"))
+
+
+class CommandWithLineFeedBackendError(TacPlusTestCase):
+    """tac_plus: an argument with a LF fails also when the back-end answers ERROR for the user."""
+
+    CONFIG = Stub.module(childs=(1, 1)) + "\tuser backend = mavis\n"
+
+    def test_argument_with_line_feed(self):
+        stub = Stub(self.daemon)
+        stub.set(result={"*": "ERROR"})
+        c = self.connect()
+        before = stub.count()
+        self.assertEqual(c.author("bob", ["service=shell", "cmd=show", "cmd-arg=x\nversion"]).status_name, "FAIL")
+        self.assertEqual(stub.count(), before, "the request went to the back-end")
+        self.assertEqual(c.author("bob", ["service=shell", "cmd=show", "cmd-arg=version"]).status_name, "ERROR")
+        self.assertEqual(stub.count(), before + 1)
+
+
 if __name__ == "__main__":
     unittest.main()
-
