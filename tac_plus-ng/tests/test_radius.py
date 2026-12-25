@@ -1867,8 +1867,8 @@ class RealmOnUdpListener(DaemonTestCase):
 class ProtocolProbes:
     """One TACACS+ PAP, RADIUS over UDP or RADIUS/TCP request to a listener; DaemonTestCase mixin."""
 
-    def tacacs_answers(self, listener=None):
-        return self.connect(listener=listener).pap("alice", "alicepw").ok
+    def tacacs_answers(self, listener=None, daemon=None):
+        return self.connect(daemon=daemon, listener=listener).pap("alice", "alicepw").ok
 
     def tacacs_refused(self, listener):
         c = self.connect(listener=listener, timeout=CLOSE_TIMEOUT)
@@ -1879,8 +1879,8 @@ class ProtocolProbes:
         c = self.radius(SECRET, listener=listener, source=NAS, timeout=2.0)
         return c.access_request("alice", "alicepw", message_authenticator=True).code_name
 
-    def radius_tcp(self, listener=None):
-        c = self.radius(SECRET, tcp=True, listener=listener, source=NAS, timeout=CLOSE_TIMEOUT)
+    def radius_tcp(self, listener=None, daemon=None):
+        c = self.radius(SECRET, daemon=daemon, tcp=True, listener=listener, source=NAS, timeout=CLOSE_TIMEOUT)
         return c.access_request("alice", "alicepw", message_authenticator=True).code_name
 
     def assert_radius_refused(self, request, listener):
