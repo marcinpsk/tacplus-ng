@@ -1223,6 +1223,65 @@ def crypt_md5(test, password):
     return hashed
 
 
+class PasswordChangeAccess(TacPlusTestCase):
+    """The access checks of a known user come before the backend changes the password."""
+
+    CONFIG = None
+    BANNER = "Rejected by policy."
+
+    def daemon_and_stub(self, users, backend=MAVIS_BACKEND):
+        d = self.start_daemon(f"""
+	host = reject {{ address = 127.0.0.1/32 reject banner = "{self.BANNER}" }}
+	acl = port9 {{ port = tty9 }}
+""" + users + Stub.module(childs=(1, 1)) + backend)
+        stub = Stub(d)
+        return d, stub
+
+    def chpass(self, d, user, port="tty0", old="pw"):
+        with d.connect() as c:
+            s = c.session()
+            return s.dialog(s.start(user=user, action=2, authen_type=AUTHEN_TYPE_ASCII, port=port),
+                            {"GETDATA": [old], "GETPASS": ["new", "new"]})
+
+    def test_acl_denies_before_the_password_change(self):
+        d, stub = self.daemon_and_stub("\tuser = alice { login = mavis acl = not port9 }\n")
+        stub.set(users={"alice": {"password": "pw", "new_password": "new"}})
+        denied = self.chpass(d, "alice", port="tty9")
+        self.assertEqual(denied.statuses, ["GETDATA", "GETPASS", "GETPASS", "FAIL"], denied)
+        self.assertEqual(stub.requests(type="CHPW"), [])
+        with d.connect() as c:
+            r = c.ascii_login("alice", "", data=["pw", "new", "new"], port="tty9")
+        self.assertEqual(r.statuses, ["GETPASS", "GETDATA", "GETDATA", "GETDATA", "FAIL"], r)
+        self.assertEqual(stub.requests(type="CHPW"), [])
+        # the same reply as for a wrong old password: no reject banner before the backend checks the password
+        wrong = self.chpass(d, "alice", old="bad")
+        self.assertEqual((wrong.statuses[-1], wrong.replies[-1].server_msg), ("FAIL", denied.replies[-1].server_msg))
+        self.assertNotIn(self.BANNER, denied.replies[-1].server_msg)
+        self.assertEqual(self.chpass(d, "alice").statuses[-1], "PASS")
+        self.assertEqual([(e["user"], e["result"]) for e in stub.requests(type="CHPW")], [("alice", "NAK"), ("alice", "ACK")])
+        # a login with the right password gets the reject banner
+        stub.set(users={"alice": {"password": "new"}})
+        with d.connect() as c:
+            r = c.ascii_login("alice", "new", port="tty9")
+        self.assertEqual(r.statuses[-1], "FAIL", r)
+        self.assertIn(self.BANNER, r.replies[-1].server_msg)
+
+    def test_expired_user(self):
+        d, stub = self.daemon_and_stub("\tuser = bob { login = mavis valid until = 2000-01-01 }\n")
+        stub.set(users={"bob": {"password": "pw", "new_password": "new"}})
+        self.assertEqual(self.chpass(d, "bob").statuses[-1], "FAIL")
+        self.assertEqual(stub.requests(type="CHPW"), [])
+
+    def test_prefetched_user(self):
+        """The profile of the INFO answer has the ACL."""
+        d, stub = self.daemon_and_stub("", MAVIS_BACKEND.replace("mavis chpass", "mavis prefetch chpass"))
+        stub.set(users={"carol": {"password": "pw", "new_password": "new", "profile": "{ acl = not port9 }"}})
+        self.assertEqual(self.chpass(d, "carol", port="tty9").statuses[-1], "FAIL")
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO"])
+        self.assertEqual(self.chpass(d, "carol").statuses[-1], "PASS")
+        self.assertEqual([e["type"] for e in stub.requests(type="CHPW")], ["CHPW"])
+
+
 class MavisListValues(TacPlusTestCase):
     """TACMEMBER and TACCLIENT of a backend: the list values of that one attribute, taken literally."""
 
