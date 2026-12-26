@@ -11,7 +11,7 @@
 
 static const char rcsid[] __attribute__((used)) = "$Id$";
 
-static void getasciisize(struct context *ctx, int cur __attribute__((unused)))
+void getasciisize(struct context *ctx, int cur __attribute__((unused)))
 {
     DebugIn(DEBUG_BUFFER);
 
@@ -42,8 +42,8 @@ static void getasciisize(struct context *ctx, int cur __attribute__((unused)))
 	  bye:
 	    ctx->lastchar = 0, ctx->bytecount = 0;
 	    io_sched_pop(ctx->io, ctx);
-	    cleanup_file(ctx, ctx->ffn);
 	    ctx->dbufi = buffer_free_all(ctx->dbufi);
+	    cleanup_file(ctx, ctx->ffn);	// last: it can free ctx
 	}
     }
 
@@ -62,7 +62,7 @@ void h_size(struct context *ctx, char *arg)
 
     DebugIn(DEBUG_COMMAND);
 
-    if (ctx->use_ascii && (ctx->ffn > -1 || ctx->transfer_in_progress))
+    if (ctx->use_ascii && (FILE_STATE_BUSY(ctx) || ctx->listing))
 	reply(ctx, MSG_452_Command_not_during_transfers);
     else if (!((t = buildpath(ctx, arg)) && !pickystat(ctx, &st, t)))
 	reply(ctx, MSG_550_No_such_file_or_directory);

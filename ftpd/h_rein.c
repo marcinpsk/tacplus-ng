@@ -61,11 +61,26 @@ static void desslify(struct context *ctx, int cur)
 	do_shutdown(ctx, cur);
     }
 }
+
+/* the failed login delay of auth_cancel(): no output before it ends */
+static void desslify_delayed(struct context *ctx, int cur __attribute__((unused)))
+{
+    io_sched_pop(ctx->io, ctx);
+    desslify(ctx, ctx->cfn);
+}
 #endif				/* WITH_SSL */
 
 void h_rein(struct context *ctx, char *arg __attribute__((unused)))
 {
     DebugIn(DEBUG_COMMAND);
+    // a pending command gets its final reply now: no callback may run for it after REIN
+    int listing = list_end(ctx);
+    if (listing & LIST_END_STAT)
+	reply(ctx, ctx->stat_reply);	// the last line of the multiline STAT reply
+    int file_work = file_work_end(ctx);
+    if (file_work || (listing & LIST_END_DATA) || ctx->transfer_in_progress)
+	reply(ctx, MSG_451_Command_ended);
+    int auth_ended = auth_cancel(ctx);
     cleanup_file(ctx, ctx->ffn);
 #ifdef WITH_SSL
     if (ctx->ssl_d) {
@@ -79,6 +94,9 @@ void h_rein(struct context *ctx, char *arg __attribute__((unused)))
     Xfree(&ctx->vhost);
     Xfree(&ctx->uservhost);
     Xfree(&ctx->visited_dirs);
+    Xfree(&ctx->quota_path);	// the quota of the next user comes from its own MAVIS answer
+    ctx->quota_limit = 0;
+    ctx->quota_ondisk = 0;
     ctx->dbuf = buffer_free_all(ctx->dbuf);
     if (ctx->incoming) {
 	regfree(ctx->incoming);
@@ -107,13 +125,26 @@ void h_rein(struct context *ctx, char *arg __attribute__((unused)))
     acl_calc(ctx);
 
 #ifdef WITH_SSL
-    if (!ctx->ssl_c || ctx->use_tls_c)	/* no TLS or implicit TLS via port */
+    if (!ctx->ssl_c || ctx->use_tls_c) {	/* no TLS or implicit TLS via port */
+	if (!ctx->ssl_c) {	// after CCC: no data protection, as after desslify()
+	    data_protection_set(ctx, 0);
+	    ctx->protected_buffer_size = -1;
+	}
 	print_banner(ctx);
-    else
+    } else if (auth_ended) {
+	// desslify() writes at once, so it waits for the end of the delay; no command runs before the TLS end
+	drop_input(ctx);
+	io_clr_i(ctx->io, ctx->cfn);
+	io_clr_o(ctx->io, ctx->cfn);
+	io_sched_add(ctx->io, ctx, (void *) desslify_delayed, ctx->authfailures, 0);
+	auth_ended = 0;
+    } else
 	desslify(ctx, ctx->cfn);
 #else				/* WITH_SSL */
     print_banner(ctx);
 #endif				/* WITH_SSL */
+    if (auth_ended)
+	auth_failure_delay(ctx);
 
     DebugOut(DEBUG_COMMAND);
 }

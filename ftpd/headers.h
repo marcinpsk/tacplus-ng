@@ -262,6 +262,20 @@ void cleanup_control_ssl_error(struct context *, int);
 void cleanup_ident(struct context *, int);
 void cleanup_spawnd(struct context *, int);
 int cleanup_file(struct context *, int);
+int auth_cancel(struct context *);
+void auth_failure_delay(struct context *);
+void data_open_failed(struct context *, int);
+void transfer_abort(struct context *);
+void data_protection_set(struct context *, int);
+#define FILE_STATE_BUSY(ctx) ((ctx)->transfer_in_progress || (ctx)->ffn > -1)	/* a transfer, HASH or SIZE */
+/* HASH, SIZE or a data listing: a data connection would use their file or buffer state */
+#define DATA_STATE_BUSY(ctx) (((ctx)->ffn > -1 && !(ctx)->transfer_in_progress) || ((ctx)->listing && !(ctx)->list_to_cc))
+#define LIST_END_DATA 1
+#define LIST_END_STAT 2
+int list_end(struct context *);
+void xlist_done(struct context *, int);
+void stat_list_done(struct context *);
+int file_work_end(struct context *);
 
 void ident_init(void);
 void ident_out(struct context *);
@@ -376,6 +390,9 @@ void buffer2socket(struct context *, int);
 void set_out_d(struct context *, int);
 void socket2buffer(struct context *, int);
 void file2buffer(struct context *, int);
+void getchecksum(struct context *);
+void getasciisize(struct context *, int);
+void skipbytes(struct context *, int);
 void buffer2file(struct context *, int);
 void socket2control(struct context *, int);
 void control2socket(struct context *, int);
@@ -401,6 +418,7 @@ enum list_mode {
 void list(struct context *, char *, enum list_mode);
 void list_stat(struct context *, char *);
 void list_mlst(struct context *, char *);
+void checksum_free(struct context *);
 
 #define CONV_NONE	0
 #define CONV_MD5	1
@@ -548,6 +566,8 @@ struct context {
     u_int passive_transfer:1;
     u_int epsv_all:1;
     u_int transfer_in_progress:1;
+    u_int listing:1;		/* xlist_done() or stat_list_done() is scheduled */
+    u_int rest_scan:1;		/* skipbytes() searches the ASCII restart point: no upload input yet */
     u_int outgoing_data:1;
     u_int use_ascii:1;
     u_int list_to_cc:1;
@@ -673,10 +693,11 @@ struct context {
     union {
 	u_int crc32;
 	myMD5_CTX md5context;
-#ifdef WITH_SSL
-	EVP_MD_CTX *mdctx;
-#endif
     } checksum;
+    struct md_method *md_running;	/* the method of the pending HASH or SITE CHECKSUM */
+#ifdef WITH_SSL
+    EVP_MD_CTX *mdctx;		/* NULL unless an EVP checksum method runs */
+#endif
     set64 requests;
     set64 requests_dunno;
     set64 requests_site;

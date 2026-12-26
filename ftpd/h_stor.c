@@ -11,7 +11,7 @@
 
 static const char rcsid[] __attribute__((used)) = "$Id$";
 
-static void skipbytes(struct context *ctx, int cur __attribute__((unused)))
+void skipbytes(struct context *ctx, int cur __attribute__((unused)))
 {
     off_t ro = ctx->io_offset, off = 0, pos = ctx->offset;
 
@@ -19,13 +19,14 @@ static void skipbytes(struct context *ctx, int cur __attribute__((unused)))
 
     sigbus_cur = ctx->cfn;
 
+    ctx->rest_scan = 0;	// each exit below ends the scan; the renewal sets it again
     if (chunk_get(ctx, NULL)) {
 	io_sched_pop(ctx->io, ctx);
 	ctx->dbufi = buffer_free_all(ctx->dbufi);
 	ctx->remaining = 0, ctx->offset = 0;
-	cleanup_file(ctx, ctx->ffn);
-	cleanup_data(ctx, ctx->ffn);
 	reply(ctx, MSG_451_Internal_error);
+	cleanup_file(ctx, ctx->ffn);
+	cleanup_data(ctx, ctx->dfn);	// last: it can free ctx
     } else {
 	if (chunk_remaining(ctx)) {
 	    char *u = ctx->chunk_start;
@@ -59,14 +60,16 @@ static void skipbytes(struct context *ctx, int cur __attribute__((unused)))
 	    ctx->lastchar = 0;
 	    ctx->remaining = 0, ctx->offset = 0;
 
-	    if (io_get_cb_i(ctx->io, ctx->dfn) == (void *) socket2buffer) {
+	    if (ctx->dfn > -1 && io_get_cb_i(ctx->io, ctx->dfn) == (void *) socket2buffer) {
 		/* already connected */
 		io_clr_o(ctx->io, ctx->dfn);
 		io_set_i(ctx->io, ctx->dfn);
 	    }
 	    io_sched_pop(ctx->io, ctx);
-	} else
+	} else {
+	    ctx->rest_scan = 1;
 	    io_sched_renew_proc(ctx->io, ctx, (void *) skipbytes);
+	}
 
 	ctx->io_offset = ro;
     }
@@ -115,7 +118,7 @@ static void h_xstor(struct context *ctx, char *arg, int flags)
 
     DebugIn(DEBUG_COMMAND);
 
-    if (ctx->transfer_in_progress) {
+    if (FILE_STATE_BUSY(ctx)) {
 	reply(ctx, MSG_501_Transfer_in_progress);
 	DebugOut(DEBUG_COMMAND);
 	return;
@@ -125,8 +128,8 @@ static void h_xstor(struct context *ctx, char *arg, int flags)
     if (ctx->dfn > -1 && io_get_cb_i(ctx->io, ctx->dfn) == (void *) accept_data) {
 	io_set_i(ctx->io, ctx->dfn);
 	io_clr_o(ctx->io, ctx->dfn);
-	io_set_cb_e(ctx->io, ctx->dfn, (void *) cleanup_data);
-	io_set_cb_h(ctx->io, ctx->dfn, (void *) cleanup_data);
+	io_set_cb_e(ctx->io, ctx->dfn, (void *) data_open_failed);
+	io_set_cb_h(ctx->io, ctx->dfn, (void *) data_open_failed);
     }
 
     quota_add(ctx, 0);
@@ -219,6 +222,7 @@ static void h_xstor(struct context *ctx, char *arg, int flags)
 	    if (ctx->use_ascii) {
 		ctx->offset = 0;
 		ctx->remaining = st.st_size;
+		ctx->rest_scan = 1;
 		io_sched_add(ctx->io, ctx, (void *) skipbytes, 0, 0);
 #ifdef WITH_MMAP
 		if (use_mmap)
@@ -233,9 +237,12 @@ static void h_xstor(struct context *ctx, char *arg, int flags)
 	}
 
 	if (io_get_cb_i(ctx->io, ctx->dfn) == (void *) socket2buffer) {
-	    /* already connected */
+	    /* already connected; skipbytes() enables the input after the restart point */
 	    io_clr_o(ctx->io, ctx->dfn);
-	    io_set_i(ctx->io, ctx->dfn);
+	    if (ctx->rest_scan)
+		io_clr_i(ctx->io, ctx->dfn);
+	    else
+		io_set_i(ctx->io, ctx->dfn);
 	}
 
 	ctx->transferstart = io_now.tv_sec;
@@ -263,7 +270,7 @@ void h_stor(struct context *ctx, char *arg)
 void h_stou(struct context *ctx, char *arg __attribute__((unused)))
 {
     DebugIn(DEBUG_COMMAND);
-    if (!ctx->transfer_in_progress)
+    if (!FILE_STATE_BUSY(ctx))
 	ctx->io_offset = 0;
     h_xstor(ctx, NULL, O_TRUNC);
     DebugOut(DEBUG_COMMAND);
@@ -272,7 +279,7 @@ void h_stou(struct context *ctx, char *arg __attribute__((unused)))
 void h_appe(struct context *ctx, char *arg)
 {
     DebugIn(DEBUG_COMMAND);
-    if (!ctx->transfer_in_progress)
+    if (!FILE_STATE_BUSY(ctx))
 	ctx->io_offset = 0;
     h_xstor(ctx, arg, O_APPEND);
     DebugOut(DEBUG_COMMAND);
