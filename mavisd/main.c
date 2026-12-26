@@ -223,17 +223,33 @@ void client_io(struct context *ctx, int cur)
     av_free(avc);
 }
 
-void udp_error(struct context *ctx __attribute__((unused)), int cur)
+// watch the socket of a listener: at the start, and again after udp_error()
+void rcvr_watch(struct context *ctx)
 {
-    /*
-     * Linux sets the error flag if an UDP packet is sent to a local address
-     * not bound to a socket. We need to resolve this by clearing the socket
-     * error status.
-     *
-     */
-    int sockerr;
+    io_register(ctx->io, ctx->sock, ctx);
+    io_set_cb_i(ctx->io, ctx->sock, (void *) client_io);
+    io_set_cb_e(ctx->io, ctx->sock, (void *) udp_error);
+    io_set_cb_h(ctx->io, ctx->sock, (void *) udp_error);
+    io_set_i(ctx->io, ctx->sock);
+}
+
+static void rcvr_rewatch(struct context *ctx, int cur __attribute__((unused)))
+{
+    io_sched_pop(ctx->io, ctx);
+    rcvr_watch(ctx);
+}
+
+// SO_ERROR clears a socket error (Linux sets one for a datagram to a local address that no socket has bound); without
+// one, io_poll() could not watch the socket: watch it again after a second, not in a loop of failed watches
+void udp_error(struct context *ctx, int cur)
+{
+    int sockerr = 0;
     socklen_t sockerrlen = (socklen_t) sizeof(sockerr);
-    getsockopt(cur, SOL_SOCKET, SO_ERROR, (char *) &sockerr, &sockerrlen);
+    if (!getsockopt(cur, SOL_SOCKET, SO_ERROR, (char *) &sockerr, &sockerrlen) && sockerr)
+	return;
+    logmsg("Warning: no events for socket %d, watching it again in 1 second", cur);
+    io_unregister(ctx->io, cur);
+    io_sched_add(ctx->io, ctx, (void *) rcvr_rewatch, 1, 0);
 }
 
 struct statistics {

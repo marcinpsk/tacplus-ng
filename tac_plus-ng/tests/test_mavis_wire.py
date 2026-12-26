@@ -22,6 +22,7 @@ from tactest import (LINUX, DaemonTestCase, Stub, Syslog, concurrently, config, 
 from tactest.daemon import parse_only, sanitizer_env, sanitizers
 import test_mavis
 from test_mavis import BACKEND, PERMIT, TEE_IDS, worker_leaks
+from test_process import FAILING_CALLS
 
 # answers ACK with TACMEMBER admins and a MEMBEROF that a deny rule matches, in a form the wire format cannot
 # carry; argv[1]: "mt" for the framing of external-mt, argv[2]: the form
@@ -2283,3 +2284,27 @@ class Mavisd(DaemonTestCase):
         for d in daemons:
             with d.connect(timeout=15.0) as c:
                 self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+
+    def test_listener_after_a_failed_epoll_change(self):
+        """The epoll watch of the listener fails once: mavisd watches the socket again and reads the requests."""
+        cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+        if not cc:
+            self.skipTest("no C compiler for the wrapper")
+        lib = os.path.join(self.tmp, "failing_calls.so")
+        with open(lib[:-3] + ".c", "w") as f:
+            f.write(FAILING_CALLS)
+        subprocess.run([cc, "-shared", "-fPIC", "-o", lib, lib[:-3] + ".c", "-ldl"], check=True)
+        count = os.path.join(self.tmp, "failing_calls")
+        # FAILING_CALLS of test_process: the first watch of a unix socket with a path fails in mavisd, a child of this
+        # process; a gcc build: the wrapper comes before libasan
+        asan = sanitizer_env(self.tmp)["ASAN_OPTIONS"] + ":verify_asan_link_order=0"
+        path = self.start_mavisd(env={"IO_POLL_MECHANISM": "4", "LD_PRELOAD": lib, "FAIL": "unix", "FAIL_IN": "spawnd",
+                                      "FAIL_AFTER": "0", "FAIL_TIMES": "1", "FAIL_PARENT": str(os.getpid()),
+                                      "FAIL_COUNT": count, "FAIL_CALLS": count + ".calls", "FAIL_MOD_DELAY": "0",
+                                      "ASAN_OPTIONS": asan})
+        sock = self.client()
+        sock.settimeout(10)
+        sock.sendto(request(b"s1"), path)
+        self.assertEqual(attributes(sock.recv(0x20000)).get(b"6"), b"ACK")
+        self.assertEqual(os.path.getsize(count), 1)
+

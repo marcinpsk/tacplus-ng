@@ -67,11 +67,7 @@ static int init_rcvr(sockaddr_union * su, void *data)
 	logmsg("receive buffer size set to %d bytes", recvbufsize);
 
     Debug((DEBUG_PROC, "sock is %d\n", c->sock));
-    io_register(io, c->sock, c);
-    io_set_cb_i(io, c->sock, (void *) client_io);
-    io_set_cb_e(io, c->sock, (void *) udp_error);
-    io_set_cb_h(io, c->sock, (void *) udp_error);
-    io_set_i(io, c->sock);
+    rcvr_watch(c);
 
     return 0;
 }
