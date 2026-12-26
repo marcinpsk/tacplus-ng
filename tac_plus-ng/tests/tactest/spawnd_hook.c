@@ -13,13 +13,30 @@
  *       of a worker); the hook writes the pid of the process and the CLOCK_MONOTONIC time of the first such write
  *       to "full-written-udp"
  *   monotonic-offset: while it exists, clock_gettime(CLOCK_MONOTONIC) adds the seconds in it (the DTLS cookie key)
+ *   monotonic-at: while it exists, clock_gettime(CLOCK_MONOTONIC) gives the time in it (seconds with up to 9
+ *       decimals), and monotonic-offset does not apply
  *   fail-sendto-N: each sendto() to IP port N fails with EACCES and creates "sendto-failed"
+ *   drain-poll: while it exists, the first poll() with no descriptor (the log drain of a worker that exits) creates
+ *       "drain-timeout" with the pid and the timeout of that poll() (ms), then "in-drain" with the pid and the
+ *       CLOCK_MONOTONIC time; the first text with "not written at exit" on stderr
+ *       creates "report-at" with the pid and the CLOCK_MONOTONIC time, and each such text replaces "report-last"
+ *   pause-drain: (with drain-poll) that first poll() creates "drain-paused" after "in-drain" and waits up to 60 s for
+ *       "drain-go"; then it removes "drain-paused" and calls poll()
+ *   short-write-log: the next write() to a regular file named connection.log writes at most 10 bytes; then the hook
+ *       moves the text of "short-write-log" (seconds) to "monotonic-offset": the deadline of the drain is over
+ *   enospc-log: the next write() to a regular file named connection.log fails with ENOSPC; the hook removes
+ *       "enospc-log"
+ *   pause-report: the next text with "not written at exit" on stderr creates "report-paused" and waits up to 60 s
+ *       for "report-go" (stdio does not call write() through the PLT: the hook takes the fprintf() family; it reads
+ *       the text only while "drain-poll" exists)
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -65,6 +82,16 @@ static int create(const char *dir, const char *name, const char *text, int keep)
     return published;
 }
 
+static void wait_for_go(const char *dir, const char *paused, const char *go)
+{
+    if (!create(dir, paused, "", 0))
+	return;
+    struct timespec ms = {.tv_nsec = 1000000 };
+    for (int i = 0; i < 60000 && !take(dir, go); i++)
+	nanosleep(&ms, NULL);
+    take(dir, paused);
+}
+
 static void hold(const char *dir, int fd)
 {
     struct stat st = { 0 };
@@ -91,6 +118,7 @@ static int family(int fd)
 int connect(int fd, const struct sockaddr *sa, socklen_t len)
 {
     static int (*real)(int, const struct sockaddr *, socklen_t);
+    int caller_errno = errno;	// the probes below must not change it
     if (!real)
 	real = (int (*)(int, const struct sockaddr *, socklen_t)) dlsym(RTLD_NEXT, "connect");
     const char *dir = getenv("TACTEST_SPAWND_HOOK");
@@ -101,8 +129,10 @@ int connect(int fd, const struct sockaddr *sa, socklen_t len)
     if (!dir || getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &type_len) || type != SOCK_DGRAM
 	|| getsockname(fd, (struct sockaddr *) &local, &local_len) || local_len < sizeof(sa_family_t)
 	|| !(((struct sockaddr *) &local)->sa_family == AF_INET ? ((struct sockaddr_in *) &local)->sin_port
-	     : ((struct sockaddr_in6 *) &local)->sin6_port))
+	     : ((struct sockaddr_in6 *) &local)->sin6_port)) {
+	errno = caller_errno;
 	return real(fd, sa, len);
+    }
     char path[4096];
     snprintf(path, sizeof(path), "%s/fail", dir);
     if (!access(path, F_OK)) {
@@ -112,6 +142,7 @@ int connect(int fd, const struct sockaddr *sa, socklen_t len)
     }
     if (take(dir, "pause-before"))
 	hold(dir, fd);
+    errno = caller_errno;
     int result = real(fd, sa, len);
     int e = errno;
     if (take(dir, "pause-after"))
@@ -123,6 +154,7 @@ int connect(int fd, const struct sockaddr *sa, socklen_t len)
 ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
 {
     static ssize_t (*real)(int, const struct msghdr *, int);
+    int caller_errno = errno;
     if (!real)
 	real = (ssize_t (*)(int, const struct msghdr *, int)) dlsym(RTLD_NEXT, "sendmsg");
     const char *dir = getenv("TACTEST_SPAWND_HOOK");
@@ -150,12 +182,13 @@ ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
 	    }
 	}
     }
+    errno = caller_errno;
     return real(fd, msg, flags);
 }
 
 // write() runs in signal handlers (catchterm() of spawnd): resolve and format before, and keep that path async-signal-safe
 static ssize_t (*real_write)(int, const void *, size_t);
-static char write_dir[4000], offset_path[4096];
+static char write_dir[4000], offset_path[4096], at_path[4096];
 
 __attribute__((constructor)) static void write_hook_init(void)
 {
@@ -164,6 +197,7 @@ __attribute__((constructor)) static void write_hook_init(void)
     if (dir && strlen(dir) < sizeof(write_dir)) {
 	strcpy(write_dir, dir);
 	snprintf(offset_path, sizeof(offset_path), "%s/monotonic-offset", dir);
+	snprintf(at_path, sizeof(at_path), "%s/monotonic-at", dir);
     }
 }
 
@@ -177,13 +211,57 @@ static int udp_socket(int fd)
     return !getsockopt(fd, SOL_SOCKET, SO_PROTOCOL, &protocol, &len) && protocol == IPPROTO_UDP;
 }
 
+// A regular file named connection.log; no snprintf(): write() calls it in signal handlers
+static int connection_log(int fd)
+{
+    struct stat st;
+    char link[32] = "/proc/self/fd/", digits[16], target[4096];
+    if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode))
+	return 0;
+    int n = 0, i = 14;
+    for (int v = fd; !n || v; v /= 10)
+	digits[n++] = (char) ('0' + v % 10);
+    while (n)
+	link[i++] = digits[--n];
+    link[i] = 0;
+    ssize_t len = readlink(link, target, sizeof(target) - 1);
+    return len > 15 && !memcmp(target + len - 15, "/connection.log", 15);
+}
+
 ssize_t write(int fd, const void *buf, size_t len)
 {
+    int caller_errno = errno;
     if (!real_write)		// a write before the constructor ran
 	write_hook_init();
     if (!real_write) {
 	errno = ENOSYS;
 	return -1;
+    }
+    if (*write_dir && connection_log(fd)) {	// a trigger file is used once: its unlink() tells that it was there
+	char path[4096];
+	strcpy(path, write_dir);
+	strcat(path, "/enospc-log");
+	if (!unlink(path)) {
+	    errno = ENOSPC;
+	    return -1;
+	}
+	strcpy(path, write_dir);
+	strcat(path, "/short-write-log");
+	int f = len > 10 ? open(path, O_RDONLY) : -1;
+	if (f > -1) {
+	    char offset[32];
+	    ssize_t l = read(f, offset, sizeof(offset) - 1);
+	    offset[l > 0 ? l : 0] = 0;
+	    close(f);
+	    if (!unlink(path)) {
+		errno = caller_errno;
+		ssize_t result = real_write(fd, buf, 10);
+		int e = errno;
+		create(write_dir, "monotonic-offset", offset, 0);
+		errno = e;
+		return result;
+	    }
+	}
     }
     if (*write_dir) {
 	char path[4096];
@@ -203,6 +281,7 @@ ssize_t write(int fd, const void *buf, size_t len)
 	    return -1;
 	}
     }
+    errno = caller_errno;
     return real_write(fd, buf, len);
 }
 
@@ -214,7 +293,21 @@ int clock_gettime(clockid_t id, struct timespec *ts)
 	return result;
     int e = errno;
     char text[32];
-    long fd = syscall(SYS_openat, AT_FDCWD, offset_path, O_RDONLY);
+    long fd = syscall(SYS_openat, AT_FDCWD, at_path, O_RDONLY);
+    if (fd > -1) {
+	long n = syscall(SYS_read, fd, text, sizeof(text)), i = 0, scale = 100000000;
+	syscall(SYS_close, fd);
+	ts->tv_sec = 0;
+	ts->tv_nsec = 0;
+	for (; i < n && text[i] >= '0' && text[i] <= '9'; i++)
+	    ts->tv_sec = ts->tv_sec * 10 + text[i] - '0';
+	if (i < n && text[i] == '.')
+	    for (i++; i < n && scale && text[i] >= '0' && text[i] <= '9'; i++, scale /= 10)
+		ts->tv_nsec += (text[i] - '0') * scale;
+	errno = e;
+	return result;
+    }
+    fd = syscall(SYS_openat, AT_FDCWD, offset_path, O_RDONLY);
     if (fd > -1) {
 	long n = syscall(SYS_read, fd, text, sizeof(text));
 	syscall(SYS_close, fd);
@@ -230,6 +323,7 @@ int clock_gettime(clockid_t id, struct timespec *ts)
 ssize_t sendto(int fd, const void *buf, size_t len, int flags, const struct sockaddr *sa, socklen_t sa_len)
 {
     static ssize_t (*real)(int, const void *, size_t, int, const struct sockaddr *, socklen_t);
+    int caller_errno = errno;
     if (!real)
 	real = (ssize_t (*)(int, const void *, size_t, int, const struct sockaddr *, socklen_t)) dlsym(RTLD_NEXT, "sendto");
     const char *dir = getenv("TACTEST_SPAWND_HOOK");
@@ -244,5 +338,128 @@ ssize_t sendto(int fd, const void *buf, size_t len, int flags, const struct sock
 	    return -1;
 	}
     }
+    errno = caller_errno;
     return real(fd, buf, len, flags, sa, sa_len);
+}
+
+static int drain_armed(void)
+{
+    char path[4096];
+    if (!*write_dir)
+	return 0;
+    strcpy(path, write_dir);
+    strcat(path, "/drain-poll");
+    return !access(path, F_OK);
+}
+
+// keep: the first stamp stays; else each stamp replaces the last
+static void stamp(const char *name, int keep)
+{
+    char text[64];
+    struct timespec now;
+    syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &now);
+    snprintf(text, sizeof(text), "%d %lld.%09ld", (int) getpid(), (long long) now.tv_sec, now.tv_nsec);
+    create(write_dir, name, text, keep);
+}
+
+// A stderr text of the tac_plus-ng report() path: time the first and the last loss report, hold one if the test asks.
+// Keeps errno for "%m".
+static void check_stderr(FILE *f, const char *fmt, va_list ap)
+{
+    static int reported;
+    char text[4096], path[4096];
+    va_list copy;
+    int e = errno;
+    if (f != stderr || !drain_armed()) {
+	errno = e;
+	return;
+    }
+    va_copy(copy, ap);
+    vsnprintf(text, sizeof(text), fmt, copy);
+    va_end(copy);
+    if (strstr(text, "not written at exit")) {
+	if (!reported) {
+	    reported = 1;
+	    stamp("report-at", 1);
+	}
+	stamp("report-last", 0);
+	strcpy(path, write_dir);
+	strcat(path, "/pause-report");
+	if (!unlink(path))
+	    wait_for_go(write_dir, "report-paused", "report-go");
+    }
+    errno = e;
+}
+
+// Each entry forwards to its own libc function; the sanitizer runtimes call vfprintf() for the others
+int vfprintf(FILE *f, const char *fmt, va_list ap)
+{
+    static int (*real)(FILE *, const char *, va_list);
+    int e = errno;
+    if (!real)
+	real = (int (*)(FILE *, const char *, va_list)) dlsym(RTLD_NEXT, "vfprintf");
+    errno = e;
+    check_stderr(f, fmt, ap);
+    return real(f, fmt, ap);
+}
+
+int fprintf(FILE *f, const char *fmt, ...)
+{
+    static int (*real)(FILE *, const char *, va_list);
+    int e = errno;
+    if (!real)
+	real = (int (*)(FILE *, const char *, va_list)) dlsym(RTLD_NEXT, "vfprintf");
+    errno = e;
+    va_list ap;
+    va_start(ap, fmt);
+    check_stderr(f, fmt, ap);
+    int result = real(f, fmt, ap);
+    va_end(ap);
+    return result;
+}
+
+int __vfprintf_chk(FILE *f, int flag, const char *fmt, va_list ap)
+{
+    static int (*real)(FILE *, int, const char *, va_list);
+    int e = errno;
+    if (!real)
+	real = (int (*)(FILE *, int, const char *, va_list)) dlsym(RTLD_NEXT, "__vfprintf_chk");
+    errno = e;
+    check_stderr(f, fmt, ap);
+    return real(f, flag, fmt, ap);
+}
+
+int __fprintf_chk(FILE *f, int flag, const char *fmt, ...)
+{
+    static int (*real)(FILE *, int, const char *, va_list);
+    int e = errno;
+    if (!real)
+	real = (int (*)(FILE *, int, const char *, va_list)) dlsym(RTLD_NEXT, "__vfprintf_chk");
+    errno = e;
+    va_list ap;
+    va_start(ap, fmt);
+    check_stderr(f, fmt, ap);
+    int result = real(f, flag, fmt, ap);
+    va_end(ap);
+    return result;
+}
+
+int poll(struct pollfd *fds, nfds_t n, int timeout)
+{
+    static int (*real)(struct pollfd *, nfds_t, int);
+    int e = errno;
+    if (!real)
+	real = (int (*)(struct pollfd *, nfds_t, int)) dlsym(RTLD_NEXT, "poll");
+    static int waited;
+    if (!n && !waited && drain_armed()) {
+	waited = 1;
+	char text[64];
+	snprintf(text, sizeof(text), "%d %d", (int) getpid(), timeout);
+	create(write_dir, "drain-timeout", text, 1);
+	stamp("in-drain", 1);
+	if (take(write_dir, "pause-drain"))
+	    wait_for_go(write_dir, "drain-paused", "drain-go");
+    }
+    errno = e;
+    return real(fds, n, timeout);
 }

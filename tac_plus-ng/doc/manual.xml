@@ -823,6 +823,7 @@ device router.example.com {
   authentication log = mylog
   accounting log = mylog
   authorization log = mylog</screen>
+      <para>A plain file with asynchronous writes and a script keep the log records in a buffer until the file or the script can take them. Before a worker process ends at its retirement (for example at the <literal>retire limit</literal>, at the <literal>retire timeout</literal>, or when <emphasis role="bold">spawnd</emphasis> stops), it writes these records. It waits at most one second for all destinations together, for example for a file lock that another process holds, or for a script that does not read. This limit does not apply to a write that the operating system holds, for example on a network file system that does not answer. At this time it does not open a file again and does not start a script again. Then the worker process ends. For each destination that did not take all its records, it logs a warning: <literal>log destination '</literal><emphasis>name</emphasis><literal>' (</literal><emphasis>path</emphasis><literal>): </literal><emphasis>n</emphasis><literal> bytes not written at exit</literal>.</para>
       <note>
         <title>Syslog</title>
         <para>Logging non-session related output to
