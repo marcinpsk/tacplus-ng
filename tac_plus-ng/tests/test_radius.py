@@ -43,7 +43,7 @@ from unittest import mock
 from tactest import (LINUX, SOURCE, DaemonTestCase, Stub, config, features, ipv6_available, local_address,
                      needs_loopback_net, needs_udp_diag, radius, tacacs, udp_diag_missing)
 from tactest.crypto import challenge_response, mschapv2_challenge_hash, nt_hash
-from tactest.daemon import alive, binary, bind_shared, parse_only, sanitizer_env, sanitizers, udp_sockets
+from tactest.daemon import alive, binary, bind_shared, free_udp_port, parse_only, sanitizer_env, sanitizers, udp_sockets
 
 DICTIONARY = os.path.join(SOURCE, "tac_plus-ng", "sample", "radius-dict.cfg")
 SECRET = "radsecret"
@@ -133,7 +133,7 @@ class TakenUdpPort(DaemonTestCase):
         other = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.addCleanup(other.close)
         other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-        other.bind(("127.0.0.1", 0))
+        other.bind(("127.0.0.1", free_udp_port("127.0.0.1")))     # not ephemeral: no other socket gets it after close()
         other.settimeout(2.0)
         port = other.getsockname()[1]
         tcp = "\tlisten { address = $address port = $port }\n"
