@@ -1281,20 +1281,37 @@ class PasswordChangeAccess(TacPlusTestCase):
         self.assertEqual(self.chpass(d, "carol").statuses[-1], "PASS")
         self.assertEqual([e["type"] for e in stub.requests(type="CHPW")], ["CHPW"])
 
+    def time_window_daemon(self, top=""):
+        """A daemon whose ACL permits alice only before a minute boundary, and that boundary.
+
+        None if the daemon came up too late: the dialog starts 5 s before the boundary.
+        """
+        # the first minute that starts 10 s or more from now: 4 s to start the daemon, 5 s before the boundary for the dialog
+        start = (int(time.time() + 10) // 60 + 1) * 60
+        minute = time.gmtime(start).tm_min
+        d, stub = self.daemon_and_stub(
+            '\ttime zone = UTC\n\ttimespec = before-start { "%d,%d * * * *" }\n' % ((minute - 2) % 60, (minute - 1) % 60)
+            + "\tacl = in-time { time = before-start }\n" + top + "\tuser = alice { login = mavis acl = in-time }\n")
+        if time.time() > start - 5:
+            return None
+        time.sleep(start - 5 - time.time())
+        return d, stub, start
+
+    @staticmethod
+    def wait_after(start):
+        # eval_timespec() keeps its result until the second 1 of the next minute
+        while time.time() < start + 1:
+            time.sleep(max(0.0, min(1.0, start + 1 - time.time())))
+
     def test_time_acl_ends_during_the_password_change(self):
-        """The checks after the backend answer evaluate the ACL again: the result of the early check is not kept."""
+        """The checks after the backend answer evaluate the ACL again, also when the MAVIS user filter is that ACL."""
         for _ in range(3):
-            # the first minute that starts 10 s or more from now: 4 s to start the daemon, 5 s before the boundary for the dialog
-            start = (int(time.time() + 10) // 60 + 1) * 60
-            minute = time.gmtime(start).tm_min
-            d, stub = self.daemon_and_stub(
-                '\ttime zone = UTC\n\ttimespec = before-start { "%d,%d * * * *" }\n' % ((minute - 2) % 60, (minute - 1) % 60)
-                + "\tacl = in-time { time = before-start }\n\tuser = alice { login = mavis acl = in-time }\n")
-            stub.set(users={"alice": {"password": "pw", "new_password": "new"}}, hold=1)
-            # the stub holds an answer for 60 s at most (RELEASE_TIMEOUT): start the dialog shortly before the boundary
-            if time.time() > start - 5:
+            started = self.time_window_daemon("\tmavis user filter = in-time\n")
+            if not started:
                 continue
-            time.sleep(start - 5 - time.time())
+            d, stub, start = started
+            # the stub holds an answer for 60 s at most (RELEASE_TIMEOUT): the dialog starts shortly before the boundary
+            stub.set(users={"alice": {"password": "pw", "new_password": "new"}}, hold=1)
             with d.connect() as c:
                 s = c.session()
                 self.assertEqual(s.start(user="alice", action=2, authen_type=AUTHEN_TYPE_ASCII).status_name, "GETDATA")
@@ -1306,9 +1323,7 @@ class PasswordChangeAccess(TacPlusTestCase):
                     time.sleep(0.02)
                 # a CHPW request shows that the early check passed, before the start of the minute
                 if stub.requests():
-                    # eval_timespec() keeps its result until the second 1 of the next minute
-                    while time.time() < start + 1:
-                        time.sleep(max(0.0, min(1.0, start + 1 - time.time())))
+                    self.wait_after(start)
                     self.assertTrue(c.silent(0.1), "the stub answered before the release")
                     stub.release(1)
                     final = AuthenReply(s.recv())
@@ -1318,6 +1333,29 @@ class PasswordChangeAccess(TacPlusTestCase):
             self.fail("no early check before the minute of its configuration")
         self.assertEqual(final.status_name, "FAIL", final)
         self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("CHPW", "ACK")])
+
+    def test_time_acl_ends_after_the_login(self):
+        """The early check evaluates the ACL again: the result of the login check before the change is not kept."""
+        for _ in range(3):
+            started = self.time_window_daemon()
+            if not started:
+                continue
+            d, stub, start = started
+            stub.set(users={"alice": {"password": "pw", "new_password": "new", "mustchange": True}})
+            with d.connect() as c:
+                s = c.session()
+                self.assertEqual(s.start(user="alice", authen_type=AUTHEN_TYPE_ASCII).status_name, "GETPASS")
+                first = s.cont("pw")
+                # GETDATA for the old password shows that the login check passed, before the start of the minute
+                if first.status_name == "GETDATA":
+                    self.wait_after(start)
+                    r = s.dialog(first, {"GETDATA": ["pw", "new", "new"]})
+                    break
+                self.assertEqual(first.status_name, "FAIL", first)
+        else:
+            self.fail("no login check before the minute of its configuration")
+        self.assertEqual(r.statuses[-1], "FAIL", r)
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("AUTH", "ACK")])
 
 
 class MavisListValues(TacPlusTestCase):

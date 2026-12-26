@@ -806,6 +806,7 @@ static void do_chpass(tac_session *session)
     if (!session->flag_mavis_auth && ((!session->ctx->aaa_realm->mavis_login_prefetch && !session->user) || (session->user && pw_ix == PW_MAVIS))) {
 	// the reply of a wrong old password: no reject banner before the backend checks the password
 	if (session->user) {
+	    session->tac_acl_cache = NULL;	// a login before the change may have cached the ACLs
 	    session->access_precheck = 1;
 	    res = cfg_get_access(session, &hint);	// a regex match error here withholds CHPW in mavis_lookup()
 	    session->access_precheck = 0;
@@ -814,13 +815,13 @@ static void do_chpass(tac_session *session)
 		send_authen_reply(session, TAC_PLUS_AUTHEN_STATUS_FAIL, set_motd_banner(session, NULL), 0, NULL, 0, 0);
 		return;
 	    }
-	    session->tac_acl_cache = NULL;	// the checks after a successful change evaluate the ACLs again (time ACLs, scripts that set the context)
 	}
 	session->flag_mavis_auth = 1;
 	mavis_lookup(session, do_chpass, AV_V_TACTYPE_CHPW, PW_LOGIN);
 	return;
     }
 
+    session->tac_acl_cache = NULL;	// the checks after the backend answer evaluate the ACLs again (time ACLs, scripts that set the context)
     res = check_access(session, pwdat, session->password_new, &hint, &resp, &follow);
 
     if (res == TAC_PLUS_AUTHEN_STATUS_PASS)
