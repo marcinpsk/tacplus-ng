@@ -39,7 +39,6 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
 #define MAVIS_CTX_PRIVATE		\
 		char *hashdir;		\
 		char *hashfile;		\
-		char *hashfile_tmp;	\
 		int dir;		\
 		dev_t dir_dev;		\
 		ino_t dir_ino;		\
@@ -237,8 +236,6 @@ static int mavis_init_in(mavis_ctx *mcx)
     if (!mcx->hashdir)
 	logmsg("Warning: %s module lacks directory definition", MAVIS_name);
     else {
-	int fn;
-	pid_t pid;
 	size_t dirlen = strlen(mcx->hashdir);
 	while (dirlen > 1 && mcx->hashdir[dirlen - 1] == '/')
 	    dirlen--;
@@ -250,25 +247,12 @@ static int mavis_init_in(mavis_ctx *mcx)
 	// the module uses the directory of this check: the file names are relative to mcx->dir
 	mcx->dir = mavis_private_dir(MAVIS_name, mcx->hashdir);
 
-	mcx->hashfile_tmp = calloc(1, 39 + 1 + 2 * sizeof(pid) + 10 /* safety margin in case I've messed up counting characters */ );
-	pid = getpid();
-	mcx->hashfile_tmp[35] = '-';
-	tohex((u_char *) & pid, sizeof(pid), mcx->hashfile_tmp + 36);
-	memcpy(mcx->hashfile_tmp, mcx->hashfile_tmp + 36, 8);
-	fn = mcx->dir > -1 ? openat(mcx->dir, mcx->hashfile_tmp, O_CREAT | O_WRONLY | O_NOFOLLOW | O_NONBLOCK, 0600) : -1;
-	if (fn > -1) {
-	    close(fn);
-	    // without O_EXCL a file that is there opens also in a directory that the module cannot write to
-	    if (unlinkat(mcx->dir, mcx->hashfile_tmp, 0) && errno != ENOENT)
-		fn = -1;
-	}
-	if (fn < 0 && mcx->dir > -1)
-	    logerr("module %s: can't write to directory %s", MAVIS_name, mcx->hashdir);
+	int probe = mcx->dir > -1 ? mavis_private_probe(MAVIS_name, mcx->hashdir, mcx->dir) : -1;
 	struct stat st;
-	if (fn > -1 && fstat(mcx->dir, &st)) {
+	if (probe > -1 && fstat(mcx->dir, &st)) {
 	    logerr("module %s: can't use directory %s", MAVIS_name, mcx->hashdir);
-	    fn = -1;
-	} else if (fn > -1) {
+	    probe = -1;
+	} else if (probe > -1) {
 	    mcx->dir_dev = st.st_dev;
 	    mcx->dir_ino = st.st_ino;
 	}
@@ -276,18 +260,17 @@ static int mavis_init_in(mavis_ctx *mcx)
 	UNUSED_RESULT(setegid(mcx->egid));
 	UNUSED_RESULT(seteuid(mcx->euid));
 
-	if (fn < 0) {
+	if (probe < 0) {
 	    if (mcx->dir > -1)
 		close(mcx->dir);
 	    mcx->dir = -1;
 	    Xfree(&mcx->hashdir);
-	    Xfree(&mcx->hashfile_tmp);
 	    DebugOut(DEBUG_MAVIS);
 	    return MAVIS_INIT_ERR;
 	}
-	mcx->hashfile_tmp[2] = '/';
-	mcx->hashfile = calloc(1, 39 + 10 /* safety margin, see above */ );
-	memcpy(mcx->hashfile, mcx->hashfile_tmp, 3);
+	// "xx/<32 hex digits>" and its NUL
+	mcx->hashfile = Xcalloc(1, 36);
+	mcx->hashfile[2] = '/';
     }
 
     DebugOut(DEBUG_MAVIS);
@@ -390,7 +373,6 @@ static void mavis_drop_in(mavis_ctx *mcx)
 {
     Xfree(&mcx->hashdir);
     Xfree(&mcx->hashfile);
-    Xfree(&mcx->hashfile_tmp);
     if (mcx->dir > -1)
 	close(mcx->dir);
     mcx->dir = -1;
@@ -491,21 +473,7 @@ static int taint_write(mavis_ctx *mcx, char *taint)
     }
     char gen[TAINT_GEN_LEN + 1];
     tohex(r, sizeof(r), gen);
-    // "xx/<hash>-<generation>": a new name for each write, so a write of another process does not use it
-    char tmp[TAINT_NAME_SIZE + TAINT_GEN_LEN];
-    snprintf(tmp, sizeof(tmp), "%.35s-%s", taint, gen);
-    int res = -1;
-    int fn = openat(mcx->dir, tmp, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0600);
-    if (fn > -1) {
-	res = (Write(fn, gen, TAINT_GEN_LEN) != TAINT_GEN_LEN);
-	if (close(fn))
-	    res = -1;
-	if (!res)
-	    res = renameat(mcx->dir, tmp, mcx->dir, taint);
-	if (res)
-	    unlinkat(mcx->dir, tmp, 0);
-    }
-    return res ? -1 : 0;
+    return mavis_private_write(MAVIS_name, mcx->hashdir, mcx->dir, taint, gen, TAINT_GEN_LEN);
 }
 
 // a taint that is not in the file stays in this process: no cache for the user until a later write of the file
@@ -518,7 +486,8 @@ static void taint_set(mavis_ctx *mcx, char *taint)
 	    RB_search_and_delete(taint_failed, &key);
 	return;
     }
-    logerr("module %s: can't write %s/%s, no cache for its user in this process", MAVIS_name, mcx->hashdir, taint);
+    // taint_write() wrote the cause; errno can be of an earlier call (a short write sets none)
+    logmsg("module %s: can't write %s/%s, no cache for its user in this process", MAVIS_name, mcx->hashdir, taint);
     if (failed || taint_failed_full)
 	return;
     if (RB_count(taint_failed) < PENDING_MAX)
@@ -688,9 +657,6 @@ static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
 
     mcx->hashfile[0] = mcx->hashfile[3];
     mcx->hashfile[1] = mcx->hashfile[4];
-    mcx->hashfile_tmp[0] = mcx->hashfile[3];
-    mcx->hashfile_tmp[1] = mcx->hashfile[4];
-    memcpy(mcx->hashfile_tmp + 3, mcx->hashfile + 3, 32);
 
     UNUSED_RESULT(setegid(mcx->gid));
     UNUSED_RESULT(seteuid(mcx->uid));
@@ -707,29 +673,18 @@ static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
     } else if (match == PENDING_SAME && !no_write && !taint_failed_has(mcx, taint)
 	       && !mavis_private_subdir(MAVIS_name, mcx->hashdir, mcx->dir, mcx->hashfile, 1)) {
 	// an answer to a request before a removal for the user gets the name of the old generation
-	// a file that is already there keeps its owner and mode
-	unlinkat(mcx->dir, mcx->hashfile_tmp, 0);
-	int fn = openat(mcx->dir, mcx->hashfile_tmp, O_CREAT | O_EXCL | O_WRONLY, 0600);
-	if (fn > -1) {
-	    // av_array_to_char() writes a LF of a value as CR, av_char_to_array() reads it back as LF
-	    fd_set set;
-	    keep_set(&set);
-	    size_t len = av_array_to_char_len(*ac) + sizeof(CACHE_END);
-	    char *buf = Xcalloc(1, len);
-	    int l = av_array_to_char(*ac, buf, len, &set);
-	    int res = (l < 0);
-	    if (!res) {
-		memcpy(buf + l, CACHE_END, sizeof(CACHE_END) - 1);
-		l += sizeof(CACHE_END) - 1;
-		res = (l != Write(fn, buf, (size_t) l));
-	    }
-	    free(buf);
-	    res |= (-1 == close(fn));
-	    if (res)
-		unlinkat(mcx->dir, mcx->hashfile_tmp, 0);
-	    else
-		renameat(mcx->dir, mcx->hashfile_tmp, mcx->dir, mcx->hashfile);
+	// av_array_to_char() writes a LF of a value as CR, av_char_to_array() reads it back as LF
+	fd_set set;
+	keep_set(&set);
+	size_t len = av_array_to_char_len(*ac) + sizeof(CACHE_END);
+	char *buf = Xcalloc(1, len);
+	int l = av_array_to_char(*ac, buf, len, &set);
+	if (l > -1) {
+	    memcpy(buf + l, CACHE_END, sizeof(CACHE_END) - 1);
+	    l += sizeof(CACHE_END) - 1;
+	    mavis_private_write(MAVIS_name, mcx->hashdir, mcx->dir, mcx->hashfile, buf, (size_t) l);
 	}
+	free(buf);
     }
 
     UNUSED_RESULT(seteuid(mcx->euid));

@@ -20,7 +20,6 @@
 #include <signal.h>
 #include <dlfcn.h>
 #include <sys/time.h>
-#include <sys/uio.h>
 #include <unistd.h>
 
 #include "misc/io.h"
@@ -35,7 +34,6 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
 #define MAVIS_CTX_PRIVATE		\
 		char *hashdir;		\
 		char *hashfile;		\
-		char *hashfile_tmp;	\
 		int dir;		\
 		char *refusal_serial;	\
 		u_int blacklist_count;	\
@@ -65,8 +63,6 @@ static int mavis_init_in(mavis_ctx *mcx)
     if (!mcx->hashdir)
 	logmsg("Warning: %s module lacks directory definition", MAVIS_name);
     else {
-	int fn;
-	pid_t pid;
 	size_t dirlen = strlen(mcx->hashdir);
 	while (dirlen > 1 && mcx->hashdir[dirlen - 1] == '/')
 	    dirlen--;
@@ -78,36 +74,22 @@ static int mavis_init_in(mavis_ctx *mcx)
 	// the module uses the directory of this check: the file names are relative to mcx->dir
 	mcx->dir = mavis_private_dir(MAVIS_name, mcx->hashdir);
 
-	mcx->hashfile_tmp = calloc(1, 39 + 1 + 2 * sizeof(pid) + 10 /* safety margin in case I've messed up counting characters */ );
-	pid = getpid();
-	mcx->hashfile_tmp[35] = '-';
-	tohex((u_char *) & pid, sizeof(pid), mcx->hashfile_tmp + 36);
-	memcpy(mcx->hashfile_tmp, mcx->hashfile_tmp + 36, 8);
-	fn = mcx->dir > -1 ? openat(mcx->dir, mcx->hashfile_tmp, O_CREAT | O_WRONLY | O_NOFOLLOW | O_NONBLOCK, 0600) : -1;
-	if (fn > -1) {
-	    close(fn);
-	    // without O_EXCL a file that is there opens also in a directory that the module cannot write to
-	    if (unlinkat(mcx->dir, mcx->hashfile_tmp, 0) && errno != ENOENT)
-		fn = -1;
-	}
-	if (fn < 0 && mcx->dir > -1)
-	    logerr("module %s: can't write to directory %s", MAVIS_name, mcx->hashdir);
+	int probe = mcx->dir > -1 ? mavis_private_probe(MAVIS_name, mcx->hashdir, mcx->dir) : -1;
 
 	UNUSED_RESULT(setegid(mcx->egid));
 	UNUSED_RESULT(seteuid(mcx->euid));
 
-	if (fn < 0) {
+	if (probe < 0) {
 	    if (mcx->dir > -1)
 		close(mcx->dir);
 	    mcx->dir = -1;
 	    Xfree(&mcx->hashdir);
-	    Xfree(&mcx->hashfile_tmp);
 	    DebugOut(DEBUG_MAVIS);
 	    return MAVIS_INIT_ERR;
 	}
-	mcx->hashfile_tmp[2] = '/';
-	mcx->hashfile = calloc(1, 39 + 10 /* safety margin, see above */ );
-	memcpy(mcx->hashfile, mcx->hashfile_tmp, 3);
+	// "xx/<32 hex digits>" and its NUL
+	mcx->hashfile = Xcalloc(1, 36);
+	mcx->hashfile[2] = '/';
     }
 
     DebugOut(DEBUG_MAVIS);
@@ -187,7 +169,6 @@ static void mavis_drop_in(mavis_ctx *mcx)
 {
     Xfree(&mcx->hashdir);
     Xfree(&mcx->hashfile);
-    Xfree(&mcx->hashfile_tmp);
     if (mcx->dir > -1)
 	close(mcx->dir);
     mcx->dir = -1;
@@ -317,10 +298,6 @@ static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
     if (strcmp(t, AV_V_RESULT_FAIL))
 	return MAVIS_DOWN;
 
-    mcx->hashfile_tmp[0] = mcx->hashfile[3];
-    mcx->hashfile_tmp[1] = mcx->hashfile[4];
-    memcpy(mcx->hashfile_tmp + 3, mcx->hashfile + 3, 32);
-
     UNUSED_RESULT(setegid(mcx->gid));
     UNUSED_RESULT(seteuid(mcx->uid));
 
@@ -331,31 +308,21 @@ static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
 	i = read_count(fn);
 	close(fn);
     }
-    // a file that is already there keeps its owner and mode
-    if (private)
-	unlinkat(mcx->dir, mcx->hashfile_tmp, 0);
-    fn = private ? openat(mcx->dir, mcx->hashfile_tmp, O_CREAT | O_EXCL | O_WRONLY, 0600) : -1;
-    if (fn > -1) {
-	i++;
-	char buf[80];
-	int len = snprintf(buf, sizeof(buf), "count = %u\n", i);
-	UNUSED_RESULT(Write(fn, buf, len));
+    if (private) {
+	size_t len = (size_t) snprintf(NULL, 0, "count = %u\n", i + 1);
 	uint64_t hashbits = mcx->hashbits;
-	for (int j = 0; j < AV_A_ARRAYSIZE; j++) {
-	    char *t;
-	    if ((hashbits & 1) && (t = av_get(*ac, j))) {
-		struct iovec iov[4] = {
-		    {.iov_base = av_char[j].name,.iov_len = strlen(av_char[j].name) },
-		    {.iov_base = " = ",.iov_len = 3 },
-		    {.iov_base = t,.iov_len = strlen(t) },
-		    {.iov_base = "\n",.iov_len = 1 }
-		};
-		UNUSED_RESULT(Writev(fn, iov, 4));
-	    }
-	    hashbits >>= 1;
-	}
-	close(fn);
-	renameat(mcx->dir, mcx->hashfile_tmp, mcx->dir, mcx->hashfile);
+	for (int j = 0; j < AV_A_ARRAYSIZE; j++, hashbits >>= 1)
+	    if ((hashbits & 1) && av_get(*ac, j))
+		len += strlen(av_char[j].name) + 3 + strlen(av_get(*ac, j)) + 1;
+	size_t size = len + 1;
+	char *buf = Xcalloc(1, size);
+	char *b = buf + snprintf(buf, size, "count = %u\n", i + 1);
+	hashbits = mcx->hashbits;
+	for (int j = 0; j < AV_A_ARRAYSIZE; j++, hashbits >>= 1)
+	    if ((hashbits & 1) && av_get(*ac, j))
+		b += snprintf(b, size - (size_t) (b - buf), "%s = %s\n", av_char[j].name, av_get(*ac, j));
+	mavis_private_write(MAVIS_name, mcx->hashdir, mcx->dir, mcx->hashfile, buf, len);
+	free(buf);
     }
 
     UNUSED_RESULT(seteuid(mcx->euid));
