@@ -1217,6 +1217,20 @@ enable user acl = custom_enable_acl</screen>
               login, the user is given the option to change his password. This
               requires appropriate support in the MAVIS backend
               modules.</para>
+              <para>For a user that tac_plus knows before the password change
+              (a static user, or a user from <literal>prefetch</literal>),
+              tac_plus does the access checks of the user (ACL, NAS and NAC
+              restrictions, <literal>valid from</literal> and
+              <literal>valid until</literal>) before it sends the password
+              change to MAVIS. If a check fails, the password change fails and
+              MAVIS does not get it. The reply is the same as the reply to a
+              wrong old password, without the <literal>reject
+              banner</literal>, because no one checked the old password.
+              After MAVIS changes the password, tac_plus does the access
+              checks again (for example, a time window can end during the
+              change). For
+              a user that comes from the MAVIS reply to the password change,
+              the access checks come after the change.</para>
             </listitem>
             <listitem>
               <para><literal>mavis module =</literal><emphasis>module</emphasis><literal> { </literal> ...
