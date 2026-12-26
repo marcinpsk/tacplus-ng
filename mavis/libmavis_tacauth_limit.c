@@ -198,17 +198,17 @@ static void get_hash(mavis_ctx *mcx, av_ctx *ac, char *buf)
     DebugOut(DEBUG_MAVIS);
 }
 
-// The count is on the first line; the attribute lines after it can make the file longer than buf.
-static uint32_t read_count(int fn)
+// The count is on the first line; the attribute lines after it can make the file longer than buf. -1: a read error
+static int read_count(int fn, uint32_t *count)
 {
-    uint32_t i = 0;
     char buf[80];
     ssize_t len = Read(fn, buf, sizeof(buf) - 1);
-    if (len > 0) {
-	buf[len] = 0;
-	sscanf(buf, "count = %u", &i);
-    }
-    return i;
+    *count = 0;
+    if (len < 0)
+	return -1;
+    buf[len] = 0;
+    sscanf(buf, "count = %u", count);
+    return 0;
 }
 
 // the byte of the lock file for the count file: its first 7 hex digits, below 2^31 also for a 32-bit off_t
@@ -244,11 +244,19 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
     UNUSED_RESULT(seteuid(mcx->uid));
     fn = mavis_private_file(MAVIS_name, mcx->hashdir, mcx->dir, mcx->hashfile);
     int res = MAVIS_DOWN;
+    int unreadable = fn == -2;
     if (fn > -1) {
-	struct stat st = { 0 };
-	// after the blacklist period the count is not valid; mavis_recv_out() starts a new one
-	if (fstat(fn, &st) || st.st_mtime + mcx->blacklist_period >= io_now.tv_sec) {
-	    if (read_count(fn) >= mcx->blacklist_count) {
+	struct stat st;
+	if (fstat(fn, &st)) {
+	    logerr("module %s: can't read %s/%s", MAVIS_name, mcx->hashdir, mcx->hashfile);
+	    unreadable = 1;
+	} else if (st.st_mtime + mcx->blacklist_period >= io_now.tv_sec) {
+	    // after the blacklist period the count is not valid; mavis_recv_out() starts a new one
+	    uint32_t i;
+	    if (read_count(fn, &i)) {
+		logerr("module %s: can't read %s/%s", MAVIS_name, mcx->hashdir, mcx->hashfile);
+		unreadable = 1;
+	    } else if (i >= mcx->blacklist_count) {
 		av_setf(*ac, AV_A_USER_RESPONSE, "Authentication failure (banned for another %ld seconds) [id: %s]",
 			(long) (st.st_mtime + mcx->blacklist_period - io_now.tv_sec), mcx->hashfile + 3);
 		av_set(*ac, AV_A_RESULT, AV_V_RESULT_FAIL);
@@ -258,6 +266,14 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
 	    }
 	}
 	close(fn);
+    }
+    if (unreadable) {
+	// the module cannot read the count: the limit cannot apply, so the request does not go on
+	logmsg("module %s: can't read the failed-login count %s/%s, the request fails", MAVIS_name, mcx->hashdir, mcx->hashfile);
+	av_setf(*ac, AV_A_USER_RESPONSE, "Authentication failure (try again later) [id: %s]", mcx->hashfile + 3);
+	av_set(*ac, AV_A_RESULT, AV_V_RESULT_FAIL);
+	strset(&mcx->refusal_serial, av_get(*ac, AV_A_SERIAL));
+	res = MAVIS_FINAL;
     }
     UNUSED_RESULT(seteuid(mcx->euid));
     UNUSED_RESULT(setegid(mcx->egid));
@@ -324,11 +340,16 @@ static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
     int fn = private ? mavis_private_file(MAVIS_name, mcx->hashdir, mcx->dir, mcx->hashfile) : -1;
     uint32_t i = 0;
     struct stat st;
-    if (fn > -1 && (fstat(fn, &st) || st.st_mtime + mcx->blacklist_period >= io_now.tv_sec))
-	i = read_count(fn);
+    // a count that the module cannot read stays: a new file would start again at count 1
+    int unreadable = fn == -2 || (fn > -1 && fstat(fn, &st));
+    if (fn > -1 && !unreadable && st.st_mtime + mcx->blacklist_period >= io_now.tv_sec)
+	unreadable = read_count(fn, &i) < 0;
     if (fn > -1)
 	close(fn);
-    if (private) {
+    if (unreadable)
+	logmsg("module %s: can't read the failed-login count %s/%s, the count does not change", MAVIS_name, mcx->hashdir,
+	       mcx->hashfile);
+    else if (private) {
 	size_t len = (size_t) snprintf(NULL, 0, "count = %u\n", i + 1);
 	uint64_t hashbits = mcx->hashbits;
 	for (int j = 0; j < AV_A_ARRAYSIZE; j++, hashbits >>= 1)

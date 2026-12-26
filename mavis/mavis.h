@@ -221,7 +221,7 @@ struct av_ctx {
 typedef struct mavis_ctx mavis_ctx;
 struct sym;
 
-// the file of mavis_private_lock() in process pid; fd -1: not open
+// the file of mavis_private_lock() in process pid; a negative fd: not open
 struct mavis_lock_file {
     int fd;
     pid_t pid;
@@ -287,13 +287,14 @@ int mavis_av_valid(av_ctx *);
 int mavis_send_answer(mavis_ctx *, av_ctx **);
 // -1: an FTP or TACPLUS request without an attribute of its type gets RESULT ERROR
 int mavis_av_refuse_incomplete(av_ctx *);
-// a descriptor of path: a directory of the effective uid that no other user can write to, else -1; creates a missing one (mode 0700)
+// a descriptor of path: a directory of the effective uid that no other user can write to, else a negative value; creates a
+// missing one (mode 0700)
 int mavis_private_dir(char *, char *);
 // for the files "<2 characters>/<name>" (path) below directory descriptor at: the checks of mavis_private_dir() also for the
 // subdirectory and the file; a missing one gives -1 without a message; messages show dir/path
-// 0 if the subdirectory passes, create: make a missing one (mode 0700)
+// 0 if the subdirectory passes, create: make a missing one (mode 0700); -1 if the check fails, -2 after an error
 int mavis_private_subdir(char *, char *, int, char *, int);
-// a descriptor of the file for reading, else -1
+// a descriptor of the file for reading; -1 if it is missing or a check fails, -2 after an error (for example EMFILE)
 int mavis_private_file(char *, char *, int, char *);
 // 0 if the module can make a file in directory descriptor at; -1 with a message
 int mavis_private_probe(char *, char *, int);
