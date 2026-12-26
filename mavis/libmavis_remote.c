@@ -514,6 +514,24 @@ static void retransmit(struct query *q, int fd __attribute__((unused)))
     }
 }
 
+// the reply finds its request by the serial: a request without one, or with the serial of a pending request (a
+// "script in" can set or unset it), gets a new one
+static u_int unique_serial(mavis_ctx * mcx, av_ctx * ac)
+{
+    struct query q = {.ac = ac };
+    while (1) {
+	char *serial = av_get(ac, AV_A_SERIAL);
+	if (serial) {
+	    q.serial_crc = crc32_update(INITCRC32, (u_char *) serial, strlen(serial));
+	    if (!RB_search(mcx->retransmit, &q))
+		return q.serial_crc;
+	    logmsg("Warning: %s: serial %s is in use, the request gets a new one", MAVIS_name, serial);
+	    av_unset(ac, AV_A_SERIAL);
+	}
+	av_addserial(ac);
+    }
+}
+
 #define HAVE_mavis_send_in
 static int mavis_send_in(mavis_ctx * mcx, av_ctx ** ac)
 {
@@ -564,16 +582,16 @@ static int mavis_send_in(mavis_ctx * mcx, av_ctx ** ac)
 	    if (ra->backlog > rat->backlog)
 		ra = rat;
 	if (ra) {
+	    u_int serial_crc = unique_serial(mcx, *ac);
 	    ra->count_s++, ra->count_s_p++;
 	    result = av_send(*ac, udp_sock(mcx), &ra->sa, su_len(&ra->sa), ra->blowfish);
 	    if (result == MAVIS_DEFERRED) {
 		struct query *q = Xcalloc(1, sizeof(struct query));
-		char *serial = av_get(*ac, AV_A_SERIAL);
 		q->mcx = mcx;
 		q->ra = ra;
 		q->ac = *ac;
 		*ac = NULL;
-		q->serial_crc = crc32_update(INITCRC32, (u_char *) serial, strlen(serial));
+		q->serial_crc = serial_crc;
 		io_sched_add(mcx->io, q, (void *) retransmit, mcx->timeout, 0);
 		RB_insert(mcx->retransmit, q);
 		RB_insert(mcx->retransmit_by_app_ctx, q);
@@ -594,6 +612,7 @@ static int mavis_send_in(mavis_ctx * mcx, av_ctx ** ac)
 	int tries = mcx->tries;
 	char *v = NULL;
 	struct pollfd ufds[1];
+	unique_serial(mcx, *ac);
 	char *serial = av_get(*ac, AV_A_SERIAL);
 	av_ctx *avc = av_new(NULL, NULL);
 	int bad = 0;

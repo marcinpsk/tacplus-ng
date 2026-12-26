@@ -2308,3 +2308,91 @@ class Mavisd(DaemonTestCase):
         self.assertEqual(attributes(sock.recv(0x20000)).get(b"6"), b"ACK")
         self.assertEqual(os.path.getsize(count), 1)
 
+
+@needs_loopback_net
+class RemoteSerial(DaemonTestCase):
+    """Two requests with the same serial: each gets the reply to its own request."""
+
+    CONFIG = None
+
+    def test_requests_with_the_same_serial(self):
+        """A "script in" sets one serial for each request; the peer answers the second request first.
+
+        Before, the second request did not get into the retransmit tree: the first reply went to the first request,
+        and the second request did not end.
+        """
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", 0))
+        self.addCleanup(sock.close)
+        sock.settimeout(15)
+        serials = []
+
+        def serve():
+            got = []
+            while len(got) < 2:
+                data, addr = sock.recvfrom(65536)
+                got.append((attributes(data), addr))
+            for av, addr in reversed(got):
+                serials.append(av[b"21"])
+                av.update({b"6": b"ACK" if av[b"4"] == b"bob" else b"NAK", b"47": b"admins"})
+                sock.sendto(b"".join(b"%s %s\n" % kv for kv in av.items()), addr)
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        self.addCleanup(t.join, 15)
+        options = 'script in { set $$SERIAL = "same" }\n\t\ttimeout = 10\n\t\ttries = 1'
+        d = self.start_daemon(remote_module(f"address = 127.0.0.1 port = {sock.getsockname()[1]}", options=options))
+
+        def login(user):
+            try:
+                with d.connect(timeout=20.0) as c:
+                    return c.pap(user, "pw").status_name
+            except TimeoutError:
+                return "no reply"
+
+        self.assertEqual(concurrently(login, ["alice", "bob"]), ["FAIL", "PASS"])
+        t.join(15)
+        self.assertEqual(len(serials), 2)
+        self.assertEqual(len(set(serials)), 2, serials)
+
+
+    def test_request_without_a_serial(self):
+        """A "script in" unsets the serial: the module gives the request a new one, also without an event loop."""
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", 0))
+        self.addCleanup(sock.close)
+        sock.settimeout(0.2)
+        stop = threading.Event()
+        serials = []
+
+        def serve():
+            while not stop.is_set():
+                try:
+                    data, addr = sock.recvfrom(65536)
+                except TimeoutError:
+                    continue
+                av = attributes(data)
+                serials.append(av.get(b"21"))
+                av.update({b"6": b"ACK", b"47": b"admins"})
+                sock.sendto(b"".join(b"%s %s\n" % kv for kv in av.items()), addr)
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        self.addCleanup(t.join)
+        self.addCleanup(stop.set)
+        options = "script in { unset $$SERIAL }\n\t\ttimeout = 5\n\t\ttries = 1"
+        server = f"address = 127.0.0.1 port = {sock.getsockname()[1]}"
+        d = self.start_daemon(remote_module(server, options=options))
+        with d.connect(timeout=15.0) as c:
+            self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+        # mavistest calls the module without an event loop
+        module = remote_module(server, options=options.replace("$$", "$")).split(BACKEND)[0]
+        cfg = self.scratch_file("mavistest.cfg", "id = test {" + module + "}\n")
+        p = subprocess.run([os.path.join(prefix(), "bin", "mavistest"), cfg, "test", "TACPLUS", "alice", "pw"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=30, env=sanitizer_env(),
+                           check=False)
+        self.assertRegex(p.stderr.decode(errors="replace"), r"\nOutput attribute-value-pairs:\n(.*\n)*RESULT +ACK\n")
+        self.assertEqual(p.returncode, 0, p.stderr.decode(errors="replace")[-2000:])
+        self.assertEqual(len(serials), 2)
+        self.assertNotIn(None, serials)
+
