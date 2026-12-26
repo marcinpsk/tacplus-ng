@@ -29,6 +29,7 @@
 #include "misc/io.h"
 #include "debug.h"
 #include "log.h"
+#include "ids.h"
 #include "misc/strops.h"
 #include "misc/tohex.h"
 #include "misc/mymd5.h"
@@ -51,8 +52,6 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
 		int mab_cache_timeout;	\
 		uid_t uid;		\
 		gid_t gid;		\
-		uid_t euid;		\
-		gid_t egid;		\
 		uint64_t hashbits;
 
 #include "mavis.h"
@@ -175,8 +174,6 @@ static int mavis_init_in(mavis_ctx *mcx)
 {
     DebugIn(DEBUG_MAVIS);
 
-    mcx->euid = geteuid();
-    mcx->egid = getegid();
     if (!mcx->pending)
 	mcx->pending = RB_tree_new(pending_cmp, pending_free);
     if (!mcx->pending) {
@@ -189,34 +186,51 @@ static int mavis_init_in(mavis_ctx *mcx)
     else {
 	int fn;
 	pid_t pid;
+	struct mavis_ids ids;
+	char *msg = NULL;
 	size_t dirlen = strlen(mcx->hashdir);
 	while (dirlen > 1 && mcx->hashdir[dirlen - 1] == '/')
 	    dirlen--;
 	mcx->hashdir[dirlen] = 0;
 
-	UNUSED_RESULT(setegid(mcx->gid));
-	UNUSED_RESULT(seteuid(mcx->uid));
-
-	// the module uses the directory of this check: the file names are relative to mcx->dir
-	mcx->dir = mavis_private_dir(MAVIS_name, mcx->hashdir);
-
-	mcx->hashfile_tmp = calloc(1, 39 + 1 + 2 * sizeof(pid) + 10 /* safety margin in case I've messed up counting characters */ );
+	// the name of the probe file before the id change: Xcalloc() can log
+	mcx->hashfile_tmp = Xcalloc(1, 39 + 1 + 2 * sizeof(pid) + 10 /* safety margin in case I've messed up counting characters */ );
 	pid = getpid();
 	mcx->hashfile_tmp[35] = '-';
 	tohex((u_char *) & pid, sizeof(pid), mcx->hashfile_tmp + 36);
 	memcpy(mcx->hashfile_tmp, mcx->hashfile_tmp + 36, 8);
+
+	if (mavis_ids_switch(mcx->uid, mcx->gid, &ids)) {
+	    logmsg("Warning: %s module uses no directory", MAVIS_name);
+	    Xfree(&mcx->hashdir);
+	    Xfree(&mcx->hashfile_tmp);
+	    DebugOut(DEBUG_MAVIS);
+	    return MAVIS_INIT_ERR;
+	}
+
+	// the module uses the directory of this check: the file names are relative to mcx->dir
+	mcx->dir = mavis_private_dir(MAVIS_name, mcx->hashdir, &msg);
+
 	fn = mcx->dir > -1 ? openat(mcx->dir, mcx->hashfile_tmp, O_CREAT | O_WRONLY | O_NOFOLLOW | O_NONBLOCK, 0600) : -1;
+	int err_write = errno;
 	if (fn > -1) {
 	    close(fn);
 	    // without O_EXCL a file that is there opens also in a directory that the module cannot write to
-	    if (unlinkat(mcx->dir, mcx->hashfile_tmp, 0) && errno != ENOENT)
+	    if (unlinkat(mcx->dir, mcx->hashfile_tmp, 0) && errno != ENOENT) {
+		err_write = errno;
 		fn = -1;
+	    }
 	}
-	if (fn < 0 && mcx->dir > -1)
+	// log after the restore: syslog() can block
+	mavis_ids_restore(&ids);
+	if (msg) {
+	    logmsg("%s", msg);
+	    free(msg);
+	}
+	if (fn < 0 && mcx->dir > -1) {
+	    errno = err_write;
 	    logerr("module %s: can't write to directory %s", MAVIS_name, mcx->hashdir);
-
-	UNUSED_RESULT(setegid(mcx->egid));
-	UNUSED_RESULT(seteuid(mcx->euid));
+	}
 
 	if (fn < 0) {
 	    if (mcx->dir > -1)
@@ -442,11 +456,18 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
     }
     mcx->hashfile[0] = mcx->hashfile[3];
     mcx->hashfile[1] = mcx->hashfile[4];
-    UNUSED_RESULT(setegid(mcx->gid));
-    UNUSED_RESULT(seteuid(mcx->uid));
-    fn = mavis_private_file(MAVIS_name, mcx->hashdir, mcx->dir, mcx->hashfile);
-    UNUSED_RESULT(seteuid(mcx->euid));
-    UNUSED_RESULT(setegid(mcx->egid));
+    struct mavis_ids ids;
+    char *msg = NULL;
+    // without the ids of the module user, the request goes to the back-end
+    fn = -1;
+    if (!mavis_ids_switch(mcx->uid, mcx->gid, &ids)) {
+	fn = mavis_private_file(MAVIS_name, mcx->hashdir, mcx->dir, mcx->hashfile, &msg);
+	mavis_ids_restore(&ids);
+	if (msg) {
+	    logmsg("%s", msg);
+	    free(msg);
+	}
+    }
     if (fn > -1) {
 	struct stat st = { 0 };
 	av_ctx *a = NULL;
@@ -521,35 +542,50 @@ static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
     mcx->hashfile_tmp[1] = mcx->hashfile[4];
     memcpy(mcx->hashfile_tmp + 3, mcx->hashfile + 3, 32);
 
-    UNUSED_RESULT(setegid(mcx->gid));
-    UNUSED_RESULT(seteuid(mcx->uid));
-
     // a cache file has no VERDICT, so the next MAB for a MAC that the backend authorized asks the backend again
     char *tactype = av_get(*ac, AV_A_TACTYPE);
     int mab_verdict = tactype && !strcmp(tactype, AV_V_TACTYPE_MAB) && av_get(*ac, AV_A_VERDICT);
     // a removal only costs a backend request, so it does not need the identity of the request
-    if (av_get(*ac, AV_A_PASSWORD_MUSTCHANGE) || match == PENDING_OTHER || mab_verdict) {
+    int removal = av_get(*ac, AV_A_PASSWORD_MUSTCHANGE) || match == PENDING_OTHER || mab_verdict;
+    // the file content before the switch: the av_*() calls can write debug output
+    char *buf = NULL;
+    int l = -1;
+    if (!removal && match == PENDING_SAME) {
+	// av_array_to_char() writes a LF of a value as CR, av_char_to_array() reads it back as LF
+	fd_set set;
+	keep_set(&set);
+	size_t len = av_array_to_char_len(*ac) + sizeof(CACHE_END);
+	buf = Xcalloc(1, len);
+	l = av_array_to_char(*ac, buf, len, &set);
+	if (l > -1) {
+	    memcpy(buf + l, CACHE_END, sizeof(CACHE_END) - 1);
+	    l += sizeof(CACHE_END) - 1;
+	}
+    }
+
+    struct mavis_ids ids;
+    char *msg = NULL;
+    int err_unlink = 0;
+    // without the ids of the module user, the module writes and removes no file
+    if (mavis_ids_switch(mcx->uid, mcx->gid, &ids)) {
+	free(buf);
+	DebugOut(DEBUG_MAVIS);
+	return MAVIS_DOWN;
+    }
+
+    if (removal) {
 	// the next INFO asks the backend
-	if (!mavis_private_subdir(MAVIS_name, mcx->hashdir, mcx->dir, mcx->hashfile, 0) && unlinkat(mcx->dir, mcx->hashfile, 0) && errno != ENOENT)
-	    logerr("module %s: can't remove %s/%s", MAVIS_name, mcx->hashdir, mcx->hashfile);
-    } else if (match == PENDING_SAME && !mavis_private_subdir(MAVIS_name, mcx->hashdir, mcx->dir, mcx->hashfile, 1)) {
+	if (!mavis_private_subdir(MAVIS_name, mcx->hashdir, mcx->dir, mcx->hashfile, 0, &msg) && unlinkat(mcx->dir, mcx->hashfile, 0)
+	    && errno != ENOENT)
+	    err_unlink = errno;
+    } else if (match == PENDING_SAME && !mavis_private_subdir(MAVIS_name, mcx->hashdir, mcx->dir, mcx->hashfile, 1, &msg)) {
 	// a file that is already there keeps its owner and mode
 	unlinkat(mcx->dir, mcx->hashfile_tmp, 0);
 	int fn = openat(mcx->dir, mcx->hashfile_tmp, O_CREAT | O_EXCL | O_WRONLY, 0600);
 	if (fn > -1) {
-	    // av_array_to_char() writes a LF of a value as CR, av_char_to_array() reads it back as LF
-	    fd_set set;
-	    keep_set(&set);
-	    size_t len = av_array_to_char_len(*ac) + sizeof(CACHE_END);
-	    char *buf = Xcalloc(1, len);
-	    int l = av_array_to_char(*ac, buf, len, &set);
 	    int res = (l < 0);
-	    if (!res) {
-		memcpy(buf + l, CACHE_END, sizeof(CACHE_END) - 1);
-		l += sizeof(CACHE_END) - 1;
+	    if (!res)
 		res = (l != Write(fn, buf, (size_t) l));
-	    }
-	    free(buf);
 	    res |= (-1 == close(fn));
 	    if (res)
 		unlinkat(mcx->dir, mcx->hashfile_tmp, 0);
@@ -558,8 +594,17 @@ static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
 	}
     }
 
-    UNUSED_RESULT(seteuid(mcx->euid));
-    UNUSED_RESULT(setegid(mcx->egid));
+    // log after the restore: syslog() can block
+    mavis_ids_restore(&ids);
+    free(buf);
+    if (msg) {
+	logmsg("%s", msg);
+	free(msg);
+    }
+    if (err_unlink) {
+	errno = err_unlink;
+	logerr("module %s: can't remove %s/%s", MAVIS_name, mcx->hashdir, mcx->hashfile);
+    }
 
     DebugOut(DEBUG_MAVIS);
     return MAVIS_DOWN;
