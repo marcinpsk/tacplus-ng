@@ -107,37 +107,21 @@ static int udp_bind(sockaddr_union * sa)
 // *bad: the datagram is not whole attribute lines (av_char_to_array() would skip a part of it)
 static struct remote_addr_s *av_recv(mavis_ctx * mcx, av_ctx * ac, int sock, sockaddr_union * sa, int *bad)
 {
-    ssize_t buflen;
-    socklen_t salen = (socklen_t) sizeof(sockaddr_union);
+    socklen_t salen;
     struct remote_addr_s *ra = NULL;
-    a_char av_buffer[BUFSIZE_MAVIS / sizeof(a_char) + 1];
+    av_datagram av_buffer;
 
     DebugIn(DEBUG_MAVIS);
 
     av_clear(ac);
-    av_buffer->s[0] = 0;
 
-    buflen = Recvfrom(sock, av_buffer->s, BUFSIZE_MAVIS - 1, 0, &sa->sa, &salen);
+    ssize_t buflen = av_recv_datagram(sock, av_buffer, sa, &salen);
 
     if (buflen > 0) {
 	for (ra = mcx->remote_addr; ra && !su_equal(&ra->sa, sa); ra = ra->next);
 
-	if (ra) {
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Warray-bounds"
-	    av_buffer->s[buflen] = 0;
-#pragma GCC diagnostic pop
-	    if (ra->blowfish)
-		blowfish_dec(ra->blowfish, av_buffer, buflen);
-	    size_t len = (size_t) buflen;
-	    if (ra->blowfish) {
-		// av_send() encrypts the text and its NUL: a longer datagram has more text after a NUL, and is malformed
-		size_t t = strnlen(av_buffer->s, len);
-		if (t < len && blowfish_len(t + 1) == len)
-		    len = t;
-	    }
-	    *bad = av_wire_to_array(ac, av_buffer->s, len);
-	}
+	if (ra)
+	    *bad = av_datagram_to_array(ac, av_buffer, (size_t) buflen, ra->blowfish);
 	// the answer can hold a password
 	memwipe(av_buffer, (size_t) buflen);
     }

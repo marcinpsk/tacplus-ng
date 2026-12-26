@@ -1353,6 +1353,8 @@ session  required       pam_opendirectory.so</screen>
               this version. Little-endian peers do not change. The key setup is
               not standard Blowfish, so a standard Blowfish library cannot read
               the datagrams.</para>
+              <para>A request or a reply datagram can have at most 65534 bytes. The module does not send a longer
+              request. It refuses a longer reply, and a reply with a NUL byte, as a malformed reply.</para>
               <para>Communication via PF_UNIX sockets may only work if the
               host system supports anonymous binds for that protocol family.
               This works on Linux, which supports an abstract namespace which

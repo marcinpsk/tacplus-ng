@@ -114,11 +114,10 @@ void client_io(struct context *ctx, int cur)
 /* We have incoming data. */
     char *serial;
     int res;
-    ssize_t buflen;
     sockaddr_union sa;
-    socklen_t sinlen = (socklen_t) sizeof(sockaddr_union);
+    socklen_t sinlen;
     char *avt;
-    char buf[BUFSIZE_MAVIS];
+    av_datagram buf;
     av_ctx *avc;
     static struct query *q = NULL;
 
@@ -128,15 +127,9 @@ void client_io(struct context *ctx, int cur)
     Debug((DEBUG_PROC, "client_io\n"));
 
 /* Receive request from client */
-    buflen = Recvfrom(cur, buf, sizeof(buf) - 1, 0, &sa.sa, &sinlen);
+    ssize_t buflen = av_recv_datagram(cur, buf, &sa, &sinlen);
     if (buflen <= 0)
 	return;
-
-    buf[buflen] = 0;
-
-/* Decode data, if neccessary */
-    if (ctx->blowfish)
-	blowfish_dec(ctx->blowfish, (a_char *) buf, buflen);
 
 /* Check client IP address */
     res = acl_check(&sa);
@@ -149,7 +142,14 @@ void client_io(struct context *ctx, int cur)
     counter_query++, counter_p_query++;
 
     avc = av_new(NULL, NULL);
-    av_char_to_array(avc, buf, NULL);
+    // the same rules as for a reply in the remote module: a datagram that is not whole attribute lines is refused
+    if (av_datagram_to_array(avc, buf, (size_t) buflen, ctx->blowfish)) {
+	char ibuf[INET6_ADDRSTRLEN];
+	logmsg("Ignoring malformed query from %s", su_ntoa(&sa, ibuf, (socklen_t) sizeof(ibuf)));
+	counter_err++, counter_p_err++;
+	av_free(avc);
+	return;
+    }
     serial = av_get(avc, AV_A_SERIAL);
     if (!serial) {
 	char ibuf[INET6_ADDRSTRLEN];

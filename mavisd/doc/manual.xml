@@ -157,6 +157,10 @@ permit 192.168.0.5/32</screen>
         Little-endian peers do not change. The key setup is not standard
         Blowfish, so a standard Blowfish library cannot read the
         datagrams.</para>
+        <para>A request datagram can have at most 65534 bytes. <emphasis role="bold">mavisd</emphasis> refuses
+        a longer request, a request with a NUL byte and a request that is not whole attribute lines. It does not
+        answer such a request. With a blowfish key, only the padding can follow the NUL at the end of the
+        text.</para>
         <para>The <literal>listen</literal> directive may be used multiple
         times and is mandatory.</para>
       </listitem>

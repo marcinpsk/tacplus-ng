@@ -1943,8 +1943,9 @@ class BlowfishSizeLimit(DaemonTestCase):
         for n, p in zip(lengths, runs):
             with self.subTest(text=n):
                 self.assert_clean_exit(p, f"text of about {n} bytes")
-        # a text of 65528 to 65530 bytes fills the buffer of av_send() (65536 bytes); a longer one is not sent
-        self.assertEqual(max(sizes), 0x10000)
+        # the receivers read up to 65534 bytes: the largest padded datagram is 65532 bytes; a text of 65528 to 65530
+        # bytes (a datagram of 65536 bytes) is not sent
+        self.assertEqual(max(sizes), 65532)
 
     def test_request_that_is_not_sent_ends_at_once(self):
         """A request that av_send() cannot send ends at once: mavistest does not wait for a reply to it."""
@@ -1992,3 +1993,205 @@ class BlowfishSizeLimit(DaemonTestCase):
                 _, addr = self.sock.recvfrom(0x20000)
                 self.sock.sendto(bytes(i % 255 + 1 for i in range(n)), addr)
                 self.assert_clean_exit(run.result(), f"reply of {n} bytes")
+
+
+# the back-end of the mavisd tests: ACK with TACMEMBER admins for each request
+ECHO_BACKEND = r"""
+import sys
+lines = []
+for line in sys.stdin.buffer:
+    if line == b"=\n":
+        av = dict(item.split(b" ", 1) for item in lines if b" " in item)
+        av[b"6"], av[b"47"] = b"ACK", b"admins"
+        sys.stdout.buffer.write(b"".join(b"%s %s\n" % kv for kv in av.items()) + b"=0\n")
+        sys.stdout.buffer.flush()
+        lines = []
+    else:
+        lines.append(line.rstrip(b"\n"))
+"""
+
+ADMINS = """
+	group admins { }
+	ruleset {
+		rule admins { script { if (member == admins) { permit } } }
+	}
+"""
+
+
+def request(serial, user=b"alice"):
+    """A TACPLUS authentication request, as the remote module sends it."""
+    return b"0 TACPLUS\n4 %s\n49 AUTH\n8 pw\n21 %s\n" % (user, serial)
+
+
+def attributes(text):
+    return dict(line.split(b" ", 1) for line in text.split(b"\n") if b" " in line)
+
+
+def short_tmp(test):
+    """A scratch directory in /tmp, not in the work directory or TMPDIR: a unix socket path has at most 107 bytes."""
+    tmp = tempfile.mkdtemp(prefix="tactest-", dir="/tmp")
+    test.addCleanup(shutil.rmtree, tmp)
+    return tmp
+
+
+def remote_module(server, local=None, options="timeout = 5\n\t\ttries = 1"):
+    local = f'local address = "{local}"' if local else ""
+    return f"""
+	mavis module = remote {{
+		{local}
+		server {{ {server} }}
+		{options}
+	}}
+""" + BACKEND + ADMINS
+
+
+@unittest.skipUnless(LINUX, "the abstract unix socket namespace")
+class RemoteUnixSocket(DaemonTestCase):
+    """The remote module over a unix datagram socket."""
+
+    CONFIG = None
+
+    def setUp(self):
+        super().setUp()
+        self.tmp = short_tmp(self)
+
+    def login(self, d):
+        try:
+            with d.connect(timeout=15.0) as c:
+                return c.pap("alice", "pw").status_name
+        except TimeoutError:
+            return "no reply"
+
+    def test_reply_above_the_size_limit(self):
+        """A reply of more than 65534 bytes does not fit the buffer: its first 65534 bytes are not the reply.
+
+        The first 65534 bytes are whole lines; a MEMBEROF line that a deny rule matches comes after them.
+        """
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.addCleanup(sock.close)
+        sock.bind(os.path.join(self.tmp, "s"))
+        sock.settimeout(10)
+        policy = BACKEND + """
+	group admins { }
+	ruleset {
+		rule blocked { script { if (memberof == "cn=blocked,dc=example") { deny } } }
+		rule admins { script { if (member == admins) { permit } } }
+	}
+"""
+        d = self.start_daemon(remote_module(f'path = "{self.tmp}/s"', options="timeout = 30\n\t\ttries = 1")
+                              .split(BACKEND)[0] + policy)
+        for name, tail, status in (("65534 bytes", b"", "PASS"), ("more", b'1 "cn=blocked,dc=example"\n', "FAIL")):
+            with self.subTest(reply=name), ThreadPoolExecutor(1) as pool:
+                run = pool.submit(self.login, d)
+                data, addr = sock.recvfrom(0x20000)
+                av = attributes(data)
+                av.update({b"6": b"ACK", b"47": b"admins"})
+                reply = b"".join(b"%s %s\n" % kv for kv in av.items())
+                reply += b"17 " + b"x" * (65534 - len(reply) - 4) + b"\n"
+                self.assertEqual(len(reply), 65534)
+                sock.sendto(reply + tail, addr)
+                self.assertEqual(run.result(), status)
+
+
+
+@unittest.skipUnless(LINUX, "the abstract unix socket namespace")
+class Mavisd(DaemonTestCase):
+    """mavisd with the external module, between the remote module of tac_plus-ng or a test client and a back-end."""
+
+    CONFIG = None
+    REPLY_WAIT = 1.0    # a refused request gets no reply in this time; the reply to a request comes at once
+
+    def setUp(self):
+        super().setUp()
+        self.tmp = short_tmp(self)
+
+    def start_mavisd(self, key=None, env=None):
+        """mavisd on the unix path <tmp>/m; the path."""
+        backend = self.scratch_file("echo_backend.py", ECHO_BACKEND)
+        path = os.path.join(self.tmp, "m")
+        blowfish = f"blowfish key = {key.decode()}" if key else ""
+        cfg = self.scratch_file("mavisd.cfg", f"""id = mavisd {{
+	listen = {{ path = "{path}" {blowfish} }}
+	mavis module = external {{
+		childs min = 1
+		childs max = 1
+		exec = "{sys.executable}" "{sys.executable}" "-u" "{backend}"
+	}}
+}}
+""")
+        log = open(os.path.join(self.tmp, "mavisd.log"), "wb")
+        self.addCleanup(log.close)
+        p = subprocess.Popen([os.path.join(prefix(), "sbin", "mavisd"), cfg], stdin=subprocess.DEVNULL, stdout=log,
+                             stderr=log, env={**sanitizer_env(self.tmp), **(env or {})})
+        self.addCleanup(self.stop_mavisd, p)
+        deadline = time.monotonic() + 30
+        while not os.path.exists(path):
+            self.assertIsNone(p.poll(), "mavisd exited")
+            self.assertLess(time.monotonic(), deadline, "mavisd did not bind its path")
+            time.sleep(0.05)
+        return path
+
+    def stop_mavisd(self, p):
+        p.terminate()
+        try:
+            p.wait(30)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+        with open(os.path.join(self.tmp, "mavisd.log"), "rb") as f:
+            log = f.read().decode(errors="replace")
+        report = [line for line in log.splitlines() if "Sanitizer" in line or "runtime error" in line]
+        self.assertEqual(report, [], log[-2000:])
+
+    def client(self, name="c"):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.addCleanup(sock.close)
+        sock.bind(os.path.join(self.tmp, name))
+        sock.settimeout(self.REPLY_WAIT)
+        return sock
+
+    def replies(self, sock, key=None):
+        """The serials of the replies, until no reply comes for REPLY_WAIT."""
+        bf = Blowfish(key) if key else None
+        out = []
+        while True:
+            try:
+                data = sock.recv(0x20000)
+            except TimeoutError:
+                return out
+            out.append(attributes(bf.decrypt(data) if bf else data).get(b"21"))
+
+    def assert_refused(self, datagrams, key=None):
+        """mavisd answers the last datagram, a valid request, and none of the others (each is (name, datagram))."""
+        path = self.start_mavisd(key)
+        sock = self.client()
+        bf = Blowfish(key) if key else None
+        for name, data in datagrams:
+            with self.subTest(datagram=name):
+                sock.sendto(data, path)
+                last = request(b"valid-" + name.encode().replace(b" ", b"-"))
+                sock.sendto(bf.encrypt(last) if bf else last, path)
+                self.assertEqual(self.replies(sock, key), [attributes(last)[b"21"]])
+
+    def test_request_with_a_nul(self):
+        """A datagram with a NUL before its end is not whole attribute lines: mavisd refuses it, as the remote module
+        does."""
+        self.assert_refused([("NUL", request(b"nul") + b'\0' + b'1 "cn=other,dc=example"\n'),
+                             ("NUL in a value", request(b"nul-value") + b'1 "cn=x\0y"\n')])
+
+    @unittest.skipUnless(os.path.exists(LIBMAVIS), "no installed libmavis.so")
+    @unittest.skipIf(os.path.exists(LIBMAVIS) and sanitizers("lib/libmavis.so"),
+                     "a sanitizer build of libmavis.so needs the sanitizer runtime of the daemon")
+    def test_blowfish_request_with_text_after_its_nul(self):
+        """With blowfish, only the padding of av_send() may follow the NUL of the text."""
+        key = b"tactest"
+        bf = Blowfish(key)
+        data = bf.encrypt(request(b"after") + b'\0' + b'1 "cn=other,dc=example"\n')
+        self.assert_refused([("lines after the NUL", data)], key)
+
+    def test_request_above_the_size_limit(self):
+        """A datagram of more than 65534 bytes does not fit the buffer: mavisd refuses it, not only a part of it."""
+        text = request(b"long")
+        # the request and a COMMENT line, size bytes; the first 65534 bytes are whole lines but for the COMMENT
+        self.assert_refused([(f"{size} bytes", text + b"17 " + b"x" * (size - len(text) - 4) + b"\n")
+                             for size in (0xffff, 0x10000, 0x10010)])
