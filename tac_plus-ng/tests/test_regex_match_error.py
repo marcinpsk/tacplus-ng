@@ -1,0 +1,598 @@
+"""A PCRE2 regex and a value that is not UTF-8, or a match that stops with an error.
+
+A value with a byte that is not UTF-8 (a NAS sends bytes) made pcre2_match() stop with an error. The
+condition took the error as "no match", so a deny rule did not stop the command. Now a byte that is not
+UTF-8 matches no pattern item and the match goes on (PCRE2_MATCH_INVALID_UTF, PCRE2 10.36 and later).
+Another match error (for example the match limit) makes the request fail, in tac_plus-ng scripts, MAVIS
+scripts and the groups module filter.
+"""
+
+import os
+import re
+import shutil
+import struct
+import subprocess
+import tempfile
+
+import test_eap as eap
+from tactest import DaemonTestCase, Stub, needs_loopback_net, radius
+from tactest.daemon import prefix, sanitizer_env
+
+
+def mavistest_outputs(cfg, user, loop=1):
+    """The dump of each answer of mavistest to loop FTP requests of user, in one process."""
+    p = subprocess.run([os.path.join(prefix(), "bin", "mavistest"), "-l", str(loop), cfg, "test", "FTP", user, b"pw"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60, env=sanitizer_env(), check=False)
+    stderr = p.stderr.decode(errors="replace")
+    assert p.returncode == 0, stderr
+    outputs = [out.split("\nInput ", 1)[0] for out in stderr.split("\nOutput ")[1:]]
+    assert len(outputs) == loop, stderr
+    return outputs
+
+
+def mavistest_results(cfg, user, loop=1):
+    """The RESULT of each answer of mavistest to loop FTP requests of user, in one process."""
+    outputs = mavistest_outputs(cfg, user, loop)
+    found = [re.search(r"^RESULT\s+(\S+)$", out, re.M) for out in outputs]
+    assert all(found), outputs
+    return [m[1] for m in found]
+
+
+def mavistest(cfg, user):
+    """The RESULT of the answer of mavistest to an FTP request of user."""
+    return mavistest_results(cfg, user)[0]
+
+
+def invalid_utf(test):
+    """True if the build compiles with PCRE2_MATCH_INVALID_UTF (PCRE2 10.36 and later, see mavis/mavis_parse.c).
+
+    Without it, a byte that is not UTF-8 stops the match with an error, and the request fails.
+    """
+    cfg = test.scratch_file("probe.cfg", "id = test {\n\tregex-match-case = no\n\tmavis module = null {\n"
+                            "\t\tscript in { if ($USER =~ /^x/) { set $RESULT = ACK return } set $RESULT = NFD return }\n"
+                            "\t}\n}\n")
+    return mavistest(cfg, b"x\xff") == "ACK"
+
+# (a+)+$ backtracks without end on a long run of "a" with another character after it: pcre2_match()
+# stops at the match limit
+BACKTRACK = "a" * 40 + "!"
+
+# "regex-match-case = no" compiles the regexes with PCRE2_UTF
+POLICY = """
+	regex-match-case = no
+	profile shell {
+		script {
+			if (service == shell) {
+				if (cmd =~ /^clear/) {
+					if (!(cmd =~ /^clear (a+)+$$/)) permit
+					deny
+				}
+				if (cmd =~ /^reload/) deny
+				if (cmd =~ "^write") deny
+				if (cmd =~ /^debug (a+)+$$/) deny
+				permit
+			}
+		}
+	}
+	profile strict {
+		script {
+			if (service == shell) {
+				if (cmd =~ /^show ver/) permit
+				deny
+			}
+		}
+	}
+	user alice {
+		password login = clear alicepw
+	}
+	user bob {
+		password login = clear bobpw
+	}
+	ruleset {
+		rule { script { if (user == bob) { profile = strict permit } profile = shell permit } }
+	}
+"""
+
+
+class Command(DaemonTestCase):
+    CONFIG = POLICY
+
+    def author(self, *args, user="alice"):
+        return self.connect().author(user, ["service=shell"] + list(args)).status_name
+
+    def test_deny_regex_and_a_byte_that_is_not_utf8(self):
+        self.assertEqual(self.author("cmd=reload", b"cmd-arg=\xff"), "FAIL")
+        self.assertEqual(self.author("cmd=RELOAD", b"cmd-arg=caf\xe9"), "FAIL")
+
+    def test_permit_regex_and_a_byte_that_is_not_utf8(self):
+        expected = "PASS_ADD" if invalid_utf(self) else "FAIL"
+        self.assertEqual(self.author("cmd=show", b"cmd-arg=ver\xff", user="bob"), expected)
+        self.assertEqual(self.author("cmd=show", b"cmd-arg=\xff", user="bob"), "FAIL")
+
+    def test_posix_deny_regex_and_a_byte_that_is_not_utf8(self):
+        self.assertEqual(self.author("cmd=write", b"cmd-arg=\xff"), "FAIL")
+
+    def test_match_error_fails_the_request(self):
+        """The deny regex cannot decide: the request fails."""
+        self.assertEqual(self.author("cmd=debug", "cmd-arg=" + BACKTRACK), "FAIL")
+        self.wait_log("authorization", "deny")
+
+    def test_match_error_under_negation_fails_the_request(self):
+        """The negation of a condition that cannot decide does not hold either."""
+        self.assertEqual(self.author("cmd=clear", "cmd-arg=" + BACKTRACK), "FAIL")
+        self.assertEqual(self.author("cmd=clear", "cmd-arg=counters"), "PASS_ADD")
+
+    def test_other_commands(self):
+        self.assertEqual(self.author("cmd=show", "cmd-arg=version"), "PASS_ADD")
+        self.assertEqual(self.author("cmd=show", "cmd-arg=version", user="bob"), "PASS_ADD")
+        self.assertEqual(self.author("cmd=reload", "cmd-arg=in"), "FAIL")
+        self.assertEqual(self.author("cmd=debug", "cmd-arg=aaa"), "FAIL")
+        self.assertEqual(self.author("cmd=debug", "cmd-arg=all"), "PASS_ADD")
+
+
+class GroupsFilter(DaemonTestCase):
+    """A group filter that cannot decide about a group: the answer fails."""
+
+    CONFIG = None
+
+    BODY = """
+	mavis module = groups {
+		groups filter = not /^(a+)+$$/
+	}
+""" + Stub.module(childs=(1, 1)) + """
+	user backend = mavis
+	login backend = mavis
+	pap backend = mavis
+	group guest { }
+	profile shell { script { if (service == shell) permit } }
+	ruleset {
+		rule { script { if (member == guest) { profile = shell permit } } }
+	}
+"""
+
+    def test_filter(self):
+        d = self.start_daemon(self.BODY)
+        stub = Stub(d)
+        stub.set(users={"carol": {"password": "pw", "member": '"guest"'},
+                        "dave": {"password": "pw", "member": '"guest","%s"' % BACKTRACK}})
+        with d.connect() as c:
+            self.assertEqual(c.author("carol", ["service=shell", "cmd="]).status_name, "PASS_ADD")
+        with d.connect() as c:
+            self.assertEqual(c.author("dave", ["service=shell", "cmd="]).status_name, "FAIL")
+
+    @needs_loopback_net
+    def test_permit_if_authenticated(self):
+        """The refused answer is no "unknown user": "permit if-authenticated" does not apply."""
+        d = self.start_daemon(self.BODY + """
+	device trusting {
+		address = 127.0.10.1
+		key = tactest
+		permit if-authenticated = yes
+	}
+""")
+        Stub(d).set(users={"dave": {"password": "pw", "member": '"guest","%s"' % BACKTRACK}})
+        with d.connect(source="127.0.10.1") as c:
+            self.assertEqual(c.author("nobody", ["service=shell", "cmd="], authen_method=5).status_name, "PASS_ADD")
+        with d.connect(source="127.0.10.1") as c:
+            self.assertEqual(c.author("dave", ["service=shell", "cmd="], authen_method=5).status_name, "FAIL")
+
+    def test_cache_does_not_keep_the_refused_answer(self):
+        """The cache module between the auth module and the filter keeps no refused answer: the next request fails too."""
+        cfg = self.scratch_file("cache.cfg", """id = test {
+	regex-match-case = no
+	mavis module = auth { }
+	mavis module = cache { expire = 60 }
+	mavis module = groups { groups filter = not /^(a+)+$/ }
+	mavis module = null {
+		script in {
+			set $DBPASSWORD = pw
+			set $TACMEMBER = guest
+			if ($USER =~ /^dave$/) { set $TACMEMBER = "%s" }
+			return
+		}
+	}
+}
+""" % BACKTRACK)
+        self.assertEqual(mavistest_results(cfg, b"dave", loop=2), ["NAK", "NAK"])
+        self.assertEqual(mavistest_results(cfg, b"carol", loop=2), ["ACK", "ACK"])
+
+
+class MavisScript(DaemonTestCase):
+    """A MAVIS script: mavistest gives one request to the modules, without a daemon."""
+
+    CONFIG = None
+
+    SCRIPT = """id = test {
+	regex-match-case = no
+	mavis module = null {
+		script in {
+			if ($USER =~ /^blocked/) {
+				set $RESULT = NAK
+				return
+			}
+			if ($USER =~ /^debug(a+)+$/) {
+				set $RESULT = NAK
+				return
+			}
+			set $RESULT = ACK
+			return
+		}
+	}
+}
+"""
+
+    def result(self, user, script=None):
+        return mavistest(self.scratch_file("mavistest.cfg", script or self.SCRIPT), user)
+
+    def test_byte_that_is_not_utf8(self):
+        self.assertEqual(self.result(b"blocked\xff"), "NAK")
+
+    def test_match_error_fails_the_request(self):
+        self.assertEqual(self.result(("debug" + BACKTRACK).encode()), "NAK")
+
+    def test_script_out_cannot_change_the_answer(self):
+        """The answer of a script that cannot decide is refused: "script out" does not run on it."""
+        script = self.SCRIPT.replace("\t\tscript in {", "\t\tscript out { set $RESULT = ACK }\n\t\tscript in {")
+        self.assertEqual(self.result(("debug" + BACKTRACK).encode(), script), "NAK")
+        self.assertEqual(self.result(b"debugaaa", script), "ACK")
+
+    def test_auth_module_keeps_the_refused_answer(self):
+        """The auth module above does not make the refused answer a "not found" for the modules after it."""
+        script = self.SCRIPT.replace("\tmavis module = null {", "\tmavis module = auth { }\n\tmavis module = null {")
+        self.assertEqual(self.result(("debug" + BACKTRACK).encode(), script), "NAK")
+
+    def test_other_users(self):
+        self.assertEqual(self.result(b"alice\xff"), "ACK" if invalid_utf(self) else "NAK")
+        self.assertEqual(self.result(b"debugaaa"), "NAK")
+        self.assertEqual(self.result(b"debug"), "ACK")
+
+
+class LimitModule(DaemonTestCase):
+    """The limit module counts an answer that its own "script interim" refuses as a failed login."""
+
+    CONFIG = None
+
+    MAVISTEST = """id = test {
+	regex-match-case = no
+	mavis module = limit {
+		blacklist count = 1
+		script interim { if ($USER =~ /^debug(a+)+$/) { set $RESULT = NAK return } }
+	}
+	mavis module = null { script in { set $RESULT = ACK return } }
+}
+"""
+
+    BODY = """
+	regex-match-case = no
+	mavis module = limit {
+		blacklist count = 2
+		script interim { if ($$USER =~ /^(a+)+$$/) { set $$RESULT = NAK return } }
+	}
+""" + Stub.module(childs=(1, 1)) + """
+	acl all { permit }
+	mavis user filter = all
+	user backend = mavis
+	login backend = mavis
+	pap backend = mavis
+	ruleset {
+		rule { script { permit } }
+	}
+"""
+
+    def test_answer_of_the_module_below(self):
+        """mavistest: the null module below answers at once."""
+        cfg = self.scratch_file("limit.cfg", self.MAVISTEST)
+        outputs = mavistest_outputs(cfg, ("debug" + BACKTRACK).encode(), loop=2)
+        self.assertEqual([re.search(r"^RESULT\s+(\S+)$", out, re.M)[1] for out in outputs], ["NAK", "NAK"])
+        self.assertNotIn("blacklisted", outputs[0])
+        self.assertIn("client ip blacklisted", outputs[1])
+        # an explicit "return" of the script stays without the count of the module
+        outputs = mavistest_outputs(cfg, b"debugaaa", loop=2)
+        self.assertEqual([re.search(r"^RESULT\s+(\S+)$", out, re.M)[1] for out in outputs], ["NAK", "NAK"])
+        self.assertNotIn("blacklisted", outputs[1])
+        self.assertEqual(mavistest_results(cfg, b"debug", loop=2), ["ACK", "ACK"])
+
+    def test_answer_of_an_external_module(self):
+        """tac_plus-ng: the external module below answers later."""
+        d = self.start_daemon(self.BODY)
+        Stub(d).set(users={"carol": {"password": "pw"}, BACKTRACK: {"password": "pw"}})
+        with d.connect() as c:
+            self.assertEqual(c.pap("carol", "pw").status_name, "PASS")
+        for _ in range(2):
+            with d.connect() as c:
+                self.assertEqual(c.pap(BACKTRACK, "pw").status_name, "FAIL")
+        # the two refused answers blacklist the address
+        with d.connect() as c:
+            self.assertEqual(c.pap("carol", "pw").status_name, "FAIL")
+
+    def test_malformed_answer_of_an_external_module(self):
+        """A malformed list refuses the answer before the script runs: the module counts it too."""
+        d = self.start_daemon(self.BODY)
+        Stub(d).set(users={"carol": {"password": "pw"}, "bob": {"password": "pw", "member": '"ops" "admins"'}})
+        for user, status in (("carol", "PASS"), ("bob", "FAIL"), ("bob", "FAIL"), ("carol", "FAIL")):
+            with d.connect() as c:
+                self.assertEqual(c.pap(user, "pw").status_name, status, user)
+
+    def test_tacauth_limit(self):
+        """tacauth_limit counts the refused login: the next login of the user does not go to the backend."""
+        directory = tempfile.mkdtemp(prefix="tacauth-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, directory)
+        d = self.start_daemon(self.BODY.replace("mavis module = limit {\n\t\tblacklist count = 2",
+                                                'mavis module = tacauth_limit {\n\t\tdirectory = "%s"\n'
+                                                '\t\tblacklist count = 1' % directory))
+        stub = Stub(d)
+        stub.set(users={"carol": {"password": "pw"}, BACKTRACK: {"password": "pw"}})
+        for user in (BACKTRACK, BACKTRACK, "carol"):
+            with d.connect() as c:
+                self.assertEqual(c.pap(user, "pw").status_name, "FAIL" if user == BACKTRACK else "PASS")
+        self.assertEqual([(e["user"], e["result"]) for e in stub.requests() if e["type"] == "AUTH"],
+                         [(BACKTRACK, "ACK"), ("carol", "ACK")])
+
+
+class LogFilter(DaemonTestCase):
+    """A log filter decides about its log line only: a match error writes the line, and the request keeps its result."""
+
+    CONFIG = """
+	regex-match-case = no
+	log filtered {
+		destination = "$tmp/filtered.log"
+		filter { if (port =~ /^tty(a+)+$$/) deny }
+	}
+	authentication log = filtered
+	authorization log = filtered
+	accounting log = filtered
+	user alice { password pap = clear pw }
+	profile shell { script { if (service == shell) permit } }
+	ruleset {
+		rule { script { profile = shell permit } }
+	}
+"""
+
+    def requests(self, port):
+        c = self.connect()
+        self.assertEqual(c.pap("alice", "pw", port=port).status_name, "PASS")
+        self.assertEqual(c.author("alice", ["service=shell", "cmd="], port=port).status_name, "PASS_ADD")
+        self.assertEqual(c.acct("alice", ["service=shell", "cmd=x", "task_id=1"], port=port).status_name, "SUCCESS")
+
+    def test_match_error_writes_the_line(self):
+        self.requests("tty" + BACKTRACK)
+        self.requests("tty0")
+        text = self.wait_log("filtered", "\talice\ttty0\t127.0.0.1\tshell\tpermit")
+        for line in ("tty%s\t127.0.0.1\tpap login succeeded" % BACKTRACK,
+                     "tty%s\t127.0.0.1\tshell\tpermit" % BACKTRACK,
+                     "tty%s\t127.0.0.1\tstart\tshell\tx" % BACKTRACK):
+            self.assertIn(line, text)
+
+    def test_filter_drops_the_line(self):
+        self.requests("ttyaaa")
+        self.requests("tty0")
+        text = self.wait_log("filtered", "\talice\ttty0\t127.0.0.1\tshell\tpermit")
+        self.assertNotIn("ttyaaa", text)
+
+
+class LogFilterAfterMalformedAnswer(DaemonTestCase):
+    """A filter writes the line of a request with a malformed MAVIS answer; before, its "if" denied and dropped the line."""
+
+    CONFIG = Stub.module(childs=(1, 1)) + """
+	log filtered {
+		destination = "$tmp/filtered.log"
+		filter { if (port == tty9) deny }
+	}
+	authentication log = filtered
+	user backend = mavis
+	login backend = mavis
+	pap backend = mavis
+	ruleset {
+		rule { script { permit } }
+	}
+"""
+
+    def test_line_is_written(self):
+        stub = Stub(self.daemon)
+        stub.set(users={"bob": {"password": "pw", "member": '"ops" "admins"'},
+                        "carol": {"password": "pw"}})
+        self.assertEqual(self.connect().pap("bob", "pw").status_name, "FAIL")
+        self.assertEqual(self.connect().pap("carol", "pw", port="tty9").status_name, "PASS")
+        self.assertEqual(self.connect().pap("carol", "pw").status_name, "PASS")
+        text = self.wait_log("filtered", "\tcarol\ttty0\t")
+        self.assertIn("\tbob\ttty0\t", text)
+        self.assertNotIn("tty9", text)
+
+
+class MfaAcl(DaemonTestCase):
+    """A match error in the MFA ACL: the login fails, and the log says so."""
+
+    CONFIG = """
+	acl check { if (port =~ /^tty(a+)+$$/) permit }
+	user alice {
+		password pap = clear pw
+		mfa acl = check
+	}
+	ruleset {
+		rule { script { permit } }
+	}
+"""
+
+    def test_login_fails(self):
+        self.assertEqual(self.connect().pap("alice", "pw", port="tty" + BACKTRACK).status_name, "FAIL")
+        self.assertEqual(self.connect().pap("alice", "pw").status_name, "PASS")
+        text = self.wait_log("authentication", "\talice\ttty0\t")
+        self.assertIn("tty%s\t127.0.0.1\tpap login failed (denied)" % BACKTRACK, text)
+        self.assertNotIn("tty%s\t127.0.0.1\tpap login succeeded" % BACKTRACK, text)
+
+
+class EapMfaAcl(eap.EapTlsTestCase):
+    """EAP-TLS and a match error in the MFA ACL: Access-Reject, also for the retransmitted request."""
+
+    POLICY = "\tradius.access log = authentication\n" + eap.eap_policy(users="""
+\tacl check {
+\t\tif (user =~ /^(a+)+$$/) permit
+\t}
+\tuser "%s" {
+\t\tmfa acl = check
+\t\tprofile = eap-profile
+\t}
+""" % BACKTRACK)
+
+    def test_reject(self):
+        """The Access-Reject has the EAP-Failure and the Proxy-State of the request."""
+        cert = self.ca.issue("backtrack", "/CN=" + BACKTRACK)
+        c = self.radius("radsecret")
+        peer = eap.EapTlsPeer(c, self.ca, BACKTRACK, cert=cert, proxy_state=b"proxy-1")
+        _, reply = peer.handshake_reply()
+        identifier = radius.eap_from_reply(peer.last_request)[1]
+        for r in (reply, self.exchange_checked(c, peer.last_request)):
+            self.assertEqual(r.code_name, "Access-Reject", r)
+            self.assertEqual(struct.unpack("!BBH", radius.eap_from_reply(r)), (radius.EAP_FAILURE, identifier, 4))
+            self.assertEqual(r.get(radius.PROXY_STATE), [b"proxy-1"])
+        self.assertIn("radius eap-tls login failed (denied)", self.wait_log("authentication", BACKTRACK))
+
+
+@needs_loopback_net
+class RadiusMfaAcl(DaemonTestCase):
+    """RADIUS PAP and a match error in the MFA ACL: Access-Reject, and the log says so."""
+
+    UDP = True
+    CONFIG = """
+	radius.access log = authentication
+	include = "%s"
+	device radius-nas {
+		address = 127.0.0.6
+		key = tactest
+		radius.key = radsecret
+	}
+	acl check { if (user =~ /^(a+)+$$/) permit }
+	user "%s" {
+		password login = clear pw
+		password pap = login
+		mfa acl = check
+	}
+	user bob {
+		password login = clear pw
+		password pap = login
+		mfa acl = check
+	}
+	profile rad { script { permit } }
+	ruleset {
+		rule { script { profile = rad permit } }
+	}
+""" % (eap.DICTIONARY, BACKTRACK)
+
+    def test_reject(self):
+        c = self.radius("radsecret", source="127.0.0.6")
+        self.assertEqual(c.access_request("bob", "pw", message_authenticator=True).code_name, "Access-Accept")
+        r = c.access_request(BACKTRACK, "pw", message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Reject", r)
+        line = [l for l in self.wait_log("authentication", BACKTRACK).splitlines() if BACKTRACK in l]
+        self.assertIn("\tradius pap login failed (denied)\t", line[0])
+
+
+class MfaUserFilter(DaemonTestCase):
+    """A match error in "mavis user filter" at the MFA lookup: the login fails, and the log says so."""
+
+    CONFIG = Stub.module(childs=(1, 1)) + """
+	acl check { if (port =~ /^tty(a+)+$$/) deny  permit }
+	mavis user filter = check
+	user alice {
+		password login = clear pw
+		password pap = login
+		mfa = yes
+	}
+	ruleset {
+		rule { script { permit } }
+	}
+"""
+
+    def test_login_fails(self):
+        Stub(self.daemon).set(result={"MFA": "ACK"})
+        self.assertEqual(self.connect().pap("alice", "pw").status_name, "PASS")
+        self.assertEqual(self.connect().pap("alice", "pw", port="tty" + BACKTRACK).status_name, "FAIL")
+        line = [l for l in self.wait_log("authentication", BACKTRACK).splitlines() if BACKTRACK in l]
+        self.assertIn(" login failed (denied)", line[0])
+
+
+class PromptPass(DaemonTestCase):
+    """A match error in the prompt pass of the ruleset selects no prompt and does not decide about access."""
+
+    CONFIG = """
+	user alice {
+		password login = clear pw
+	}
+	ruleset {
+		rule {
+			script {
+				if (password == pw) permit
+				if (port =~ /^tty(a+)+$$/) message PASSWORD = "OTP: "
+				deny
+			}
+		}
+	}
+"""
+
+    def test_login(self):
+        r = self.connect().ascii_login("alice", "pw", port="tty" + BACKTRACK)
+        self.assertEqual(r.status_name, "PASS", r)
+
+
+class PromptBeforeTheError(DaemonTestCase):
+    """A prompt that the script set before the condition with the match error is not selected."""
+
+    CONFIG = """
+	acl check { if (port =~ /^tty(a+)+$$/) permit }
+	user alice {
+		password login = clear pw
+	}
+	user bob {
+		password login = clear pw
+		mfa acl = check
+	}
+	ruleset {
+		rule {
+			script {
+				message PASSWORD = "OTP: "
+				if (port =~ /^tty(a+)+$$/) permit
+				permit
+			}
+		}
+	}
+"""
+
+    def test_prompt(self):
+        banner = "User Access Verification\n\n"
+        self.assertEqual(self.connect().ascii_login("alice", "pw", port="tty" + BACKTRACK).prompts, [banner + "Password: "])
+        self.assertEqual(self.connect().ascii_login("alice", "pw").prompts, [banner + "OTP: "])
+
+    def test_prompt_after_a_match_error_in_the_mfa_acl(self):
+        """The match error in the MFA ACL comes first; the prompt pass has its own error and selects no prompt."""
+        banner = "User Access Verification\n\n"
+        self.assertEqual(self.connect().ascii_login("bob", "pw", port="tty" + BACKTRACK).prompts, [banner + "Password: "])
+        self.assertEqual(self.connect().ascii_login("bob", "pw").prompts, [banner + "OTP: "])
+
+
+class ChpwMfaAcl(DaemonTestCase):
+    """A match error in the MFA ACL before a password change: the change does not go to the backend.
+
+    The default "mavis user filter" has an "if", which denies after the error; this one permits.
+    """
+
+    CONFIG = Stub.module(childs=(1, 1)) + """
+	acl check { if (port =~ /^tty(a+)+$$/) permit }
+	acl all { permit }
+	mavis mfa acl = check
+	mavis user filter = all
+	user backend = mavis
+	login backend = mavis chpass
+	ruleset {
+		rule { script { permit } }
+	}
+"""
+
+    def test_no_change(self):
+        stub = Stub(self.daemon)
+        stub.set(users={"alice": {"password": "old", "new_password": "new"}})
+        r = self.connect().ascii_login("alice", "", data=["old", "new", "new"], port="tty" + BACKTRACK)
+        self.assertEqual(r.status_name, "FAIL", r)
+        self.assertEqual(stub.requests(type="CHPW"), [])
+        r = self.connect().ascii_login("alice", "", data=["old", "new", "new"])
+        self.assertEqual(r.status_name, "PASS", r)
+        self.assertEqual([e["result"] for e in stub.requests(type="CHPW")], ["ACK"])

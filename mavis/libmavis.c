@@ -448,6 +448,21 @@ void av_list_refuse(av_ctx *ac, int av_attribute, char *who)
     }
 }
 
+// The answer fails, also an ERR answer, as one with a malformed list: the scripts and modules after this one, and the
+// application, refuse it
+void av_refuse_answer(av_ctx *ac)
+{
+    av_set(ac, AV_A_TACMEMBER, "\n");
+    av_set(ac, AV_A_RESULT, AV_V_RESULT_FAIL);
+}
+
+// 1 if the answer is refused: a FAIL with a malformed list, see av_refuse_answer()
+int av_answer_refused(av_ctx *ac)
+{
+    char *r = av_get(ac, AV_A_RESULT);
+    return r && !strcmp(r, AV_V_RESULT_FAIL) && av_lists_check(ac) > -1;
+}
+
 // Make the list in av_attribute malformed and the answer a FAIL, also an ERR answer; a list never has a LF, so its
 // readers refuse it too
 void av_list_set_malformed(av_ctx *ac, int av_attribute, char *who)
