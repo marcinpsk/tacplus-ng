@@ -38,6 +38,7 @@ static void usage(void)
 struct query {
     char *serial;
     sockaddr_union sa;
+    socklen_t salen;
     int fd;
     u_int serial_crc;
 };
@@ -98,7 +99,7 @@ static void mavis_io(struct context *ctx)
 
     ctx = io_get_ctx(io, q->fd);
 /* Send answer to client */
-    av_send(avc, q->fd, &q->sa, ctx->blowfish);
+    av_send(avc, q->fd, &q->sa, q->salen, ctx->blowfish);
 
 /* Remove query from deferred queue */
     RB_delete(deferred_by_serial, r);
@@ -194,6 +195,7 @@ void client_io(struct context *ctx, int cur)
     case MAVIS_DEFERRED:
 	Debug((DEBUG_PROC, "mavis_send yields DEFERRED\n"));
 	q->sa = sa;
+	q->salen = sinlen;
 	q->fd = cur;
 	q->serial = Xstrdup(serial);
 	RB_insert(deferred_by_serial, q);
@@ -214,7 +216,7 @@ void client_io(struct context *ctx, int cur)
 	    av_unset(avc, AV_A_PASSWORD);
 	    av_unset(avc, AV_A_DBPASSWORD);
 	}
-	av_send(avc, cur, &sa, ctx->blowfish);
+	av_send(avc, cur, &sa, sinlen, ctx->blowfish);
 	counter_answered++, counter_p_answered++;
     }
 

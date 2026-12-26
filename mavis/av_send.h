@@ -20,7 +20,7 @@
 // a receive buffer for a datagram: AV_DATAGRAM_MAX bytes, one more to see a longer datagram, and a NUL
 typedef a_char av_datagram[(AV_DATAGRAM_MAX + 1) / sizeof(a_char) + 1];
 
-int av_send(av_ctx *, int, sockaddr_union *, struct blowfish_ctx *);
+int av_send(av_ctx *, int, sockaddr_union *, socklen_t, struct blowfish_ctx *);
 ssize_t av_recv_datagram(int, av_datagram, sockaddr_union *, socklen_t *);
 int av_datagram_to_array(av_ctx *, av_datagram, size_t, struct blowfish_ctx *);
 

@@ -43,6 +43,8 @@ struct remote_addr_s;
 	int rebalance;				\
 	int request_count;			\
 	sockaddr_union *local_addr;		\
+	char *bound_path;			\
+	pid_t bound_pid;			\
 	struct remote_addr_s *remote_addr;	\
 	rb_tree_t *retransmit;			\
 	rb_tree_t *retransmit_by_app_ctx;	\
@@ -79,29 +81,64 @@ struct query {
     u_int serial_crc;
 };
 
-static int udp_bind(sockaddr_union * sa)
+// the suffix of a local unix path: "." and the process ID
+#define PID_SUFFIX_MAX 12
+
+static int udp_bind(mavis_ctx * mcx)
 {
     int s;
+    sockaddr_union su = *mcx->local_addr;
+    socklen_t len = su_len(&su);
 #ifdef DEBUG
     char buf[INET6_ADDRSTRLEN];
 #endif
 
-    Debug((DEBUG_MAVIS, "+ %s (%s:%u)\n", __func__, su_ntoa(sa, buf, (int) sizeof(buf)), (unsigned) su_get_port(sa)));
+#ifdef AF_UNIX
+    if (su.sa.sa_family == AF_UNIX) {
+	size_t n = strlen(su.sun.sun_path);
+	if (n) {
+	    // each process binds a path of its own; a path of an earlier process with this process ID is stale
+	    snprintf(su.sun.sun_path + n, sizeof(su.sun.sun_path) - n, ".%ld", (long) getpid());
+#ifdef WITH_SUN_LEN
+	    su.sun.sun_len = strlen(su.sun.sun_path) + 1;
+#endif
+	    unlink(su.sun.sun_path);
+	} else			// autobind: the kernel selects an abstract address of this socket (Linux)
+	    len = (socklen_t) sizeof(sa_family_t);
+    }
+#endif
 
-    if ((s = su_socket(sa->sa.sa_family, SOCK_DGRAM, 0)) < 0) {
+    Debug((DEBUG_MAVIS, "+ %s (%s:%u)\n", __func__, su_ntoa(&su, buf, (int) sizeof(buf)), (unsigned) su_get_port(&su)));
+
+    if ((s = su_socket(su.sa.sa_family, SOCK_DGRAM, 0)) < 0) {
 	Debug((DEBUG_MAVIS, "- %s: socket() failed\n", __func__));
 	return -1;
     }
     fcntl(s, F_SETFD, fcntl(s, F_GETFD, 0) | FD_CLOEXEC);
     // not su_bind(): with its SO_REUSEADDR, Linux can give this socket the port of another such socket, and its replies
-    if (bind(s, &sa->sa, su_len(sa)) < 0) {
+    if (bind(s, &su.sa, len) < 0) {
+	logerr("%s: bind", MAVIS_name);
 	close(s);
 	Debug((DEBUG_MAVIS, "- %s: bind() failed\n", __func__));
 	return -1;
     }
+#ifdef AF_UNIX
+    if (su.sa.sa_family == AF_UNIX && su.sun.sun_path[0]) {
+	strset(&mcx->bound_path, su.sun.sun_path);
+	mcx->bound_pid = getpid();
+    }
+#endif
 
     DebugOut(DEBUG_MAVIS);
     return s;
+}
+
+// remove the path that this process bound; a child process after fork() has the path of its parent
+static void udp_unlink(mavis_ctx * mcx)
+{
+    if (mcx->bound_path && mcx->bound_pid == getpid())
+	unlink(mcx->bound_path);
+    Xfree(&mcx->bound_path);
 }
 
 // *bad: the datagram is not whole attribute lines (av_char_to_array() would skip a part of it)
@@ -163,17 +200,14 @@ static void udp_error(mavis_ctx * mcx, int cur)
     logmsg("Warning: %s: no events for socket %d, the next request opens a new one", MAVIS_name, cur);
     io_close(mcx->io, cur);
     mcx->sock = -1;
-#ifdef AF_UNIX
-    if (mcx->local_addr->sa.sa_family == AF_UNIX && mcx->local_addr->sun.sun_path[0])	// udp_open() binds the path again
-	unlink(mcx->local_addr->sun.sun_path);
-#endif
+    udp_unlink(mcx);
 }
 
 static void mavis_io(mavis_ctx *, int);
 
 static void udp_open(mavis_ctx * mcx)
 {
-    mcx->sock = udp_bind(mcx->local_addr);
+    mcx->sock = udp_bind(mcx);
 
     Debug((DEBUG_PROC, "bound to socket %d\n", mcx->sock));
     if (mcx->io && mcx->sock > -1) {
@@ -269,6 +303,13 @@ static int mavis_parse_in(mavis_ctx * mcx, struct sym *sym)
 		mcx->local_addr = Xcalloc(1, sizeof(sockaddr_union));
 	    if (su_pton(mcx->local_addr, sym->buf))
 		parse_error(sym, "Expected a local address, but got '%s'", sym->buf);
+#ifdef AF_UNIX
+	    if (mcx->local_addr->sa.sa_family == AF_UNIX) {
+		size_t path_max = sizeof(mcx->local_addr->sun.sun_path) - PID_SUFFIX_MAX;
+		if (strlen(sym->buf) > path_max)
+		    parse_error(sym, "local address: the path '%s' is too long, at most %d bytes", sym->buf, (int) path_max);
+	    }
+#endif
 	    sym_get(sym);
 	    continue;
 	case S_rebalance:
@@ -374,6 +415,7 @@ static void mavis_drop_in(mavis_ctx * mcx)
 	io_close(mcx->io, mcx->sock);
     else if (mcx->sock > -1)
 	close(mcx->sock);
+    udp_unlink(mcx);
     for (ra = mcx->remote_addr; ra; ra = rat) {
 	rat = ra->next;
 	if (ra->blowfish)
@@ -467,7 +509,7 @@ static void retransmit(struct query *q, int fd __attribute__((unused)))
 		ra = rat;
 	q->ra = ra;
 	ra->count_s++, ra->count_s_p++;
-	if (MAVIS_DEFERRED == av_send(q->ac, udp_sock(q->mcx), &ra->sa, ra->blowfish))
+	if (MAVIS_DEFERRED == av_send(q->ac, udp_sock(q->mcx), &ra->sa, su_len(&ra->sa), ra->blowfish))
 	    ra->backlog++, q->counted = 1;
     }
 }
@@ -523,7 +565,7 @@ static int mavis_send_in(mavis_ctx * mcx, av_ctx ** ac)
 		ra = rat;
 	if (ra) {
 	    ra->count_s++, ra->count_s_p++;
-	    result = av_send(*ac, udp_sock(mcx), &ra->sa, ra->blowfish);
+	    result = av_send(*ac, udp_sock(mcx), &ra->sa, su_len(&ra->sa), ra->blowfish);
 	    if (result == MAVIS_DEFERRED) {
 		struct query *q = Xcalloc(1, sizeof(struct query));
 		char *serial = av_get(*ac, AV_A_SERIAL);
@@ -564,7 +606,7 @@ static int mavis_send_in(mavis_ctx * mcx, av_ctx ** ac)
 		    ra = rat;
 	    // av_send() gives MAVIS_DEFERRED for a sent request: a request it did not send gets no reply
 	    if ((!tries && mcx->tries)
-		|| (ra->backlog++, MAVIS_DEFERRED != av_send(*ac, mcx->sock, &ra->sa, ra->blowfish))) {
+		|| (ra->backlog++, MAVIS_DEFERRED != av_send(*ac, mcx->sock, &ra->sa, su_len(&ra->sa), ra->blowfish))) {
 		av_set(*ac, AV_A_RESULT, AV_V_RESULT_ERROR);
 		av_set(*ac, AV_A_COMMENT, "timed out");
 		Debug((DEBUG_MAVIS, "- %s = 0 (sync)\n", __func__));

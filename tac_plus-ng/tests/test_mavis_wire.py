@@ -17,9 +17,9 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
-from tactest import (LINUX, DaemonTestCase, Stub, Syslog, concurrently, cpu_bound_connection, detect,
+from tactest import (LINUX, DaemonTestCase, Stub, Syslog, concurrently, config, cpu_bound_connection, detect,
                      needs_loopback_net, needs_syslog, prefix, syslog_outside, tacacs)
-from tactest.daemon import sanitizer_env, sanitizers
+from tactest.daemon import parse_only, sanitizer_env, sanitizers
 import test_mavis
 from test_mavis import BACKEND, PERMIT, TEE_IDS, worker_leaks
 
@@ -1897,7 +1897,7 @@ class BlowfishSizeLimit(DaemonTestCase):
         self.sock.settimeout(10)
 
     def mavistest(self, name, options="", password=b"pw", timeout=1, tries=1):
-        # each client has its own local address: without one, all bind the same abstract address
+        # a local address: the source path (with the process ID as suffix) shows which run sent a datagram
         cfg = self.scratch_file(name + ".cfg", f"""id = test {{
 	mavis module = remote {{
 		local address = "{self.tmp}/{name}"
@@ -1956,7 +1956,7 @@ class BlowfishSizeLimit(DaemonTestCase):
             while not stop.is_set():
                 try:
                     data, addr = self.sock.recvfrom(0x20000)
-                    senders[addr] = len(data)
+                    senders[addr.rsplit(".", 1)[0]] = len(data)
                 except TimeoutError:
                     continue
 
@@ -2027,6 +2027,38 @@ def attributes(text):
     return dict(line.split(b" ", 1) for line in text.split(b"\n") if b" " in line)
 
 
+class UnixPeer:
+    """A unix datagram socket in self.tmp, which answers each request with ACK and TACMEMBER admins in a thread.
+
+    self.sources gets the source address of each request.
+    """
+
+    def unix_peer(self, name="s"):
+        self.sources = []
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.addCleanup(sock.close)
+        sock.bind(os.path.join(self.tmp, name))
+        sock.settimeout(0.2)
+        stop = threading.Event()
+
+        def serve():
+            while not stop.is_set():
+                try:
+                    data, addr = sock.recvfrom(0x20000)
+                except TimeoutError:
+                    continue
+                self.sources.append(addr)
+                av = attributes(data)
+                av.update({b"6": b"ACK", b"47": b"admins"})
+                sock.sendto(b"".join(b"%s %s\n" % kv for kv in av.items()), addr)
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        self.addCleanup(t.join)
+        self.addCleanup(stop.set)
+        return os.path.join(self.tmp, name)
+
+
 def short_tmp(test):
     """A scratch directory in /tmp, not in the work directory or TMPDIR: a unix socket path has at most 107 bytes."""
     tmp = tempfile.mkdtemp(prefix="tactest-", dir="/tmp")
@@ -2046,10 +2078,11 @@ def remote_module(server, local=None, options="timeout = 5\n\t\ttries = 1"):
 
 
 @unittest.skipUnless(LINUX, "the abstract unix socket namespace")
-class RemoteUnixSocket(DaemonTestCase):
-    """The remote module over a unix datagram socket."""
+class RemoteUnixSocket(UnixPeer, DaemonTestCase):
+    """The remote module over a unix datagram socket: each process has its own reply address."""
 
     CONFIG = None
+    TWO_WORKERS = "\tspawn { instances min = 2 instances max = 2 users min = 1 users max = 1 }\n"
 
     def setUp(self):
         super().setUp()
@@ -2061,6 +2094,46 @@ class RemoteUnixSocket(DaemonTestCase):
                 return c.pap("alice", "pw").status_name
         except TimeoutError:
             return "no reply"
+
+    def test_two_daemons_without_a_local_address(self):
+        """Without "local address", each process binds an address that the kernel selects (autobind).
+
+        Before, each process bound the same abstract address of zero bytes, so only the first could bind it.
+        """
+        server = f'path = "{self.unix_peer()}"'
+        daemons = [self.start_daemon(remote_module(server)) for _ in range(2)]
+        self.assertEqual([self.login(d) for d in daemons], ["PASS", "PASS"])
+        self.assertEqual(len(set(self.sources)), 2, self.sources)
+
+    def test_two_workers_with_a_local_path(self):
+        """With "local address" set to a path, each worker binds the path with its process ID as suffix."""
+        server = f'path = "{self.unix_peer()}"'
+        local = os.path.join(self.tmp, "c")
+        d = self.start_daemon(remote_module(server, local), spawnd=self.TWO_WORKERS)
+        deadline = time.monotonic() + 10
+        while len(d.workers()) != 2 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(len(d.workers()), 2)
+        # one user for each worker: the second connection goes to the other worker
+        with d.connect(timeout=15.0) as first:
+            self.assertEqual(first.pap("alice", "pw").status_name, "PASS")
+            self.assertEqual(self.login(d), "PASS")
+        self.assertEqual(sorted(set(self.sources)), sorted(f"{local}.{pid}" for pid in d.workers()))
+
+    def test_local_path_after_a_restart(self):
+        """A worker removes the path that it bound when it ends, and the next worker binds a path of its own."""
+        server = f'path = "{self.unix_peer()}"'
+        local = os.path.join(self.tmp, "c")
+        for n in range(2):
+            with self.subTest(daemon=n):
+                d = self.start_daemon(remote_module(server, local))
+                self.assertEqual(self.login(d), "PASS")
+                # the checks of the end of the test, now: the test stops the daemon
+                problems = d.baseline.check() + d.stop(remove=False)
+                problems += ["after stop: " + p for p in d.baseline.shutdown()]
+                d.baseline = None
+                self.assertEqual(problems, [])
+                self.assertEqual(sorted(name for name in os.listdir(self.tmp) if name.startswith("c")), [])
 
     def test_reply_above_the_size_limit(self):
         """A reply of more than 65534 bytes does not fit the buffer: its first 65534 bytes are not the reply.
@@ -2092,6 +2165,13 @@ class RemoteUnixSocket(DaemonTestCase):
                 sock.sendto(reply + tail, addr)
                 self.assertEqual(run.result(), status)
 
+    def test_local_path_too_long(self):
+        """The path and its suffix must fit a unix socket address."""
+        local = "/tmp/" + "x" * 100
+        body = remote_module('path = "/tmp/s"', local)
+        code, out = parse_only(self.scratch_file("long.cfg", config.render(body=body)))
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("local address", out)
 
 
 @unittest.skipUnless(LINUX, "the abstract unix socket namespace")
@@ -2195,3 +2275,11 @@ class Mavisd(DaemonTestCase):
         # the request and a COMMENT line, size bytes; the first 65534 bytes are whole lines but for the COMMENT
         self.assert_refused([(f"{size} bytes", text + b"17 " + b"x" * (size - len(text) - 4) + b"\n")
                              for size in (0xffff, 0x10000, 0x10010)])
+
+    def test_remote_module_without_a_local_address(self):
+        """tac_plus-ng through mavisd without "local address": mavisd answers to the autobind address of each daemon."""
+        server = f'path = "{self.start_mavisd()}"'
+        daemons = [self.start_daemon(remote_module(server)) for _ in range(2)]
+        for d in daemons:
+            with d.connect(timeout=15.0) as c:
+                self.assertEqual(c.pap("alice", "pw").status_name, "PASS")

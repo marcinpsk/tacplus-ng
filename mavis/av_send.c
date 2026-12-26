@@ -24,7 +24,8 @@
 
 static const char rcsid[] __attribute__((used)) = "$Id$";
 
-int av_send(av_ctx * ac, int sock, sockaddr_union * sa, struct blowfish_ctx *blowfish)
+// salen: the length of the address in sa, as recvfrom() gave it (an autobind address is shorter than su_len())
+int av_send(av_ctx * ac, int sock, sockaddr_union * sa, socklen_t salen, struct blowfish_ctx *blowfish)
 {
     DebugIn(DEBUG_MAVIS);
 
@@ -50,7 +51,7 @@ int av_send(av_ctx * ac, int sock, sockaddr_union * sa, struct blowfish_ctx *blo
 	buflen = blowfish_enc(blowfish, av_buffer, buflen + 1);
     }
 
-    ssize_t result = Sendto(sock, av_buffer->s, buflen, 0, &sa->sa, su_len(sa));
+    ssize_t result = Sendto(sock, av_buffer->s, buflen, 0, &sa->sa, salen);
     memwipe(av_buffer, (size_t) buflen);
 
     Debug((DEBUG_MAVIS, "- %s = %ld\n", __func__, (long) result));
