@@ -491,7 +491,11 @@ class SecretValues(unittest.TestCase):
         """The mark went to the include or regex-match-case token, not to the value that the statement got."""
         for inc, body in [("SECRET-I1\n", "\tuser u { password login = include = \"%s\" }\n"),
                           ("# empty\n", "\tuser u { password login = include = \"%s\" SECRET-I2 }\n"),
-                          ("", "\tuser u { password login = regex-match-case = yes SECRET-I3 }\n")]:
+                          ("", "\tuser u { password login = regex-match-case = yes SECRET-I3 }\n"),
+                          ("", "\talias nothing { }\n\tuser u { password login = nothing regex-match-case = no"
+                               " nothing regex-match-case = yes nothing SECRET-I4 }\n"),
+                          ("", "\tuser u { password login = regex-match-case = \"pkcs11:pin-value=SECRET-I5\" }\n"),
+                          ("", "\tuser u { password login = regex-match-case \"pkcs11:pin-value=SECRET-I6\" }\n")]:
             with self.subTest(inc=inc, body=body), tempfile.TemporaryDirectory() as tmp:
                 path = os.path.join(tmp, "inc.cfg")
                 with open(path, "w") as f:
@@ -1088,6 +1092,40 @@ class AliasFromAnIncludedFile(unittest.TestCase):
                 self.assertRegex(out, r"/main\.cfg:5: .*but got 'bogus'")
                 if "-D" in options:
                     self.assertRegex(out, r"file=\S*/aliases\.cfg line=3 sym=\[\S+\] buf='bogus' \(alias\)")
+
+
+class AliasInItsOwnDefinition(RealmBody):
+    """An alias that expands into its own definition: a parse error, not a parser that does not stop."""
+
+    def parse(self, body, **files):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, text in files.items():
+                with open(os.path.join(tmp, name), "w") as f:
+                    f.write(text)
+            path = os.path.join(tmp, "main.cfg")
+            with open(path, "w") as f:
+                f.write(self.HEAD + body.replace("$TMP", tmp) + "}\n")
+            try:
+                code, out = parse_only(path, cwd=TOP, timeout=10)
+            except subprocess.TimeoutExpired:
+                self.fail("the parser did not stop")
+        self.assertEqual(sanitizer_findings(out), [], out)
+        return code, out
+
+    def test_parse_error(self):
+        for body, files in (("\talias x { a b x }\n", {}),
+                            ("\talias y { x }\n\talias x { a b y }\n", {}),
+                            ("\talias x { a x }\n", {}),
+                            ("\talias x { a b\n\tinclude = $TMP/inc.cfg\n\t}\n", {"inc.cfg": "x\n"})):
+            with self.subTest(body=body):
+                code, out = self.parse(body, **files)
+                self.assertGreater(code, 0, out)
+                self.assertRegex(out, r"/(main|inc)\.cfg:\d+: Alias 'x' is used in its own definition")
+
+    def test_empty_definition_and_other_aliases(self):
+        # an empty alias adds no token, so it can name itself
+        self.assert_parses("\talias x { x }\n\tx\n")
+        self.assert_parses("\talias y { permit }\n\talias x { script { y } }\n\tx\n")
 
 
 class OwnConfigs(unittest.TestCase):
