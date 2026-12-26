@@ -1311,6 +1311,7 @@ session  required       pam_opendirectory.so</screen>
               <para>Re-balances peers after <emphasis>Count</emphasis>
               requests. May be used to reactivate dead peers. Use with
               care.</para>
+              <para>The value must be 0 to 2147483646. The value 0 does not re-balance the peers.</para>
               <para>Default: unset.</para>
             </listitem>
             <listitem>
@@ -1374,6 +1375,7 @@ session  required       pam_opendirectory.so</screen>
               </para>
               <para>Sets the maximum number of seconds to wait for a response
               from one of the remote peers. Defaults to: 5.</para>
+              <para>The value must be 1 to 2147483.</para>
             </listitem>
             <listitem>
               <para>
@@ -1382,6 +1384,7 @@ session  required       pam_opendirectory.so</screen>
               </para>
               <para>Sets the maximum number of attempts to get a response from
               one of the remote peers. Default is 6 tries.</para>
+              <para>The value must be 0 or more. The value 0 sets no limit.</para>
             </listitem>
           </itemizedlist>
         </section>

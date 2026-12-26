@@ -14,6 +14,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <limits.h>
 #include <sys/types.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -278,6 +279,17 @@ static int add_ra(sockaddr_union * su, void *data)
 
 }
 
+// parse_int() with a range check
+static int parse_int_range(struct sym *sym, char *name, int min, int max)
+{
+    char value[40];
+    snprintf(value, sizeof(value), "%s", sym->buf);
+    int v = parse_int(sym);
+    if (v < min || v > max)
+	parse_error(sym, "%s must be %d to %d, but got '%s'", name, min, max, value);
+    return v;
+}
+
 //local address =...
 //  rebalance = <n >
 //   dst = { path =...address =...port =...blowfish(key | file) =... }
@@ -315,17 +327,18 @@ static int mavis_parse_in(mavis_ctx * mcx, struct sym *sym)
 	case S_rebalance:
 	    sym_get(sym);
 	    parse(sym, S_equal);
-	    mcx->rebalance = parse_int(sym);
+	    mcx->rebalance = parse_int_range(sym, "rebalance", 0, INT_MAX - 1);
 	    continue;
 	case S_timeout:
 	    sym_get(sym);
 	    parse(sym, S_equal);
-	    mcx->timeout = parse_int(sym);
+	    // mavis_send_in() without an event loop gives poll() the timeout in milliseconds
+	    mcx->timeout = parse_int_range(sym, "timeout", 1, INT_MAX / 1000);
 	    continue;
 	case S_tries:
 	    sym_get(sym);
 	    parse(sym, S_equal);
-	    mcx->tries = parse_int(sym);
+	    mcx->tries = parse_int_range(sym, "tries", 0, INT_MAX);
 	    continue;
 	case S_server:
 	case S_dst:{

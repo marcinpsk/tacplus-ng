@@ -2396,3 +2396,27 @@ class RemoteSerial(DaemonTestCase):
         self.assertEqual(len(serials), 2)
         self.assertNotIn(None, serials)
 
+
+class RemoteOptions(DaemonTestCase):
+    """The parser refuses values of "tries", "rebalance" and "timeout" that the remote module cannot use."""
+
+    CONFIG = None
+
+    def parse(self, options):
+        body = remote_module("address = 127.0.0.1 port = 9", options=options)
+        return parse_only(self.scratch_file("remote.cfg", config.render(body=body)))
+
+    def test_values_out_of_range(self):
+        for option, value in (("tries", "-1"), ("tries", "-2147483648"), ("rebalance", "-1"), ("timeout", "0"),
+                              ("timeout", "-5"), ("timeout", "2147484")):
+            with self.subTest(option=option, value=value):
+                code, out = self.parse(f"{option} = {value}")
+                self.assertNotEqual(code, 0, out)
+                self.assertIn(option, out)
+
+    def test_values_in_range(self):
+        for option, value in (("tries", "0"), ("tries", "1"), ("rebalance", "0"), ("rebalance", "5"), ("timeout", "1"),
+                              ("timeout", "2147483")):
+            with self.subTest(option=option, value=value):
+                code, out = self.parse(f"{option} = {value}")
+                self.assertEqual(code, 0, out)
