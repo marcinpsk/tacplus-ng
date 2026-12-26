@@ -42,6 +42,7 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
 		gid_t gid;		\
 		uid_t euid;		\
 		gid_t egid;		\
+		struct mavis_lock_file lock; \
 		uint64_t hashbits;
 
 #include "mavis.h"
@@ -50,6 +51,7 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
 static void mavis_new(mavis_ctx *mcx)
 {
     mcx->dir = -1;
+    mcx->lock.fd = -1;
 }
 
 #define HAVE_mavis_init_in
@@ -173,6 +175,7 @@ static void mavis_drop_in(mavis_ctx *mcx)
 	close(mcx->dir);
     mcx->dir = -1;
     Xfree(&mcx->refusal_serial);
+    mavis_private_lock_close(&mcx->lock);
 }
 
 static void get_hash(mavis_ctx *mcx, av_ctx *ac, char *buf)
@@ -208,6 +211,15 @@ static uint32_t read_count(int fn)
     return i;
 }
 
+// the byte of the lock file for the count file: its first 7 hex digits, below 2^31 also for a 32-bit off_t
+static off_t lock_key(mavis_ctx *mcx)
+{
+    char digits[8];
+    memcpy(digits, mcx->hashfile + 3, 7);
+    digits[7] = 0;
+    return (off_t) strtol(digits, NULL, 16);
+}
+
 #define HAVE_mavis_send_in
 static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
 {
@@ -234,9 +246,8 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
     int res = MAVIS_DOWN;
     if (fn > -1) {
 	struct stat st = { 0 };
-	if (!fstat(fn, &st) && (st.st_mtime + mcx->blacklist_period < io_now.tv_sec)) {
-	    unlinkat(mcx->dir, mcx->hashfile, 0);	// blacklist period expired
-	} else {
+	// after the blacklist period the count is not valid; mavis_recv_out() starts a new one
+	if (fstat(fn, &st) || st.st_mtime + mcx->blacklist_period >= io_now.tv_sec) {
 	    if (read_count(fn) >= mcx->blacklist_count) {
 		av_setf(*ac, AV_A_USER_RESPONSE, "Authentication failure (banned for another %ld seconds) [id: %s]",
 			(long) (st.st_mtime + mcx->blacklist_period - io_now.tv_sec), mcx->hashfile + 3);
@@ -288,8 +299,13 @@ static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
 	// the checks compare with the effective uid
 	UNUSED_RESULT(setegid(mcx->gid));
 	UNUSED_RESULT(seteuid(mcx->uid));
-	if (!mavis_private_subdir(MAVIS_name, mcx->hashdir, mcx->dir, mcx->hashfile, 0))
+	if (!mavis_private_subdir(MAVIS_name, mcx->hashdir, mcx->dir, mcx->hashfile, 0)) {
+	    off_t key = lock_key(mcx);
+	    int locked = !mavis_private_lock(MAVIS_name, mcx->hashdir, mcx->dir, &mcx->lock, key);
 	    unlinkat(mcx->dir, mcx->hashfile, 0);
+	    if (locked)
+		mavis_private_unlock(&mcx->lock, key);
+	}
 	UNUSED_RESULT(seteuid(mcx->euid));
 	UNUSED_RESULT(setegid(mcx->egid));
 	return MAVIS_DOWN;
@@ -302,12 +318,16 @@ static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
     UNUSED_RESULT(seteuid(mcx->uid));
 
     int private = !mavis_private_subdir(MAVIS_name, mcx->hashdir, mcx->dir, mcx->hashfile, 1);
+    // without the lock (an error, or a wait that is too long) the update continues
+    off_t key = lock_key(mcx);
+    int locked = private && !mavis_private_lock(MAVIS_name, mcx->hashdir, mcx->dir, &mcx->lock, key);
     int fn = private ? mavis_private_file(MAVIS_name, mcx->hashdir, mcx->dir, mcx->hashfile) : -1;
     uint32_t i = 0;
-    if (fn > -1) {
+    struct stat st;
+    if (fn > -1 && (fstat(fn, &st) || st.st_mtime + mcx->blacklist_period >= io_now.tv_sec))
 	i = read_count(fn);
+    if (fn > -1)
 	close(fn);
-    }
     if (private) {
 	size_t len = (size_t) snprintf(NULL, 0, "count = %u\n", i + 1);
 	uint64_t hashbits = mcx->hashbits;
@@ -324,6 +344,8 @@ static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
 	mavis_private_write(MAVIS_name, mcx->hashdir, mcx->dir, mcx->hashfile, buf, len);
 	free(buf);
     }
+    if (locked)
+	mavis_private_unlock(&mcx->lock, key);
 
     UNUSED_RESULT(seteuid(mcx->euid));
     UNUSED_RESULT(setegid(mcx->egid));
