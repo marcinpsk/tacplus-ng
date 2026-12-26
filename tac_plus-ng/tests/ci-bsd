@@ -1,0 +1,234 @@
+#!/bin/sh
+# The part of the freebsd and openbsd jobs (.github/workflows/tac_plus-ng.yml) that runs in the VM.
+#
+# usage: tac_plus-ng/tests/ci-bsd prepare|run|watch
+#
+#   prepare  build OpenSSL into $OPENSSL_PREFIX and CPython against it into $PYTHON_PREFIX from the
+#            release tarballs in their parent directory, if the cache did not restore them; then make
+#            the venv build/venv with pytest and its plugins
+#   run      build tac_plus-ng against OpenSSL and run run-tests with the venv; the exit code of
+#            run-tests goes to build/tests-rc, because vmactions copies the tree back only after a
+#            run without error
+#   watch    only run run-tests, as run does (test_harness.py tests it)
+#
+# Environment: OPENSSL_PREFIX, OPENSSL_VERSION, PYTHON_PREFIX, PYTHON_VERSION, TACTEST_TIMEOUT;
+# SUMMARY_WAIT, ABORT_WAIT and REPORT_WAIT (seconds) for the tests of watch
+
+set -e
+unset CDPATH
+cd "$(dirname "$0")/../.."
+TOP=$PWD
+SUMMARY_WAIT=${SUMMARY_WAIT:-120}
+ABORT_WAIT=${ABORT_WAIT:-30}
+REPORT_WAIT=${REPORT_WAIT:-10}
+
+now() {
+	date +%s
+}
+
+prepare() {
+	if [ ! -d "$OPENSSL_PREFIX" ]; then
+		start=$(now)
+		cd "${OPENSSL_PREFIX%/*}"
+		tar -xzf "openssl-$OPENSSL_VERSION.tar.gz"
+		cd "openssl-$OPENSSL_VERSION"
+		# the rpath lets the openssl command and libssl find this libcrypto; make expands $(LIBRPATH)
+		# shellcheck disable=SC2016
+		./Configure --prefix="$OPENSSL_PREFIX" --libdir=lib shared no-tests '-Wl,-rpath,$(LIBRPATH)'
+		gmake -j4
+		gmake install_sw install_ssldirs
+		cd ..
+		rm -rf "openssl-$OPENSSL_VERSION" "openssl-$OPENSSL_VERSION.tar.gz"
+		echo "ci-bsd: the OpenSSL build took $(($(now) - start)) s"
+	fi
+	if [ ! -d "$PYTHON_PREFIX" ]; then
+		start=$(now)
+		cd "${PYTHON_PREFIX%/*}"
+		tar -xzf "Python-$PYTHON_VERSION.tgz"
+		cd "Python-$PYTHON_VERSION"
+		./configure --prefix="$PYTHON_PREFIX" --with-openssl="$OPENSSL_PREFIX" --with-openssl-rpath=auto
+		gmake -j4
+		# compileall with one process: with -j0 (a process per CPU), 6 of 8 FreeBSD installs did not end
+		watched 1200 gmake install COMPILEALL_OPTS=-j1
+		cd ..
+		rm -rf "Python-$PYTHON_VERSION" "Python-$PYTHON_VERSION.tgz"
+		echo "ci-bsd: the CPython build took $(($(now) - start)) s"
+	fi
+	cd "$TOP"
+	start=$(now)
+	rm -rf build/venv
+	"$PYTHON_PREFIX/bin/python3" -m venv build/venv
+	build/venv/bin/python3 -m pip install -q pytest pytest-xdist pytest-subtests
+	echo "ci-bsd: the venv took $(($(now) - start)) s"
+}
+
+descendants() {
+	for c in $(pgrep -P "$1"); do
+		echo "$c"
+		descendants "$c"
+	done
+}
+
+# the processes, their CPU time again after $REPORT_WAIT s, and the native stack (lldb), kernel stack
+# and open files of process $1 and each process under it
+hang_report() {
+	report="$1 $(descendants "$1" | tr '\n' ' ')"
+	echo "processes: $report"
+	ps -axww -o pid,ppid,pgid,stat,wchan,time,command || true
+	# a process in state R that gets no CPU time is not scheduled, else it runs without end
+	sleep "$REPORT_WAIT"
+	echo "after $REPORT_WAIT s:"
+	ps -ax -o pid,stat,wchan,time | awk -v pids=" $report " 'NR == 1 || index(pids, " " $1 " ")' || true
+	if command -v procstat >/dev/null; then
+		sysctl kern.eventtimer.timer kern.timecounter.hardware || true
+	fi
+	for p in $report; do
+		if command -v procstat >/dev/null; then
+			# compileall runs with python -E, which ignores PYTHONFAULTHANDLER
+			timeout 60 lldb --batch -p "$p" -o "thread backtrace all" || true
+			procstat -kk "$p" || true
+			procstat -f "$p" || true
+		else
+			fstat -p "$p" || true
+		fi
+	done
+}
+
+# SIGABRT to each Python process: faulthandler (PYTHONFAULTHANDLER) prints the stack of each thread.
+# Not to timeout(1): FreeBSD timeout sends a signal it gets to all its descendants.
+stop_tests() {
+	procs=$(descendants "$1")
+	pythons=" $(pgrep '^python' | tr '\n' ' ') "
+	for p in $procs; do
+		case $pythons in
+		*" $p "*) kill -ABRT "$p" || true ;;
+		esac
+	done
+	sleep "$ABORT_WAIT"
+	# the first list, and the orphans that FreeBSD timeout (a reaper) keeps under it
+	# shellcheck disable=SC2046,SC2086
+	kill -KILL $procs $(descendants "$1") 2>/dev/null || true
+	sleep 5
+	kill -KILL "$1" 2>/dev/null || true
+}
+
+# run a command; if it still runs after $1 s, show its processes, stop them and fail
+watched() {
+	limit=$1
+	shift
+	"$@" &
+	pid=$!
+	since=$(now)
+	while kill -0 "$pid" 2>/dev/null; do
+		if [ $(($(now) - since)) -ge "$limit" ] && kill -0 "$pid" 2>/dev/null; then
+			echo "ci-bsd: $* still runs after $limit s"
+			hang_report "$pid"
+			stop_tests "$pid"
+			wait "$pid" || true
+			return 1
+		fi
+		sleep 1
+	done
+	wait "$pid"
+}
+
+# run-tests, with its output in build/run-tests.log and in the job log. 60 s before the time limit
+# of the tests (timeout(1) in run-tests then stops them), write the processes to
+# build/hang-report.log. If run-tests still runs $SUMMARY_WAIT s after the summary line of pytest,
+# write them, stop them and fail.
+watch() {
+	mkdir -p build
+	log=build/run-tests.log
+	: > "$log"
+	limit=$((${TACTEST_TIMEOUT:-600} - 60))
+	PYTHONFAULTHANDLER=1 tac_plus-ng/tests/run-tests > "$log" 2>&1 &
+	pid=$!
+	tail -f "$log" &
+	tail=$!
+	# the time limit of run-tests starts after the build
+	tests=
+	[ -z "$TACTEST_PREFIX" ] || tests=$(now)
+	summary=
+	stopped=
+	reported=
+	while kill -0 "$pid" 2>/dev/null; do
+		if [ -z "$tests" ] && grep -q '^run-tests: build and install took' "$log"; then
+			tests=$(now)
+		fi
+		if [ -z "$summary" ] && grep -qE '^=+ .* in [0-9.]+s' "$log"; then
+			summary=$(now)
+		fi
+		if [ -z "$reported" ] && [ -n "$tests" ] && [ $(($(now) - tests)) -ge "$limit" ]; then
+			reported=1
+			echo "ci-bsd: run-tests runs near its time limit, see build/hang-report.log"
+			hang_report "$pid" > build/hang-report.log 2>&1
+		fi
+		if [ -z "$stopped" ] && [ -n "$summary" ] && [ $(($(now) - summary)) -ge "$SUMMARY_WAIT" ] &&
+			kill -0 "$pid" 2>/dev/null; then
+			stopped=1
+			echo "ci-bsd: run-tests still runs after the pytest summary, see build/hang-report.log"
+			hang_report "$pid" > build/hang-report.log 2>&1
+			stop_tests "$pid"
+		fi
+		sleep 1
+	done
+	rc=0
+	wait "$pid" || rc=$?
+	sleep 1
+	kill "$tail" 2>/dev/null || true
+	[ -z "$reported$stopped" ] || cat build/hang-report.log
+	if [ -n "$stopped" ]; then
+		echo "ci-bsd: run-tests did not end, exit code $rc"
+		[ "$rc" -ne 0 ] || rc=1
+	fi
+	echo "$rc" > build/tests-rc
+}
+
+run() {
+	uname -a
+	ulimit -c 0
+	# the tests make their certificates with the openssl command, and it is their TLS-PSK and DTLS client
+	PATH=$TOP/build/venv/bin:$OPENSSL_PREFIX/bin:$PATH
+	export PATH
+	command -v openssl
+	openssl version
+	[ "$(command -v openssl)" = "$OPENSSL_PREFIX/bin/openssl" ]
+	openssl version | grep -q "^OpenSSL $OPENSSL_VERSION "
+	openssl s_client -help 2>&1 | grep -q -- -dtls1_3
+	# the Python test clients use the ssl module of this python3
+	command -v python3
+	python3 -c "import ssl; print(ssl.OPENSSL_VERSION)"
+	[ "$(command -v python3)" = "$TOP/build/venv/bin/python3" ]
+	python3 -c "import ssl; print(ssl.OPENSSL_VERSION)" | grep -q "^OpenSSL $OPENSSL_VERSION "
+	# the -I in CC comes before the -I/usr/include and -I/usr/local/include of the other libraries
+	# libcurl of the packages links the TLS library of the base system, so the build leaves curl out
+	TACTEST_CC="cc -I$OPENSSL_PREFIX/include"
+	TACTEST_CONFIGURE="--with-ssl --with-ssl-include=$OPENSSL_PREFIX/include --with-ssl-lib=$OPENSSL_PREFIX/lib"
+	TACTEST_CONFIGURE="$TACTEST_CONFIGURE --with-crypto --with-crypto-include=$OPENSSL_PREFIX/include"
+	TACTEST_CONFIGURE="$TACTEST_CONFIGURE --with-crypto-lib=$OPENSSL_PREFIX/lib --without-curl"
+	# CC: the compiler of the test clients in C (tactest/rslclient.c), also with OpenSSL 4
+	CC="cc -I$OPENSSL_PREFIX/include -L$OPENSSL_PREFIX/lib -Wl,-rpath,$OPENSSL_PREFIX/lib"
+	export TACTEST_CC TACTEST_CONFIGURE CC
+	sh tac_plus-ng/tests/loopback-aliases
+	watch
+	set +e
+	# shellcheck disable=SC2211
+	build/*/tests-prefix/sbin/tac_plus-ng -v > build/tac_plus-ng-version 2>&1
+	ldd build/*/tests-prefix/sbin/tac_plus-ng > build/ldd-tac_plus-ng 2>&1
+	# the libssl and libcrypto of each program, for the log
+	for f in build/*/tests-prefix/sbin/*; do
+		if file -b "$f" | grep -q ELF; then
+			echo "$f:"
+			ldd "$f" | grep -E '/lib(ssl|crypto)\.so'
+		fi
+	done
+	return 0
+}
+
+case "$1" in
+prepare | run | watch) "$1" ;;
+*)
+	echo "usage: $0 prepare|run|watch" >&2
+	exit 2
+	;;
+esac

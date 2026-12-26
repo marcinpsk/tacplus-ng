@@ -45,6 +45,7 @@ minor or major version, a stray sequence number.
 """
 
 import re
+import socket
 import time
 import unittest
 
@@ -236,6 +237,13 @@ class ConnectionLogHint(HintMixin, DaemonTestCase):
     def test_key_rotation_neither_key(self):
         self.assertEqual(self.stop_hint(self.request("authen", key="other", source="127.0.0.31"), closes=True),
                          "key mismatch")
+
+    def test_connection_from_the_listener_address(self):
+        """A connection as the readiness probe of tactest makes it (not on Linux) leaves no record here."""
+        def client():
+            socket.create_connection(self.daemon.addr, timeout=5).close()
+            self.request("authen", key="wrong")()
+        self.assertEqual(self.stop_hint(client), "key mismatch")
 
     def test_unknown_minor_version(self):
         """Refused as an "Illegal packet" as well, but the key is right."""
