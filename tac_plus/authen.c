@@ -814,7 +814,7 @@ static void do_chpass(tac_session *session)
 		send_authen_reply(session, TAC_PLUS_AUTHEN_STATUS_FAIL, set_motd_banner(session, NULL), 0, NULL, 0, 0);
 		return;
 	    }
-	    session->tac_acl_cache = NULL;	// the checks after a successful change run the ACL scripts again and set the context
+	    session->tac_acl_cache = NULL;	// the checks after a successful change evaluate the ACLs again (time ACLs, scripts that set the context)
 	}
 	session->flag_mavis_auth = 1;
 	mavis_lookup(session, do_chpass, AV_V_TACTYPE_CHPW, PW_LOGIN);

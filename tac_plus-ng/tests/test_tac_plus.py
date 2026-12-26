@@ -18,7 +18,7 @@ from tactest import (GROUP_DB, LINUX, DaemonTestCase, Stub, config, crypto, feat
                      sample)
 from tactest.daemon import cpu_ns, parse_only, proc_stat, sanitizers
 from tactest.tacacs import (AUTHEN_SVC_ENABLE, AUTHEN_SVC_PPP, AUTHEN_TYPE_ASCII, AUTHEN_TYPE_MSCHAP, AUTHEN_TYPE_MSCHAPV2,
-                            VERSION_ONE, Packet)
+                            VERSION_ONE, AuthenReply, Packet)
 from test_author import ReplyArgumentLimitTests, long_arg, many_sets
 from test_mavis import COND_DEPTH_MAX, DEEP_CONDITIONS, REGEXES_AT_THE_LIMITS, REGEXES_OVER_THE_BUDGET, worker_leaks
 from test_process import DoneMessagesWaitForSpawnd, RetiringWorkerTests
@@ -1280,6 +1280,44 @@ class PasswordChangeAccess(TacPlusTestCase):
         self.assertEqual([e["type"] for e in stub.requests()], ["INFO"])
         self.assertEqual(self.chpass(d, "carol").statuses[-1], "PASS")
         self.assertEqual([e["type"] for e in stub.requests(type="CHPW")], ["CHPW"])
+
+    def test_time_acl_ends_during_the_password_change(self):
+        """The checks after the backend answer evaluate the ACL again: the result of the early check is not kept."""
+        for _ in range(3):
+            # the first minute that starts 10 s or more from now: 4 s to start the daemon, 5 s before the boundary for the dialog
+            start = (int(time.time() + 10) // 60 + 1) * 60
+            minute = time.gmtime(start).tm_min
+            d, stub = self.daemon_and_stub(
+                '\ttime zone = UTC\n\ttimespec = before-start { "%d,%d * * * *" }\n' % ((minute - 2) % 60, (minute - 1) % 60)
+                + "\tacl = in-time { time = before-start }\n\tuser = alice { login = mavis acl = in-time }\n")
+            stub.set(users={"alice": {"password": "pw", "new_password": "new"}}, hold=1)
+            # the stub holds an answer for 60 s at most (RELEASE_TIMEOUT): start the dialog shortly before the boundary
+            if time.time() > start - 5:
+                continue
+            time.sleep(start - 5 - time.time())
+            with d.connect() as c:
+                s = c.session()
+                self.assertEqual(s.start(user="alice", action=2, authen_type=AUTHEN_TYPE_ASCII).status_name, "GETDATA")
+                self.assertEqual(s.cont("pw").status_name, "GETPASS")
+                self.assertEqual(s.cont("new").status_name, "GETPASS")
+                s.send(Packet.authen_continue(user_msg="new"))
+                deadline = time.monotonic() + 5
+                while not stub.requests() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                # a CHPW request shows that the early check passed, before the start of the minute
+                if stub.requests():
+                    # eval_timespec() keeps its result until the second 1 of the next minute
+                    while time.time() < start + 1:
+                        time.sleep(max(0.0, min(1.0, start + 1 - time.time())))
+                    self.assertTrue(c.silent(0.1), "the stub answered before the release")
+                    stub.release(1)
+                    final = AuthenReply(s.recv())
+                    break
+                self.assertEqual(AuthenReply(s.recv()).status_name, "FAIL")
+        else:
+            self.fail("no early check before the minute of its configuration")
+        self.assertEqual(final.status_name, "FAIL", final)
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("CHPW", "ACK")])
 
 
 class MavisListValues(TacPlusTestCase):

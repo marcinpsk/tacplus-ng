@@ -1225,7 +1225,10 @@ enable user acl = custom_enable_acl</screen>
               change to MAVIS. If a check fails, the password change fails and
               MAVIS does not get it. The reply is the same as the reply to a
               wrong old password, without the <literal>reject
-              banner</literal>, because no one checked the old password. For
+              banner</literal>, because no one checked the old password.
+              After MAVIS changes the password, tac_plus does the access
+              checks again (for example, a time window can end during the
+              change). For
               a user that comes from the MAVIS reply to the password change,
               the access checks come after the change.</para>
             </listitem>
