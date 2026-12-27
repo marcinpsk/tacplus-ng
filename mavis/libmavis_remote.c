@@ -604,34 +604,34 @@ static int mavis_send_in(mavis_ctx * mcx, av_ctx ** ac)
     if (mcx->rebalance && ++mcx->request_count > mcx->rebalance)
 	for (mcx->request_count = 0, rat = mcx->remote_addr; rat; rat = rat->next)
 	    rat->backlog = 0;
+    if (!mcx->remote_addr) {
+	logmsg("Warning: no remote connection endpoint available");
+	Debug((DEBUG_MAVIS, "- %s = %d (no server)\n", __func__, MAVIS_IGNORE));
+	return MAVIS_IGNORE;
+    }
     if (mcx->io) {
 	int result;
 	for (ra = rat = mcx->remote_addr; rat; rat = rat->next)
 	    if (ra->backlog > rat->backlog)
 		ra = rat;
-	if (ra) {
-	    u_int serial_crc = unique_serial(mcx, *ac);
-	    ra->count_s++, ra->count_s_p++;
-	    result = av_send(*ac, udp_sock(mcx), &ra->sa, su_len(&ra->sa), ra->blowfish);
-	    if (result == MAVIS_DEFERRED) {
-		struct query *q = Xcalloc(1, sizeof(struct query));
-		q->mcx = mcx;
-		q->ra = ra;
-		q->ac = *ac;
-		*ac = NULL;
-		q->serial_crc = serial_crc;
-		io_sched_add(mcx->io, q, (void *) retransmit, mcx->timeout, 0);
-		RB_insert(mcx->retransmit, q);
-		RB_insert(mcx->retransmit_by_app_ctx, q);
-		ra->backlog++, q->counted = 1;
-		if (ra->backlog_max < ra->backlog)
-		    ra->backlog_max = ra->backlog;
-		if (ra->backlog_max_p < ra->backlog)
-		    ra->backlog_max_p = ra->backlog;
-	    }
-	} else {
-	    logmsg("Warning: no remote connection endpoint available");
-	    result = MAVIS_IGNORE;
+	u_int serial_crc = unique_serial(mcx, *ac);
+	ra->count_s++, ra->count_s_p++;
+	result = av_send(*ac, udp_sock(mcx), &ra->sa, su_len(&ra->sa), ra->blowfish);
+	if (result == MAVIS_DEFERRED) {
+	    struct query *q = Xcalloc(1, sizeof(struct query));
+	    q->mcx = mcx;
+	    q->ra = ra;
+	    q->ac = *ac;
+	    *ac = NULL;
+	    q->serial_crc = serial_crc;
+	    io_sched_add(mcx->io, q, (void *) retransmit, mcx->timeout, 0);
+	    RB_insert(mcx->retransmit, q);
+	    RB_insert(mcx->retransmit_by_app_ctx, q);
+	    ra->backlog++, q->counted = 1;
+	    if (ra->backlog_max < ra->backlog)
+		ra->backlog_max = ra->backlog;
+	    if (ra->backlog_max_p < ra->backlog)
+		ra->backlog_max_p = ra->backlog;
 	}
 
 	Debug((DEBUG_MAVIS, "- %s = %d (async)\n", __func__, result));

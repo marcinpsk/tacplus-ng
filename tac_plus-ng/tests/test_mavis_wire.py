@@ -2700,3 +2700,27 @@ class RemoteOptions(DaemonTestCase):
             with self.subTest(option=option, value=value):
                 code, out = self.parse(f"{option} = {value}")
                 self.assertEqual(code, 0, out)
+
+
+def mavistest_run(cfg, password="pw"):
+    """mavistest with cfg for alice; the exit code and the standard error."""
+    p = subprocess.run([os.path.join(prefix(), "bin", "mavistest"), cfg, "test", "TACPLUS", "alice", password],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60, env=sanitizer_env(), check=False)
+    return p.returncode, p.stderr.decode(errors="replace")
+
+
+@unittest.skipUnless(os.path.exists(os.path.join(prefix(), "bin", "mavistest")), "no installed mavistest")
+class RemoteWithoutServer(DaemonTestCase):
+    """A remote module without a server (none in the configuration, or none that resolves) sends no request."""
+
+    CONFIG = None
+
+    def test_without_an_event_loop(self):
+        """mavistest calls the module without an event loop. Before, the module took the NULL server and stopped."""
+        cfg = self.scratch_file("mavistest.cfg", "id = test {\n\tmavis module = remote { }\n}\n")
+        start = time.monotonic()
+        code, err = mavistest_run(cfg)
+        self.assertEqual(code, 0, err[-2000:])
+        self.assertNotIn("Output attribute-value-pairs", err)
+        self.assertLess(time.monotonic() - start, 5, "mavistest waited for a reply")
+
