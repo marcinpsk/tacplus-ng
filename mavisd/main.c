@@ -114,6 +114,7 @@ void client_io(struct context *ctx, int cur)
     socklen_t sinlen;
     char *avt;
     av_datagram buf;
+    char ibuf[sizeof(sockaddr_union)];	// su_ntoa() of a unix path too
     av_ctx *avc;
     static struct query *q = NULL;
 
@@ -130,7 +131,6 @@ void client_io(struct context *ctx, int cur)
 /* Check client IP address */
     res = acl_check(&sa);
     if (!res) {
-	char ibuf[INET6_ADDRSTRLEN];
 	logmsg("Ignoring query from %s", su_ntoa(&sa, ibuf, (socklen_t) sizeof(ibuf)));
 	return;
     }
@@ -140,7 +140,6 @@ void client_io(struct context *ctx, int cur)
     avc = av_new(NULL, NULL);
     // the same rules as for a reply in the remote module: a datagram that is not whole attribute lines is refused
     if (av_datagram_to_array(avc, buf, (size_t) buflen, ctx->blowfish)) {
-	char ibuf[INET6_ADDRSTRLEN];
 	logmsg("Ignoring malformed query from %s", su_ntoa(&sa, ibuf, (socklen_t) sizeof(ibuf)));
 	counter_err++, counter_p_err++;
 	av_free(avc);
@@ -148,7 +147,6 @@ void client_io(struct context *ctx, int cur)
     }
     serial = av_get(avc, AV_A_SERIAL);
     if (!serial) {
-	char ibuf[INET6_ADDRSTRLEN];
 	logmsg("query from %s lacks serial", su_ntoa(&sa, ibuf, (socklen_t) sizeof(ibuf)));
 	counter_err++, counter_p_err++;
 	av_free(avc);
@@ -159,7 +157,6 @@ void client_io(struct context *ctx, int cur)
     q->serial_crc = crc32_update(INITCRC32, (u_char *) serial, strlen(serial));
 
     if (RB_search(deferred_by_serial, q)) {
-	char ibuf[INET6_ADDRSTRLEN];
 	Debug((DEBUG_PROC, "Duplicate detected\n"));
 	logmsg("Ignoring duplicate query from %s (backlog: %d)", su_ntoa(&sa, ibuf, (socklen_t) sizeof(ibuf)), backlog);
 	counter_retry++, counter_p_retry++;
@@ -168,7 +165,6 @@ void client_io(struct context *ctx, int cur)
     }
 
     if (av_get(avc, AV_A_RESULT)) {
-	char ibuf[INET6_ADDRSTRLEN];
 	Debug((DEBUG_PROC, "AV_A_RESULT already set. Spoofing?\n"));
 	logmsg("Ignoring query with pre-set result code " "from %s (backlog: %d)", su_ntoa(&sa, ibuf, (socklen_t) sizeof(ibuf)), backlog);
 	counter_err++, counter_p_err++;
