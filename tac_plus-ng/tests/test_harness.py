@@ -3410,8 +3410,8 @@ def gone(pid):
 
 
 # the ps options of hang_report() in ci-bsd: the BSDs and procps have them, BusyBox does not
-PS_CPU_TIME = subprocess.run(["ps", "-ax", "-o", "pid,stat,wchan,time"], stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL).returncode == 0
+PS_CPU_TIME = bool(shutil.which("ps")) and subprocess.run(["ps", "-ax", "-o", "pid,stat,wchan,time"],
+                                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
 
 # a pytest summary line, then a Python process that sleeps and its pid in sleeper.pid
 SLEEPER = ('echo "=== 1 passed in 0.01s ==="\n'
@@ -3443,6 +3443,21 @@ class RunTestsTimeLimit(unittest.TestCase):
             self.assertLess(time.monotonic() - start, 60)
             # GNU timeout exits with the status of the killed command, FreeBSD timeout with 124
             self.assertIn(p.returncode, (124, 128 + signal.SIGKILL), p.stdout + p.stderr)
+
+
+class PsCpuTime(unittest.TestCase):
+    def test_import_without_ps(self):
+        """The ps probe runs at import: without ps, it gave FileNotFoundError, and pytest collected no test of the module."""
+        with tempfile.TemporaryDirectory() as tmp:
+            # each program of PATH except ps
+            for d in os.environ["PATH"].split(os.pathsep):
+                for name in os.listdir(d) if os.path.isdir(d) else ():
+                    if name != "ps" and not os.path.lexists(os.path.join(tmp, name)):
+                        os.symlink(os.path.join(d, name), os.path.join(tmp, name))
+            p = subprocess.run([sys.executable, "-c", "import test_harness; print(test_harness.PS_CPU_TIME)"],
+                               cwd=os.path.dirname(os.path.abspath(__file__)), env=dict(os.environ, PATH=tmp),
+                               capture_output=True, text=True, timeout=120, check=False)
+        self.assertEqual((p.returncode, p.stdout), (0, "False\n"), p.stderr)
 
 
 @unittest.skipUnless(shutil.which("pgrep"), "ci-bsd finds the processes under run-tests with pgrep")
