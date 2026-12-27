@@ -2117,6 +2117,12 @@ def run_mavisd(test, cfg, tmp, env=None):
     return p
 
 
+def asan_options(*options):
+    """Add options to the ASAN_OPTIONS in os.environ, which sanitizer_env() adds to its own (a mock.patch.dict())."""
+    options = ":".join(filter(None, [os.environ.get("ASAN_OPTIONS"), *options]))
+    return mock.patch.dict(os.environ, {"ASAN_OPTIONS": options})
+
+
 MAVISD_STOP_WAIT = 30
 
 
@@ -2348,6 +2354,7 @@ class Mavisd(DaemonTestCase):
 }}
 """)
         self.mavisd = run_mavisd(self, cfg, self.tmp, env)
+        self.assertEqual(os.getpgid(self.mavisd.pid), os.getpgrp(), "the timeout of run-tests signals this group")
         deadline = time.monotonic() + 30
         while not os.path.exists(path):
             self.assertIsNone(self.mavisd.poll(), "mavisd exited")
@@ -2485,11 +2492,11 @@ class Mavisd(DaemonTestCase):
         count = os.path.join(self.tmp, "failing_calls")
         # FAILING_CALLS of test_process: the first watch of a unix socket with a path fails in mavisd, a child of this
         # process; a gcc build: the wrapper comes before libasan
-        asan = sanitizer_env()["ASAN_OPTIONS"] + ":verify_asan_link_order=0"
-        path = self.start_mavisd(env={"IO_POLL_MECHANISM": "4", "LD_PRELOAD": lib, "FAIL": "unix", "FAIL_IN": "spawnd",
-                                      "FAIL_AFTER": "0", "FAIL_TIMES": "1", "FAIL_PARENT": str(os.getpid()),
-                                      "FAIL_COUNT": count, "FAIL_CALLS": count + ".calls", "FAIL_MOD_DELAY": "0",
-                                      "ASAN_OPTIONS": asan})
+        with asan_options("verify_asan_link_order=0"):
+            path = self.start_mavisd(env={"IO_POLL_MECHANISM": "4", "LD_PRELOAD": lib, "FAIL": "unix",
+                                          "FAIL_IN": "spawnd", "FAIL_AFTER": "0", "FAIL_TIMES": "1",
+                                          "FAIL_PARENT": str(os.getpid()), "FAIL_COUNT": count,
+                                          "FAIL_CALLS": count + ".calls", "FAIL_MOD_DELAY": "0"})
         sock = self.client()
         sock.sendto(request(b"s1"), path)
         self.assertEqual(self.replies(sock), [b"s1"])
@@ -2523,7 +2530,9 @@ class Mavisd(DaemonTestCase):
 
         def stop(p):
             backends.update(children(p.pid))
-            sigstop(p.pid)
+            # a stopped back-end does not read the end of its input: only the kill ends it
+            for pid in [*backends, p.pid]:
+                sigstop(pid)
 
         with mock.patch(f"{__name__}.MAVISD_STOP_WAIT", 1):
             failure = self.cleanup_failure(stop)
@@ -2540,8 +2549,8 @@ class Mavisd(DaemonTestCase):
         """ASan reports a double free at the exit of mavisd, and exit code 0 hides it from the exit code: the test
         fails."""
         lib = self.preload("double_free", DOUBLE_FREE_AT_EXIT)
-        asan = sanitizer_env()["ASAN_OPTIONS"] + ":verify_asan_link_order=0:exitcode=0"
-        failure = self.cleanup_failure(lambda p: None, {"LD_PRELOAD": lib, "ASAN_OPTIONS": asan})
+        with asan_options("verify_asan_link_order=0", "exitcode=0"):
+            failure = self.cleanup_failure(lambda p: None, {"LD_PRELOAD": lib})
         self.assertIn("(0, False, ['", failure)
         self.assertIn("attempting double-free", failure)
 
