@@ -2193,19 +2193,24 @@ os.execv(sys.argv[3], sys.argv[3:])
 """
         mavistest = os.path.join(prefix(), "bin", "mavistest")
         args = [sys.executable, "-I", "-c", wrapper, local, kind, mavistest, cfg, "test", "TACPLUS", "alice", "pw"]
-        return subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60, env=sanitizer_env(),
-                              check=False)
+        p = subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60, env=sanitizer_env(),
+                           check=False)
+        err = p.stderr.decode(errors="replace")
+        self.assertEqual(p.returncode, 0, err)
+        self.assertIn("Input attribute-value-pairs:", err)
+        return err
 
     def test_stale_local_path(self):
         """A socket file that no socket has bound has the path of the process: the process removes it and binds."""
-        p = self.mavistest_after_a_file("socket")
-        self.assertRegex(p.stderr.decode(errors="replace"), r"\nOutput attribute-value-pairs:\n(.*\n)*RESULT +ACK\n")
+        err = self.mavistest_after_a_file("socket")
+        self.assertRegex(err, r"\nOutput attribute-value-pairs:\n(.*\n)*RESULT +ACK\n")
         self.assertEqual([name for name in os.listdir(self.tmp) if name.startswith("c")], [])
 
     def test_regular_file_at_the_local_path(self):
         """A file that is not a socket has the path of the process: the process keeps it, and has no socket."""
-        p = self.mavistest_after_a_file("regular")
-        self.assertNotRegex(p.stderr.decode(errors="replace"), r"RESULT +ACK\n")
+        err = self.mavistest_after_a_file("regular")
+        self.assertNotRegex(err, r"RESULT +ACK\n")
+        self.assertEqual(self.sources, [])
         self.assertEqual(len([name for name in os.listdir(self.tmp) if name.startswith("c.")]), 1)
 
     def test_local_path_after_a_restart(self):
