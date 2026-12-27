@@ -507,6 +507,16 @@ static int mavis_cancel_in(mavis_ctx * mcx, void
     return result;
 }
 
+// the application callback has its own type: sanitizer-ignorelist.txt lists this function for -fsanitize=function
+static void answer_outgoing(mavis_ctx * mcx)
+{
+    rb_node_t *r;
+    while ((r = RB_first(mcx->outgoing))) {
+	struct query *qp = RB_payload(r, struct query *);
+	((void (*)(void *)) qp->ac->app_cb) (qp->ac->app_ctx);
+    }
+}
+
 static void retransmit(struct query *q, int fd __attribute__((unused)))
 {
     struct remote_addr_s *rat, *ra;
@@ -516,19 +526,14 @@ static void retransmit(struct query *q, int fd __attribute__((unused)))
     if (++q->tries == q->mcx->tries || q->last) {
 	rb_node_t *r;
 	if ((r = RB_search(q->mcx->retransmit, q))) {
-	    rb_tree_t *out;
 	    struct query *qp = RB_payload(r, struct query *);
 	    // the decrement above already counts the end of the last copy
 	    io_sched_pop(qp->mcx->io, qp);
 	    RB_search_and_delete(q->mcx->retransmit_by_app_ctx, qp);
 	    RB_delete(qp->mcx->retransmit, r);
 	    q->result = MAVIS_TIMEOUT;
-	    out = qp->mcx->outgoing;
-	    RB_insert(out, qp);
-	    while ((r = RB_first(out))) {
-		qp = RB_payload(r, struct query *);
-		((void (*)(void *)) qp->ac->app_cb) (qp->ac->app_ctx);
-	    }
+	    RB_insert(qp->mcx->outgoing, qp);
+	    answer_outgoing(qp->mcx);
 	}
     } else {
 	io_sched_renew(q->mcx->io, q);
@@ -720,10 +725,7 @@ static void mavis_io(mavis_ctx * mcx, int cur __attribute__((unused)))
 		uncount(qp);
 		qp->result = MAVIS_FINAL;
 		Debug((DEBUG_MAVIS, "%s:%d\n", __FILE__, __LINE__));
-		while ((r = RB_first(mcx->outgoing))) {
-		    qp = RB_payload(r, struct query *);
-		    ((void (*)(void *)) qp->ac->app_cb) (qp->ac->app_ctx);
-		}
+		answer_outgoing(mcx);
 	    }
 	}
     } else {
