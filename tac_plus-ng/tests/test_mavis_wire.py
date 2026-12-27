@@ -2123,6 +2123,14 @@ def asan_options(*options):
     return mock.patch.dict(os.environ, {"ASAN_OPTIONS": options})
 
 
+def kill_alive(procs):
+    """SIGKILL each process of a children() result that is still there."""
+    for pid, st in procs.items():
+        if alive(pid, st[2]):
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+
+
 MAVISD_STOP_WAIT = 30
 
 
@@ -2135,9 +2143,7 @@ def stop_mavisd(test, p, log):
     except subprocess.TimeoutExpired:
         hung = True
         # the back-ends of the external module are children of mavisd (Linux: the Mavisd tests run there only)
-        for pid in children(p.pid):
-            with contextlib.suppress(ProcessLookupError):
-                os.kill(pid, signal.SIGKILL)
+        kill_alive(children(p.pid))
         p.kill()
         p.wait()
     with open(log, "rb") as f:
@@ -2530,6 +2536,7 @@ class Mavisd(DaemonTestCase):
 
         def stop(p):
             backends.update(children(p.pid))
+            self.addCleanup(kill_alive, backends)
             # a stopped back-end does not read the end of its input: only the kill ends it
             for pid in [*backends, p.pid]:
                 sigstop(pid)
@@ -2549,7 +2556,7 @@ class Mavisd(DaemonTestCase):
         """ASan reports a double free at the exit of mavisd, and exit code 0 hides it from the exit code: the test
         fails."""
         lib = self.preload("double_free", DOUBLE_FREE_AT_EXIT)
-        with asan_options("verify_asan_link_order=0", "exitcode=0"):
+        with asan_options("verify_asan_link_order=0", "exitcode=0", "abort_on_error=0"):
             failure = self.cleanup_failure(lambda p: None, {"LD_PRELOAD": lib})
         self.assertIn("(0, False, ['", failure)
         self.assertIn("attempting double-free", failure)
