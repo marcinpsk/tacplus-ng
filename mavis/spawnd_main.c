@@ -155,7 +155,23 @@ void get_exec_path(char **path, char *dflt)
     char tmp[PATH_MAX];
     ssize_t rls;
 
+    if (dflt[0] == '/') {
+	*path = strdup(dflt);
+	return;
+    }
+    // relative: the workers chdir to "working directory" before execv(); no realpath(), links keep their names
     if (strchr(dflt, '/')) {
+	char cwd[PATH_MAX];
+	size_t len;
+	if (getcwd(cwd, sizeof(cwd)) && cwd[0] == '/') {
+	    char *sep = cwd[1] ? "/" : "";
+	    len = strlen(cwd) + strlen(sep) + strlen(dflt) + 1;
+	    if (len <= PATH_MAX) {
+		*path = Xcalloc(1, len);
+		snprintf(*path, len, "%s%s%s", cwd, sep, dflt);
+		return;
+	    }
+	}
 	*path = strdup(dflt);
 	return;
     }
@@ -1036,6 +1052,10 @@ int spawnd_main(int argc, char **argv, char **envp, char *id)
     get_exec_path(&spawnd_data.child_path, argv[0]);
     spawnd_data.overload = S_queue;
     common_data.progpath = Xstrdup(spawnd_data.child_path);
+    if (strchr(argv[0], '/')) {	// the image after SIGHUP gets the same path, not one relative to the old directory
+	free(common_data.argv[0]);
+	common_data.argv[0] = Xstrdup(common_data.progpath);
+    }
     spawnd_data.keepintvl = -1;
     spawnd_data.keepcnt = -1;
     spawnd_data.keepidle = -1;

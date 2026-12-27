@@ -55,8 +55,8 @@ from tactest import (LINUX, SOURCE, Closed, Connection, Daemon, DaemonTestCase, 
                      needs_loopback_net, needs_epoll, needs_syslog, needs_unix_diag, needs_wchan, radius, run_in_namespace,
                      stop_in_epoll_wait, syslog_outside, wchan)
 from tactest.daemon import (EX_TEMPFAIL, STOP_TIMEOUT, TCP_LISTEN, DaemonError, alive, binary, connections, cpu_seconds,
-                            free_port, free_udp_port, proc_stat, process_title, sanitizer_env, signal_masks, sigstop, spawnd_queue,
-                            spawnd_socket, tcp_fds, tcp_table, unix_socket)
+                            free_port, free_udp_port, prefix, proc_stat, process_title, sanitizer_env, signal_masks, sigstop,
+                            spawnd_queue, spawnd_socket, tcp_fds, tcp_table, unix_socket)
 from tactest.daemon import _sock_diag_dump, sock_diag_missing
 from tactest.daemon import event_loop_waits as daemon_event_loop_waits
 from tactest.daemon import socket_inodes as daemon_socket_inodes
@@ -2133,6 +2133,96 @@ class WorkingDirectory(DaemonTestCase):
             self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
         (worker,) = d.workers()
         self.assertEqual(os.readlink(f"/proc/{worker}/cwd"), os.path.realpath(work))
+
+
+class RelativeProgramPath(DaemonTestCase):
+    """spawnd started with a relative program path: the workers and the image after SIGHUP run that program."""
+
+    CONFIG = None
+
+    def scratch(self):
+        """files_dir() of the test, with a directory work in it."""
+        top = os.path.realpath(self.files_dir())     # realpath: /proc/<pid>/exe has no links
+        work = os.path.join(top, "work")
+        os.mkdir(work)
+        return top, work
+
+    def copy_program(self, top, name):
+        """A copy of the program in top/name; top/lib for its $ORIGIN/../lib."""
+        if not os.path.lexists(os.path.join(top, "lib")):
+            os.symlink(os.path.join(prefix(), "lib"), os.path.join(top, "lib"))
+        os.mkdir(os.path.join(top, name))
+        path = os.path.join(top, name, self.PROGRAM)
+        shutil.copy2(binary(self.PROGRAM), path)
+        return path
+
+    def exe(self, d):
+        """The program files of spawnd and of its workers (Linux)."""
+        return os.readlink(f"/proc/{d.pid}/exe"), {os.readlink(f"/proc/{pid}/exe") for pid in d.workers()}
+
+    def login(self, d):
+        with self.connect(daemon=d) as c:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS", d.stderr_tail())
+
+    def reload(self, d):
+        """SIGHUP, and a login to the new image: its worker serves. Returns when the workers of the old image are gone."""
+        old = d.workers()
+        d.reload()
+        self.login(d)
+        wait_for(self, lambda: not any(alive(pid, start) for pid, start in old.items()), "a worker of the old image is left")
+        for pid in old:
+            d.baseline.forget(pid)
+
+    def test_working_directory(self):
+        """Start as ./tac_plus-ng in sbin, with a "working directory": the workers start, also after SIGHUP."""
+        _, work = self.scratch()
+        sbin = os.path.dirname(binary(self.PROGRAM))
+        d = self.start_daemon(POLICY, spawnd=f"\tspawn {{ working directory = \"{work}\" }}\n",
+                              cwd=sbin, path="./" + self.PROGRAM)
+        self.login(d)
+        self.reload(d)
+        if LINUX:
+            self.assertEqual({os.readlink(f"/proc/{pid}/cwd") for pid in d.workers()}, {work})
+
+    def test_link_with_another_name(self):
+        """Start as ./other-name, a link to the program, with a "working directory": the workers read the section other-name."""
+        top, work = self.scratch()
+        os.symlink(binary(self.PROGRAM), os.path.join(top, "other-name"))
+        template = self.TEMPLATE.replace("id = %s {" % self.PROGRAM, "id = other-name {")
+        self.assertNotEqual(template, self.TEMPLATE)
+        d = self.start_daemon(POLICY, spawnd=f"\tspawn {{ working directory = \"{work}\" }}\n", template=template,
+                              cwd=top, path="./other-name")
+        self.login(d)
+        self.reload(d)
+        if LINUX:   # workers() finds the processes by the name of the link
+            self.assertTrue(d.workers(), d.descendants())
+
+    @unittest.skipUnless(LINUX, "reads the program files of the processes from /proc")
+    def test_directory_link_switch(self):
+        """Start as live/tac_plus-ng, live a link to a directory: after a switch of the link, SIGHUP starts the new program."""
+        top, _ = self.scratch()
+        programs = {name: self.copy_program(top, name) for name in ("v1", "v2")}
+        os.symlink("v1", os.path.join(top, "live"))
+        d = self.start_daemon(POLICY, cwd=top, path=os.path.join("live", self.PROGRAM))
+        self.login(d)
+        self.assertEqual(self.exe(d), (programs["v1"], {programs["v1"]}))
+        os.symlink("v2", os.path.join(top, "live.new"))
+        os.replace(os.path.join(top, "live.new"), os.path.join(top, "live"))
+        self.reload(d)
+        self.assertEqual(self.exe(d), (programs["v2"], {programs["v2"]}))
+
+    @unittest.skipUnless(LINUX, "reads the program files of the processes from /proc")
+    def test_start_directory_replaced(self):
+        """Start as ./tac_plus-ng; a new start directory takes the place of the old one: after SIGHUP, all run the new program."""
+        top, _ = self.scratch()
+        old = self.copy_program(top, "sbin")
+        d = self.start_daemon(POLICY, cwd=os.path.dirname(old), path="./" + self.PROGRAM)
+        self.login(d)
+        self.assertEqual(self.exe(d), (old, {old}))
+        os.rename(os.path.join(top, "sbin"), os.path.join(top, "sbin.old"))
+        new = self.copy_program(top, "sbin")
+        self.reload(d)
+        self.assertEqual(self.exe(d), (new, {new}))
 
 
 class DoneMessagesWaitForSpawnd:
