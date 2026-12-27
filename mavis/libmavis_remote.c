@@ -299,11 +299,9 @@ static int add_ra(sockaddr_union * su, void *data)
 // parse_int() with a range check
 static int parse_int_range(struct sym *sym, char *name, int min, int max)
 {
-    char value[40];
-    snprintf(value, sizeof(value), "%s", sym->buf);
     int v = parse_int(sym);
     if (v < min || v > max)
-	parse_error(sym, "%s must be %d to %d, but got '%s'", name, min, max, value);
+	parse_error(sym, "%s must be %d to %d, but got %d", name, min, max, v);
     return v;
 }
 

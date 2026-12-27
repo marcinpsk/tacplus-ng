@@ -2560,6 +2560,7 @@ class RemoteOptions(DaemonTestCase):
                 code, out = self.parse(f"{option} = {value}")
                 self.assertNotEqual(code, 0, out)
                 self.assertIn(option, out)
+                self.assertIn(f"but got {value}", out)
 
     def test_values_in_range(self):
         for option, value in (("tries", "0"), ("tries", "1"), ("rebalance", "0"), ("rebalance", "5"), ("timeout", "1"),
