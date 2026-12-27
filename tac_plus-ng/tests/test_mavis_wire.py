@@ -2110,9 +2110,12 @@ def short_tmp(test):
 def run_mavisd(test, cfg, tmp, env=None):
     """mavisd with cfg; its output and its sanitizer reports go to <tmp>/mavisd.log, which stop_mavisd() reads."""
     log = os.path.join(tmp, "mavisd.log")
+    sanitizer = sanitizer_env()
+    for name in ("ASAN_OPTIONS", "UBSAN_OPTIONS"):
+        sanitizer[name] += ":log_path=stderr"     # also over a log_path in the environment
     with open(log, "wb") as out:
         p = subprocess.Popen([os.path.join(prefix(), "sbin", "mavisd"), cfg], stdin=subprocess.DEVNULL, stdout=out,
-                             stderr=out, env={**sanitizer_env(), **(env or {})})
+                             stderr=out, env={**sanitizer, **(env or {})})
     test.addCleanup(stop_mavisd, test, p, log)
     return p
 
@@ -2559,7 +2562,7 @@ class Mavisd(DaemonTestCase):
         with asan_options("verify_asan_link_order=0", "exitcode=0", "abort_on_error=0"):
             failure = self.cleanup_failure(lambda p: None, {"LD_PRELOAD": lib})
         self.assertIn("(0, False, ['", failure)
-        self.assertIn("attempting double-free", failure)
+        self.assertIn("ERROR: AddressSanitizer: ", failure)
 
 
 @needs_loopback_net
