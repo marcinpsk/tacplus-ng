@@ -185,7 +185,7 @@ def scratch_dir(name):
     base = os.environ.get("TACTEST_WORKDIR")
     if base:
         os.makedirs(base, exist_ok=True)
-    return tempfile.mkdtemp(prefix="tactest-%s-" % name, dir=base or None)
+    return os.path.abspath(tempfile.mkdtemp(prefix="tactest-%s-" % name, dir=base or None))     # Daemon.start(cwd=)
 
 
 # --- ports -------------------------------------------------------------------
@@ -988,11 +988,14 @@ class Daemon:
     def pid(self):
         return self.proc.pid
 
-    def start(self, may_exit=False):
+    def start(self, may_exit=False, cwd=None, path=None):
         """Start the master and wait until it accepts connections.
 
         An exit before that is a failure, unless may_exit: then start()
         returns, and the test checks exit_code.
+
+        cwd: the start directory of spawnd. path: the program path, also argv[0];
+        a relative path is relative to cwd, as in "cd cwd; path ...". The default is binary(program).
         """
         self.port = free_port(self.address)
         if self.udp:
@@ -1002,7 +1005,7 @@ class Daemon:
             self.ports[name] = (free_udp_port if udp else free_port)(self.address)
         self.write_config()
         stderr = open(self.stderr_path, "ab")
-        argv = [binary(self.program)]
+        argv = [path or binary(self.program)]
         debug = self.debug or os.environ.get("TACTEST_DEBUG")
         if debug:
             argv += ["-d", str(debug), "-D"]
@@ -1014,7 +1017,7 @@ class Daemon:
             env["SPAWND_LISTEN_FDS"] = str(self.inherit.fileno())
         self.stopped = False
         self.proc = subprocess.Popen(argv + ["-f", self.cfg], stderr=stderr, stdout=stderr,
-                                     stdin=self.stdin, pass_fds=fds, env=env,
+                                     stdin=self.stdin, pass_fds=fds, env=env, cwd=cwd,
                                      preexec_fn=self.preexec_fn)
         stderr.close()
         self.exit_code = self._wait_ready()
@@ -1187,7 +1190,7 @@ class Daemon:
         if not LINUX or self.proc is None:
             return {}
         # the process name, not /proc/<pid>/exe: a process that is not dumpable gives no access to its exe link
-        name = os.path.basename(binary(self.program))[:15]     # spawnd execs this path, a link too
+        name = os.path.basename(self.proc.args[0])[:15]     # spawnd execs this path, a link too
         return {pid: st[2] for pid, st in children(self.pid).items() if st[0] not in ("Z", "X") and proc_name(pid) == name}
 
     def users(self, pid=None):

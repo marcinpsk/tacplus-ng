@@ -460,6 +460,12 @@ class DaemonTestCase(unittest.TestCase):
                 shutil.rmtree(self._files, ignore_errors=True)
         return result
 
+    def files_dir(self):
+        """The directory of scratch_file(): removed after the daemons stopped, kept when the test fails."""
+        if self._files is None:
+            self._files = daemon.scratch_dir(self.id().split(".")[-1] + "-files")
+        return self._files
+
     def scratch_file(self, name, text, mode=None):
         """Write a file for the configuration of a daemon of this test; it is removed after the daemons stopped.
 
@@ -467,9 +473,7 @@ class DaemonTestCase(unittest.TestCase):
         A new file with its mode replaces the old one, so a reader of the old file never sees it truncated,
         half written or without its mode.
         """
-        if self._files is None:
-            self._files = daemon.scratch_dir(self.id().split(".")[-1] + "-files")
-        path = os.path.join(self._files, name)
+        path = os.path.join(self.files_dir(), name)
         with open(path + ".new", "w") as f:
             f.write(text)
         if mode is not None:
@@ -493,12 +497,12 @@ class DaemonTestCase(unittest.TestCase):
         self.baseline = detect.Baseline(self.daemon, since=type(self)._last)
         type(self)._last = self.baseline
 
-    def start_daemon(self, body="", check=True, **kw):
+    def start_daemon(self, body="", check=True, cwd=None, path=None, **kw):
         """Start a daemon for this test only; stopped and checked when the test ends.
 
         check=False skips the crash detectors (a test that breaks the
         daemon on purpose); leftover processes still fail the test.
-        Keyword arguments go to Daemon.
+        cwd and path go to Daemon.start(), the other keyword arguments to Daemon.
         """
         kw.setdefault("name", self.id().split(".")[-1])
         kw.setdefault("program", self.PROGRAM)
@@ -510,7 +514,7 @@ class DaemonTestCase(unittest.TestCase):
         d.baseline = None
         self._scratch.append(d)
         self.addCleanup(self._finish_daemon, d, check)
-        d.start()
+        d.start(cwd=cwd, path=path)
         if check:
             d.baseline = detect.Baseline(d)
         return d
