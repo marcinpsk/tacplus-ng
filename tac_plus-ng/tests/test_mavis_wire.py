@@ -1,5 +1,6 @@
 """MAVIS wire replies and external-mt child recovery."""
 
+import contextlib
 import ctypes
 import os
 import re
@@ -19,7 +20,7 @@ from unittest import mock
 
 from tactest import (LINUX, DaemonTestCase, Stub, Syslog, concurrently, config, cpu_bound_connection, detect,
                      needs_loopback_net, needs_syslog, prefix, syslog_outside, tacacs)
-from tactest.daemon import parse_only, sanitizer_env, sanitizers
+from tactest.daemon import alive, children, parse_only, sanitizer_env, sanitizers, sigstop
 import test_mavis
 from test_mavis import BACKEND, PERMIT, TEE_IDS, worker_leaks
 from test_process import FAILING_CALLS
@@ -2110,25 +2111,33 @@ def run_mavisd(test, cfg, tmp, env=None):
     """mavisd with cfg; its output and its sanitizer reports go to <tmp>/mavisd.log, which stop_mavisd() reads."""
     log = os.path.join(tmp, "mavisd.log")
     with open(log, "wb") as out:
-        # a session of its own: the kill in stop_mavisd() also gets the back-ends of the external module
         p = subprocess.Popen([os.path.join(prefix(), "sbin", "mavisd"), cfg], stdin=subprocess.DEVNULL, stdout=out,
-                             stderr=out, env={**sanitizer_env(), **(env or {})}, start_new_session=True)
+                             stderr=out, env={**sanitizer_env(), **(env or {})})
     test.addCleanup(stop_mavisd, test, p, log)
     return p
 
 
+MAVISD_STOP_WAIT = 30
+
+
 def stop_mavisd(test, p, log):
-    """catchterm() ends mavisd with exit code 0: another exit code, a kill after 30 s or a sanitizer report fails."""
+    """catchterm() ends mavisd with exit code 0: another exit code, a sanitizer report or no end in time fails."""
     p.terminate()
     try:
-        p.wait(30)
+        p.wait(MAVISD_STOP_WAIT)
+        hung = False
     except subprocess.TimeoutExpired:
-        os.killpg(p.pid, signal.SIGKILL)
+        hung = True
+        # the back-ends of the external module are children of mavisd (Linux: the Mavisd tests run there only)
+        for pid in children(p.pid):
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+        p.kill()
         p.wait()
     with open(log, "rb") as f:
         out = f.read().decode(errors="replace")
     report = [line for line in out.splitlines() if "Sanitizer" in line or "runtime error" in line]
-    test.assertEqual((p.returncode, report), (0, []), out[-2000:])
+    test.assertEqual((p.returncode, hung, report), (0, False, []), out[-2000:])
 
 
 def remote_module(server, local=None, options="timeout = 5\n\t\ttries = 1"):
@@ -2294,6 +2303,23 @@ os.execv(sys.argv[3], sys.argv[3:])
                     self.assertIn("local address", out)
 
 
+# LD_PRELOAD: a double free at the exit of a process with ASan, which ASan reports
+DOUBLE_FREE_AT_EXIT = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdlib.h>
+
+__attribute__((destructor)) static void double_free(void)
+{
+    if (dlsym(RTLD_DEFAULT, "__asan_init")) {
+        void *volatile p = malloc(8);
+        free(p);
+        free(p);
+    }
+}
+"""
+
+
 @unittest.skipUnless(LINUX, "the abstract unix socket namespace")
 @unittest.skipUnless(os.path.exists(os.path.join(prefix(), "sbin", "mavisd")), "no installed mavisd")
 class Mavisd(DaemonTestCase):
@@ -2321,10 +2347,10 @@ class Mavisd(DaemonTestCase):
 	}}
 }}
 """)
-        p = run_mavisd(self, cfg, self.tmp, env)
+        self.mavisd = run_mavisd(self, cfg, self.tmp, env)
         deadline = time.monotonic() + 30
         while not os.path.exists(path):
-            self.assertIsNone(p.poll(), "mavisd exited")
+            self.assertIsNone(self.mavisd.poll(), "mavisd exited")
             self.assertLess(time.monotonic(), deadline, "mavisd did not bind its path")
             time.sleep(0.05)
         return path
@@ -2442,15 +2468,20 @@ class Mavisd(DaemonTestCase):
             with d.connect(timeout=15.0) as c:
                 self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
 
-    def test_listener_after_a_failed_epoll_change(self):
-        """The epoll watch of the listener fails once: mavisd watches the socket again and reads the requests."""
+    def preload(self, name, source):
+        """<tmp>/<name>.so, built from source for LD_PRELOAD; the test skips without a C compiler."""
         cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
         if not cc:
             self.skipTest("no C compiler for the wrapper")
-        lib = os.path.join(self.tmp, "failing_calls.so")
+        lib = os.path.join(self.tmp, name + ".so")
         with open(lib[:-3] + ".c", "w") as f:
-            f.write(FAILING_CALLS)
+            f.write(source)
         subprocess.run([cc, "-shared", "-fPIC", "-o", lib, lib[:-3] + ".c", "-ldl"], check=True)
+        return lib
+
+    def test_listener_after_a_failed_epoll_change(self):
+        """The epoll watch of the listener fails once: mavisd watches the socket again and reads the requests."""
+        lib = self.preload("failing_calls", FAILING_CALLS)
         count = os.path.join(self.tmp, "failing_calls")
         # FAILING_CALLS of test_process: the first watch of a unix socket with a path fails in mavisd, a child of this
         # process; a gcc build: the wrapper comes before libasan
@@ -2463,6 +2494,56 @@ class Mavisd(DaemonTestCase):
         sock.sendto(request(b"s1"), path)
         self.assertEqual(self.replies(sock), [b"s1"])
         self.assertEqual(os.path.getsize(count), 1)
+
+    def cleanup_failure(self, at_end, env=None):
+        """The failure of the cleanup of a test that gets a reply from mavisd and then calls at_end(mavisd)."""
+        class Test(Mavisd):
+            def runTest(inner):
+                path = inner.start_mavisd(env=env)
+                sock = inner.client()
+                sock.sendto(request(b"s1"), path)
+                inner.assertEqual(inner.replies(sock), [b"s1"])
+                at_end(inner.mavisd)
+
+        test, result = Test(), unittest.TestResult()
+        test.run(result)
+        if test._files:
+            self.addCleanup(shutil.rmtree, test._files, True)
+        (failure,) = [text for _, text in result.errors + result.failures]
+        return failure
+
+    def test_cleanup_after_another_exit_code(self):
+        """mavisd ends with another exit code than 0 after the last reply: the test fails."""
+        failure = self.cleanup_failure(lambda p: (p.kill(), p.wait()))
+        self.assertIn("(-9, False, []) != (0, False, [])", failure)
+
+    def test_cleanup_of_a_mavisd_that_does_not_end(self):
+        """mavisd does not end after SIGTERM: the cleanup kills it and its back-end, and the test fails."""
+        backends = {}
+
+        def stop(p):
+            backends.update(children(p.pid))
+            sigstop(p.pid)
+
+        with mock.patch(f"{__name__}.MAVISD_STOP_WAIT", 1):
+            failure = self.cleanup_failure(stop)
+        self.assertIn("(-9, True, []) != (0, False, [])", failure)
+        self.assertNotEqual(backends, {})
+        deadline = time.monotonic() + 10
+        while any(alive(pid, st[2]) for pid, st in backends.items()):
+            self.assertLess(time.monotonic(), deadline, "a back-end is still there")
+            time.sleep(0.05)
+
+    @unittest.skipUnless(os.path.exists(os.path.join(prefix(), "sbin", "mavisd"))
+                         and "address" in sanitizers("sbin/mavisd"), "a mavisd without ASan")
+    def test_cleanup_after_a_sanitizer_report(self):
+        """ASan reports a double free at the exit of mavisd, and exit code 0 hides it from the exit code: the test
+        fails."""
+        lib = self.preload("double_free", DOUBLE_FREE_AT_EXIT)
+        asan = sanitizer_env()["ASAN_OPTIONS"] + ":verify_asan_link_order=0:exitcode=0"
+        failure = self.cleanup_failure(lambda p: None, {"LD_PRELOAD": lib, "ASAN_OPTIONS": asan})
+        self.assertIn("(0, False, ['", failure)
+        self.assertIn("attempting double-free", failure)
 
 
 @needs_loopback_net
