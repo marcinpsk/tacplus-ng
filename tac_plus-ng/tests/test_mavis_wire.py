@@ -2373,6 +2373,25 @@ class Mavisd(DaemonTestCase):
         self.assert_refused([(f"{size} bytes", text + b"17 " + b"x" * (size - len(text) - 4) + b"\n")
                              for size in (0xffff, 0x10000, 0x10010)])
 
+    @needs_syslog
+    def test_malformed_request_from_an_unbound_socket(self):
+        """The log line for a malformed request from a unix socket without an address names an unknown client."""
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        self.assert_refused([])
+        unbound = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.addCleanup(unbound.close)
+        unbound.sendto(request(b"unbound") + b"\0", os.path.join(self.tmp, "m"))
+        sock = self.client("d")
+        last = request(b"after-unbound")
+        sock.sendto(last, os.path.join(self.tmp, "m"))
+        self.assertEqual(self.replies(sock), [attributes(last)[b"21"]])
+        deadline = time.monotonic() + 5
+        while not any(b"Ignoring malformed query from (unknown)" in m for m in log.messages):
+            self.assertLess(time.monotonic(), deadline, log.messages)
+            time.sleep(0.05)
+
     def test_module_that_changes_the_serial(self):
         """A "script in" of the module sets another serial: mavisd answers with the serial of the client request."""
         path = self.start_mavisd(script='script in { set $SERIAL = "changed" }')
