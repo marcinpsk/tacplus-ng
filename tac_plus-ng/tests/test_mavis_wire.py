@@ -1914,7 +1914,7 @@ class BlowfishSizeLimit(DaemonTestCase):
 
     def assert_clean_exit(self, p, what):
         err = p.stderr.decode(errors="replace")
-        report = [line for line in err.splitlines() if "Sanitizer" in line or "runtime error" in line]
+        report = sanitizer_report(err)
         self.assertEqual((p.returncode, report), (0, []), f"{what}: {err[-2000:]}")
 
     def test_request_at_the_size_limit(self):
@@ -2111,8 +2111,8 @@ def run_mavisd(test, cfg, tmp, env=None):
     """mavisd with cfg; its output and its sanitizer reports go to <tmp>/mavisd.log, which stop_mavisd() reads."""
     log = os.path.join(tmp, "mavisd.log")
     sanitizer = sanitizer_env()
-    for name in ("ASAN_OPTIONS", "UBSAN_OPTIONS"):
-        sanitizer[name] += ":log_path=stderr"     # also over a log_path in the environment
+    for name in ("ASAN_OPTIONS", "UBSAN_OPTIONS", "LSAN_OPTIONS"):  # also over a log_path in the environment
+        sanitizer[name] = ":".join(filter(None, [sanitizer.get(name), "log_path=stderr"]))
     with open(log, "wb") as out:
         p = subprocess.Popen([os.path.join(prefix(), "sbin", "mavisd"), cfg], stdin=subprocess.DEVNULL, stdout=out,
                              stderr=out, env={**sanitizer, **(env or {})})
@@ -2134,6 +2134,14 @@ def kill_alive(procs):
                 os.kill(pid, signal.SIGKILL)
 
 
+# the first line of an ASan, LeakSanitizer or UBSan report; not the lines of ASAN_OPTIONS verbosity
+SANITIZER_REPORT = re.compile(r"==\d+==ERROR: \w+Sanitizer|: runtime error: ")
+
+
+def sanitizer_report(text):
+    return [line for line in text.splitlines() if SANITIZER_REPORT.search(line)]
+
+
 MAVISD_STOP_WAIT = 30
 
 
@@ -2151,8 +2159,7 @@ def stop_mavisd(test, p, log):
         p.wait()
     with open(log, "rb") as f:
         out = f.read().decode(errors="replace")
-    report = [line for line in out.splitlines() if "Sanitizer" in line or "runtime error" in line]
-    test.assertEqual((p.returncode, hung, report), (0, False, []), out[-2000:])
+    test.assertEqual((p.returncode, hung, sanitizer_report(out)), (0, False, []), out[-2000:])
 
 
 def remote_module(server, local=None, options="timeout = 5\n\t\ttries = 1"):
@@ -2556,13 +2563,12 @@ class Mavisd(DaemonTestCase):
     @unittest.skipUnless(os.path.exists(os.path.join(prefix(), "sbin", "mavisd"))
                          and "address" in sanitizers("sbin/mavisd"), "a mavisd without ASan")
     def test_cleanup_after_a_sanitizer_report(self):
-        """ASan reports a double free at the exit of mavisd, and exit code 0 hides it from the exit code: the test
-        fails."""
+        """ASan reports a double free at the exit of mavisd: the failure of the test has the report."""
         lib = self.preload("double_free", DOUBLE_FREE_AT_EXIT)
-        with asan_options("verify_asan_link_order=0", "exitcode=0", "abort_on_error=0"):
+        with asan_options("verify_asan_link_order=0"):
             failure = self.cleanup_failure(lambda p: None, {"LD_PRELOAD": lib})
-        self.assertIn("(0, False, ['", failure)
-        self.assertIn("ERROR: AddressSanitizer: ", failure)
+        # the diff of the tuple from stop_mavisd() lists the report lines; the log tail has no "['"
+        self.assertRegex(failure, r"\['==\d+==ERROR: AddressSanitizer: ")
 
 
 @needs_loopback_net
