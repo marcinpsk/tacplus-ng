@@ -2121,6 +2121,19 @@ class RemoteUnixSocket(UnixPeer, DaemonTestCase):
             self.assertEqual(self.login(d), "PASS")
         self.assertEqual(sorted(set(self.sources)), sorted(f"{local}.{pid}" for pid in d.workers()))
 
+    def test_two_modules_with_the_same_local_path(self):
+        """The second remote module of a process with the same "local address" does not take the path of the first.
+
+        Its bind fails. Before, it removed the path of the first module as a stale path and bound it, and the replies to
+        the first module then came to its socket.
+        """
+        server = f'path = "{self.unix_peer()}"'
+        local = os.path.join(self.tmp, "c")
+        other = os.path.join(self.tmp, "other")     # a server that does not answer
+        second = remote_module(f'path = "{other}"', local).split(BACKEND)[0]
+        d = self.start_daemon(remote_module(server, local).replace(BACKEND, second + BACKEND))
+        self.assertEqual(self.login(d), "PASS")
+
     def test_local_path_after_a_restart(self):
         """A worker removes the path that it bound when it ends, and the next worker binds a path of its own."""
         server = f'path = "{self.unix_peer()}"'
@@ -2167,12 +2180,14 @@ class RemoteUnixSocket(UnixPeer, DaemonTestCase):
                 self.assertEqual(run.result(), status)
 
     def test_local_path_too_long(self):
-        """The path and its suffix must fit a unix socket address."""
-        local = "/tmp/" + "x" * 100
-        body = remote_module('path = "/tmp/s"', local)
-        code, out = parse_only(self.scratch_file("long.cfg", config.render(body=body)))
-        self.assertNotEqual(code, 0, out)
-        self.assertIn("local address", out)
+        """The path and its suffix must fit a unix socket address: the path can have at most 96 bytes."""
+        for local, ok in (("/tmp/" + "x" * 92, False), ("/tmp/" + "x" * 91, True), ("unix:/tmp/" + "x" * 91, True)):
+            with self.subTest(local=local, ok=ok):
+                body = remote_module('path = "/tmp/s"', local)
+                code, out = parse_only(self.scratch_file("long.cfg", config.render(body=body)))
+                self.assertEqual(code == 0, ok, out)
+                if not ok:
+                    self.assertIn("local address", out)
 
 
 @unittest.skipUnless(LINUX, "the abstract unix socket namespace")

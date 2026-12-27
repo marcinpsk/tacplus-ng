@@ -1298,10 +1298,14 @@ session  required       pam_opendirectory.so</screen>
               <para>Set address for outgoing IP connections.</para>
               <para>For a server with a path, set a path. Each process binds this path with a dot and its process ID
               as suffix, for example <literal>/run/mavis/remote.1234</literal>. Thus each worker process has its own
-              address for the replies. A process removes its path when it stops. A path of an earlier process with
-              the same process ID is removed before the bind. The path can have at most 96 bytes.</para>
+              address for the replies. A process removes its path when it stops. After an abnormal end (for example
+              SIGKILL), the path stays. Before the bind, a process removes such a path of an earlier process with the
+              same process ID, if no socket has it. Two remote modules of one process need different local
+              addresses. The path can have at most 96 bytes.</para>
               <para>Without a local address, the socket for a server with a path gets an abstract address that the
-              kernel selects (autobind). This works on Linux only.</para>
+              kernel selects (autobind). This works on Linux only. Earlier versions of
+              <emphasis role="bold">mavisd</emphasis> cannot reply to such an address: update
+              <emphasis role="bold">mavisd</emphasis> first, or set a local address.</para>
             </listitem>
             <listitem>
               <para>

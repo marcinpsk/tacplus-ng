@@ -85,6 +85,19 @@ struct query {
 // the suffix of a local unix path: "." and the process ID
 #define PID_SUFFIX_MAX 12
 
+#ifdef AF_UNIX
+// remove a socket file that no socket has bound (left by an earlier process with this process ID), not a live one
+static void unlink_stale(sockaddr_union * su)
+{
+    int s = socket(AF_UNIX, SOCK_DGRAM, 0);
+    if (s < 0)
+	return;
+    if (connect(s, &su->sa, su_len(su)) < 0 && errno == ECONNREFUSED)
+	unlink(su->sun.sun_path);
+    close(s);
+}
+#endif
+
 static int udp_bind(mavis_ctx * mcx)
 {
     int s;
@@ -98,12 +111,12 @@ static int udp_bind(mavis_ctx * mcx)
     if (su.sa.sa_family == AF_UNIX) {
 	size_t n = strlen(su.sun.sun_path);
 	if (n) {
-	    // each process binds a path of its own; a path of an earlier process with this process ID is stale
+	    // each process binds a path of its own
 	    snprintf(su.sun.sun_path + n, sizeof(su.sun.sun_path) - n, ".%ld", (long) getpid());
 #ifdef WITH_SUN_LEN
 	    su.sun.sun_len = strlen(su.sun.sun_path) + 1;
 #endif
-	    unlink(su.sun.sun_path);
+	    unlink_stale(&su);
 	} else			// autobind: the kernel selects an abstract address of this socket (Linux)
 	    len = (socklen_t) sizeof(sa_family_t);
     }
@@ -318,7 +331,7 @@ static int mavis_parse_in(mavis_ctx * mcx, struct sym *sym)
 #ifdef AF_UNIX
 	    if (mcx->local_addr->sa.sa_family == AF_UNIX) {
 		size_t path_max = sizeof(mcx->local_addr->sun.sun_path) - PID_SUFFIX_MAX;
-		if (strlen(sym->buf) > path_max)
+		if (strlen(mcx->local_addr->sun.sun_path) > path_max)
 		    parse_error(sym, "local address: the path '%s' is too long, at most %d bytes", sym->buf, (int) path_max);
 	    }
 #endif
