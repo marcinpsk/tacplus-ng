@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <limits.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -89,6 +90,9 @@ struct query {
 // remove a socket file that no socket has bound (left by an earlier process with this process ID), not a live one
 static void unlink_stale(sockaddr_union * su)
 {
+    struct stat st;
+    if (lstat(su->sun.sun_path, &st) || !S_ISSOCK(st.st_mode))	// Linux: connect() to any other file gives ECONNREFUSED
+	return;
     int s = socket(AF_UNIX, SOCK_DGRAM, 0);
     if (s < 0)
 	return;
@@ -104,7 +108,7 @@ static int udp_bind(mavis_ctx * mcx)
     sockaddr_union su = *mcx->local_addr;
     socklen_t len = su_len(&su);
 #ifdef DEBUG
-    char buf[INET6_ADDRSTRLEN];
+    char buf[sizeof(sockaddr_union)];
 #endif
 
 #ifdef AF_UNIX

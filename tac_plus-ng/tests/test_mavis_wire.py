@@ -2173,6 +2173,41 @@ class RemoteUnixSocket(UnixPeer, DaemonTestCase):
         d = self.start_daemon(remote_module(server, local).replace(BACKEND, second + BACKEND))
         self.assertEqual(self.login(d), "PASS")
 
+    def mavistest_after_a_file(self, kind):
+        """mavistest with "local address" <tmp>/c, where <tmp>/c.<its process ID> is a file of kind already: "socket"
+        (a socket file that no socket has bound, as after SIGKILL) or "regular"."""
+        local = os.path.join(self.tmp, "c")
+        module = remote_module(f'path = "{self.unix_peer()}"', local).split(BACKEND)[0]
+        cfg = self.scratch_file("mavistest.cfg", "id = test {" + module + "}\n")
+        # the file for the process ID of the wrapper, which then becomes mavistest
+        wrapper = """
+import os, socket, sys
+path = "%s.%d" % (sys.argv[1], os.getpid())
+if sys.argv[2] == "socket":
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    s.bind(path)
+    s.close()
+else:
+    open(path, "w").close()
+os.execv(sys.argv[3], sys.argv[3:])
+"""
+        mavistest = os.path.join(prefix(), "bin", "mavistest")
+        args = [sys.executable, "-I", "-c", wrapper, local, kind, mavistest, cfg, "test", "TACPLUS", "alice", "pw"]
+        return subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60, env=sanitizer_env(),
+                              check=False)
+
+    def test_stale_local_path(self):
+        """A socket file that no socket has bound has the path of the process: the process removes it and binds."""
+        p = self.mavistest_after_a_file("socket")
+        self.assertRegex(p.stderr.decode(errors="replace"), r"\nOutput attribute-value-pairs:\n(.*\n)*RESULT +ACK\n")
+        self.assertEqual([name for name in os.listdir(self.tmp) if name.startswith("c")], [])
+
+    def test_regular_file_at_the_local_path(self):
+        """A file that is not a socket has the path of the process: the process keeps it, and has no socket."""
+        p = self.mavistest_after_a_file("regular")
+        self.assertNotRegex(p.stderr.decode(errors="replace"), r"RESULT +ACK\n")
+        self.assertEqual(len([name for name in os.listdir(self.tmp) if name.startswith("c.")]), 1)
+
     def test_local_path_after_a_restart(self):
         """A worker removes the path that it bound when it ends, and the next worker binds a path of its own."""
         server = f'path = "{self.unix_peer()}"'

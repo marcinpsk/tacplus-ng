@@ -1301,6 +1301,7 @@ session  required       pam_opendirectory.so</screen>
               address for the replies. A process removes its path when it stops. After an abnormal end (for example
               SIGKILL), the path stays. Before the bind, a process removes such a path of an earlier process with the
               same process ID, if no socket has it. Two remote modules of one process need different local
+              addresses. Processes in different PID namespaces that share the directory also need different local
               addresses. The path can have at most 96 bytes.</para>
               <para>Without a local address, the socket for a server with a path gets an abstract address that the
               kernel selects (autobind). This works on Linux only. Earlier versions of
