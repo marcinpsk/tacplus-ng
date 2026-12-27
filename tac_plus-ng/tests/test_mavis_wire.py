@@ -2709,6 +2709,14 @@ def mavistest_run(cfg, password="pw"):
     return p.returncode, p.stderr.decode(errors="replace")
 
 
+def wait_for_message(test, log, text, timeout=10):
+    deadline = time.monotonic() + timeout
+    while not any(text in m for m in log.messages):
+        test.assertLess(time.monotonic(), deadline, log.messages[-20:])
+        time.sleep(0.05)
+    return [m for m in log.messages if text in m]
+
+
 @unittest.skipUnless(os.path.exists(os.path.join(prefix(), "bin", "mavistest")), "no installed mavistest")
 class RemoteWithoutServer(DaemonTestCase):
     """A remote module without a server (none in the configuration, or none that resolves) sends no request."""
@@ -2723,4 +2731,62 @@ class RemoteWithoutServer(DaemonTestCase):
         self.assertEqual(code, 0, err[-2000:])
         self.assertNotIn("Output attribute-value-pairs", err)
         self.assertLess(time.monotonic() - start, 5, "mavistest waited for a reply")
+
+
+@unittest.skipUnless(LINUX, "unix socket paths of 45 bytes and more in /tmp")
+class RemoteLogAddresses(UnixPeer, DaemonTestCase):
+    """The log lines of the remote module name a unix path that is longer than an IPv6 address."""
+
+    CONFIG = None
+
+    def setUp(self):
+        super().setUp()
+        self.tmp = short_tmp(self)
+
+    @needs_syslog
+    @unittest.skipUnless(os.path.exists(os.path.join(prefix(), "sbin", "mavisd")), "no installed mavisd")
+    def test_stat_line(self):
+        """mavisd sends LOGSTATS through the module each second: the STAT line of the server has its path.
+
+        Before, the line had the bytes of a buffer that su_ntoa() did not fill.
+        """
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        path = os.path.join(self.tmp, "s" * 50)
+        self.assertGreater(len(path), 45)
+        cfg = self.scratch_file("mavisd.cfg", f"""id = mavisd {{
+	listen = {{ path = "{self.tmp}/m" }}
+	stat period = 1
+	mavis module = remote {{ server {{ path = "{path}" }} }}
+}}
+""")
+        run_mavisd(self, cfg, self.tmp)
+        (line,) = wait_for_message(self, log, b"STAT remote: [")[:1]
+        self.assertIn(b"STAT remote: [%s]:0 " % path.encode(), line)
+
+    @needs_syslog
+    @unittest.skipIf(os.environ.get("TACTEST_DEBUG"), "with a debug mask, the worker logs to stderr")
+    def test_reply_from_an_unknown_peer(self):
+        """A datagram that does not come from a server: the log line names its long path, or an unknown sender.
+
+        Before, su_ntoa() gave NULL for both, and the line passed it for %s.
+        """
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        d = self.start_daemon(remote_module(f'path = "{self.unix_peer()}"', local=f"{self.tmp}/l"))
+        with d.connect(timeout=15.0) as c:
+            self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+        (local,) = [f for f in os.listdir(self.tmp) if f.startswith("l.")]
+        stray = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.addCleanup(stray.close)
+        long_path = os.path.join(self.tmp, "u" * 50)
+        stray.bind(long_path)
+        stray.sendto(request(b"stray"), os.path.join(self.tmp, local))
+        wait_for_message(self, log, b"Alert: reply from unknown peer %s:0" % long_path.encode())
+        unbound = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.addCleanup(unbound.close)
+        unbound.sendto(request(b"unbound"), os.path.join(self.tmp, local))
+        wait_for_message(self, log, b"Alert: reply from unknown peer (unknown):0")
 

@@ -108,6 +108,17 @@ socklen_t su_len(sockaddr_union *);
 char *su_ntoa(sockaddr_union *, char *, size_t);
 
 /*
+ * char *su_ntoa_log (sockaddr_union * su, char *buf, size_t buflen)
+ *
+ * su_ntoa() for a log line: "(unknown)" if su_ntoa() gives NULL, for
+ * example for an address without a family. A buffer of SU_NTOA_MAX
+ * bytes holds each address, a unix path too.
+ *
+ */
+#define SU_NTOA_MAX sizeof(sockaddr_union)
+char *su_ntoa_log(sockaddr_union *, char *, size_t);
+
+/*
  * int su_pton (sockaddr_union *su, char *address);
  * int su_pton_p (sockaddr_union *, char *address, int port);
  *

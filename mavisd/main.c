@@ -105,13 +105,6 @@ static void mavis_io(struct query *app_ctx)
     return;
 }				/* if */
 
-// the address of a client for a log line; su_ntoa() gives NULL, for example for an unbound unix socket
-static char *client_ntoa(sockaddr_union * sa, char *buf, size_t len)
-{
-    char *s = su_ntoa(sa, buf, len);
-    return s ? s : "(unknown)";
-}
-
 void client_io(struct context *ctx, int cur)
 {
 /* We have incoming data. */
@@ -121,7 +114,7 @@ void client_io(struct context *ctx, int cur)
     socklen_t sinlen;
     char *avt;
     av_datagram buf;
-    char ibuf[sizeof(sockaddr_union)];	// su_ntoa() of a unix path too
+    char ibuf[SU_NTOA_MAX];
     av_ctx *avc;
     static struct query *q = NULL;
 
@@ -138,7 +131,7 @@ void client_io(struct context *ctx, int cur)
 /* Check client IP address */
     res = acl_check(&sa);
     if (!res) {
-	logmsg("Ignoring query from %s", client_ntoa(&sa, ibuf, sizeof(ibuf)));
+	logmsg("Ignoring query from %s", su_ntoa_log(&sa, ibuf, sizeof(ibuf)));
 	return;
     }
 
@@ -147,14 +140,14 @@ void client_io(struct context *ctx, int cur)
     avc = av_new(NULL, NULL);
     // the same rules as for a reply in the remote module: a datagram that is not whole attribute lines is refused
     if (av_datagram_to_array(avc, buf, (size_t) buflen, ctx->blowfish)) {
-	logmsg("Ignoring malformed query from %s", client_ntoa(&sa, ibuf, sizeof(ibuf)));
+	logmsg("Ignoring malformed query from %s", su_ntoa_log(&sa, ibuf, sizeof(ibuf)));
 	counter_err++, counter_p_err++;
 	av_free(avc);
 	return;
     }
     serial = av_get(avc, AV_A_SERIAL);
     if (!serial) {
-	logmsg("query from %s lacks serial", client_ntoa(&sa, ibuf, sizeof(ibuf)));
+	logmsg("query from %s lacks serial", su_ntoa_log(&sa, ibuf, sizeof(ibuf)));
 	counter_err++, counter_p_err++;
 	av_free(avc);
 	return;
@@ -165,7 +158,7 @@ void client_io(struct context *ctx, int cur)
 
     if (RB_search(deferred_by_serial, q)) {
 	Debug((DEBUG_PROC, "Duplicate detected\n"));
-	logmsg("Ignoring duplicate query from %s (backlog: %d)", client_ntoa(&sa, ibuf, sizeof(ibuf)), backlog);
+	logmsg("Ignoring duplicate query from %s (backlog: %d)", su_ntoa_log(&sa, ibuf, sizeof(ibuf)), backlog);
 	counter_retry++, counter_p_retry++;
 	av_free(avc);
 	return;
@@ -173,7 +166,7 @@ void client_io(struct context *ctx, int cur)
 
     if (av_get(avc, AV_A_RESULT)) {
 	Debug((DEBUG_PROC, "AV_A_RESULT already set. Spoofing?\n"));
-	logmsg("Ignoring query with pre-set result code " "from %s (backlog: %d)", client_ntoa(&sa, ibuf, sizeof(ibuf)), backlog);
+	logmsg("Ignoring query with pre-set result code " "from %s (backlog: %d)", su_ntoa_log(&sa, ibuf, sizeof(ibuf)), backlog);
 	counter_err++, counter_p_err++;
 	av_free(avc);
 	return;

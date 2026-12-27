@@ -108,7 +108,7 @@ static int udp_bind(mavis_ctx * mcx)
     sockaddr_union su = *mcx->local_addr;
     socklen_t len = su_len(&su);
 #ifdef DEBUG
-    char buf[sizeof(sockaddr_union)];
+    char buf[SU_NTOA_MAX];
 #endif
 
 #ifdef AF_UNIX
@@ -126,7 +126,7 @@ static int udp_bind(mavis_ctx * mcx)
     }
 #endif
 
-    Debug((DEBUG_MAVIS, "+ %s (%s:%u)\n", __func__, su_ntoa(&su, buf, (int) sizeof(buf)), (unsigned) su_get_port(&su)));
+    Debug((DEBUG_MAVIS, "+ %s (%s:%u)\n", __func__, su_ntoa_log(&su, buf, sizeof(buf)), (unsigned) su_get_port(&su)));
 
     if ((s = su_socket(su.sa.sa_family, SOCK_DGRAM, 0)) < 0) {
 	Debug((DEBUG_MAVIS, "- %s: socket() failed\n", __func__));
@@ -574,11 +574,10 @@ static int mavis_send_in(mavis_ctx * mcx, av_ctx ** ac)
 	u_long backlog_max = 0;
 	u_long backlog_max_p = 0;
 	for (rat = mcx->remote_addr; rat; rat = rat->next) {
-	    char buf[INET6_ADDRSTRLEN];
-	    su_ntoa(&rat->sa, buf, (socklen_t) sizeof(buf));
+	    char buf[SU_NTOA_MAX];
 	    logmsg
 		("STAT %s: [%s]:%d O=%llu I=%llu B=%lu "
-		 "o=%llu i=%llu b=%lu", MAVIS_name, buf,
+		 "o=%llu i=%llu b=%lu", MAVIS_name, su_ntoa_log(&rat->sa, buf, sizeof(buf)),
 		 su_get_port(&rat->sa), rat->count_s, rat->count_r, rat->backlog_max, rat->count_s_p, rat->count_r_p, rat->backlog_max_p);
 	    count_s += rat->count_s;
 	    count_r += rat->count_r;
@@ -728,8 +727,8 @@ static void mavis_io(mavis_ctx * mcx, int cur __attribute__((unused)))
 	    }
 	}
     } else {
-	char buf[INET6_ADDRSTRLEN];
-	logmsg("Alert: reply from unknown peer %s:%u", su_ntoa(&sa, buf, (socklen_t) sizeof(buf)), (u_int) su_get_port(&sa));
+	char buf[SU_NTOA_MAX];
+	logmsg("Alert: reply from unknown peer %s:%u", su_ntoa_log(&sa, buf, sizeof(buf)), (u_int) su_get_port(&sa));
     }
     av_free(ac);
     DebugOut(DEBUG_MAVIS);
