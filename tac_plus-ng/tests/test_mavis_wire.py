@@ -2011,6 +2011,45 @@ for line in sys.stdin.buffer:
         lines.append(line.rstrip(b"\n"))
 """
 
+# ECHO_BACKEND for external (argv[1] "plain") or external-mt (argv[1] "mt"); the answer for the user "slow" comes
+# after 1 s
+SLOW_ECHO_BACKEND = r"""
+import os, struct, sys, time
+
+def exact(n):
+    buf = b""
+    while len(buf) < n:
+        part = os.read(0, n - len(buf))
+        if not part:
+            sys.exit(0)
+        buf += part
+    return buf
+
+def answer(lines):
+    av = dict(item.split(b" ", 1) for item in lines if b" " in item)
+    if av.get(b"4") == b"slow":
+        time.sleep(1)
+    av[b"6"], av[b"47"] = b"ACK", b"admins"
+    return b"".join(b"%s %s\n" % kv for kv in av.items())
+
+if sys.argv[1] == "mt":
+    while True:
+        magic, length, _ = struct.unpack("!III", exact(12))
+        out = answer(exact(length).split(b"\n"))
+        out = struct.pack("!III", magic, len(out), 0) + out
+        while out:
+            out = out[os.write(1, out):]
+else:
+    lines = []
+    for line in sys.stdin.buffer:
+        if line == b"=\n":
+            sys.stdout.buffer.write(answer(lines) + b"=0\n")
+            sys.stdout.buffer.flush()
+            lines = []
+        else:
+            lines.append(line.rstrip(b"\n"))
+"""
+
 ADMINS = """
 	group admins { }
 	ruleset {
@@ -2203,17 +2242,16 @@ class Mavisd(DaemonTestCase):
         super().setUp()
         self.tmp = short_tmp(self)
 
-    def start_mavisd(self, key=None, env=None, script=""):
-        """mavisd on the unix path <tmp>/m; the path. script: the scripts of the module."""
-        backend = self.scratch_file("echo_backend.py", ECHO_BACKEND)
+    def start_mavisd(self, key=None, env=None, script="", module="external", backend=ECHO_BACKEND, args=""):
+        """mavisd on the unix path <tmp>/m; the path. script: the scripts of the module, args: of the back-end."""
+        backend = self.scratch_file("backend.py", backend)
         path = os.path.join(self.tmp, "m")
         blowfish = f"blowfish key = {key.decode()}" if key else ""
         cfg = self.scratch_file("mavisd.cfg", f"""id = mavisd {{
 	listen = {{ path = "{path}" {blowfish} }}
-	mavis module = external {{
-		childs min = 1
-		childs max = 1
-		exec = "{sys.executable}" "{sys.executable}" "-u" "{backend}"
+	mavis module = {module} {{
+		{"childs min = 1 childs max = 1" if module == "external" else ""}
+		exec = "{sys.executable}" "{sys.executable}" "-u" "{backend}" {args}
 		{script}
 	}}
 }}
@@ -2222,7 +2260,7 @@ class Mavisd(DaemonTestCase):
         self.addCleanup(log.close)
         p = subprocess.Popen([os.path.join(prefix(), "sbin", "mavisd"), cfg], stdin=subprocess.DEVNULL, stdout=log,
                              stderr=log, env={**sanitizer_env(self.tmp), **(env or {})})
-        self.addCleanup(self.stop_mavisd, p)
+        self.addCleanup(self.stop_mavisd, p, log.name)
         deadline = time.monotonic() + 30
         while not os.path.exists(path):
             self.assertIsNone(p.poll(), "mavisd exited")
@@ -2230,14 +2268,14 @@ class Mavisd(DaemonTestCase):
             time.sleep(0.05)
         return path
 
-    def stop_mavisd(self, p):
+    def stop_mavisd(self, p, log):
         p.terminate()
         try:
             p.wait(30)
         except subprocess.TimeoutExpired:
             p.kill()
             p.wait()
-        with open(os.path.join(self.tmp, "mavisd.log"), "rb") as f:
+        with open(log, "rb") as f:
             log = f.read().decode(errors="replace")
         report = [line for line in log.splitlines() if "Sanitizer" in line or "runtime error" in line]
         self.assertEqual(report, [], log[-2000:])
@@ -2308,6 +2346,25 @@ class Mavisd(DaemonTestCase):
             with self.subTest(serial=serial):
                 sock.sendto(request(serial), path)
                 self.assertEqual(self.replies(sock), [serial])
+
+    def test_two_clients_with_the_same_serial(self):
+        """Two clients send requests with the same serial; the back-end answers the first one after 1 s.
+
+        mavisd calls the module without an event loop, so it ends one request before it reads the next: each client
+        gets the answer to its own request.
+        """
+        for module, mode in (("external", "plain"), ("external-mt", "mt")):
+            if module == "external-mt" and not HAVE_EXTERNAL_MT:
+                continue
+            with self.subTest(module=module):
+                self.tmp = short_tmp(self)
+                path = self.start_mavisd(module=module, backend=SLOW_ECHO_BACKEND, args=mode)
+                clients = [self.client("a"), self.client("b")]
+                for sock, user in zip(clients, (b"slow", b"fast")):
+                    sock.sendto(request(b"same", user=user), path)
+                for sock, user in zip(clients, (b"slow", b"fast")):
+                    sock.settimeout(self.FIRST_REPLY_WAIT)
+                    self.assertEqual(attributes(sock.recv(0x20000)).get(b"4"), user)
 
     def test_remote_module_without_a_local_address(self):
         """tac_plus-ng through mavisd without "local address": mavisd answers to the autobind address of each daemon."""
