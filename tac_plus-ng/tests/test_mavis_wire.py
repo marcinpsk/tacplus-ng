@@ -2176,18 +2176,20 @@ class RemoteUnixSocket(UnixPeer, DaemonTestCase):
 
 
 @unittest.skipUnless(LINUX, "the abstract unix socket namespace")
+@unittest.skipUnless(os.path.exists(os.path.join(prefix(), "sbin", "mavisd")), "no installed mavisd")
 class Mavisd(DaemonTestCase):
     """mavisd with the external module, between the remote module of tac_plus-ng or a test client and a back-end."""
 
     CONFIG = None
-    REPLY_WAIT = 1.0    # a refused request gets no reply in this time; the reply to a request comes at once
+    FIRST_REPLY_WAIT = 30.0     # the first request starts the back-end
+    REPLY_WAIT = 1.0    # a refused request gets no reply in this time, after the reply to the request after it
 
     def setUp(self):
         super().setUp()
         self.tmp = short_tmp(self)
 
-    def start_mavisd(self, key=None, env=None):
-        """mavisd on the unix path <tmp>/m; the path."""
+    def start_mavisd(self, key=None, env=None, script=""):
+        """mavisd on the unix path <tmp>/m; the path. script: the scripts of the module."""
         backend = self.scratch_file("echo_backend.py", ECHO_BACKEND)
         path = os.path.join(self.tmp, "m")
         blowfish = f"blowfish key = {key.decode()}" if key else ""
@@ -2197,6 +2199,7 @@ class Mavisd(DaemonTestCase):
 		childs min = 1
 		childs max = 1
 		exec = "{sys.executable}" "{sys.executable}" "-u" "{backend}"
+		{script}
 	}}
 }}
 """)
@@ -2232,15 +2235,20 @@ class Mavisd(DaemonTestCase):
         return sock
 
     def replies(self, sock, key=None):
-        """The serials of the replies, until no reply comes for REPLY_WAIT."""
+        """The serials of the replies: the first in FIRST_REPLY_WAIT, the others until no reply comes for REPLY_WAIT."""
         bf = Blowfish(key) if key else None
         out = []
-        while True:
-            try:
-                data = sock.recv(0x20000)
-            except TimeoutError:
-                return out
-            out.append(attributes(bf.decrypt(data) if bf else data).get(b"21"))
+        sock.settimeout(self.FIRST_REPLY_WAIT)
+        try:
+            while True:
+                try:
+                    data = sock.recv(0x20000)
+                except TimeoutError:
+                    return out
+                out.append(attributes(bf.decrypt(data) if bf else data).get(b"21"))
+                sock.settimeout(self.REPLY_WAIT)
+        finally:
+            sock.settimeout(self.REPLY_WAIT)
 
     def assert_refused(self, datagrams, key=None):
         """mavisd answers the last datagram, a valid request, and none of the others (each is (name, datagram))."""
@@ -2277,6 +2285,15 @@ class Mavisd(DaemonTestCase):
         self.assert_refused([(f"{size} bytes", text + b"17 " + b"x" * (size - len(text) - 4) + b"\n")
                              for size in (0xffff, 0x10000, 0x10010)])
 
+    def test_module_that_changes_the_serial(self):
+        """A "script in" of the module sets another serial: mavisd answers with the serial of the client request."""
+        path = self.start_mavisd(script='script in { set $SERIAL = "changed" }')
+        sock = self.client()
+        for serial in (b"s1", b"s2"):
+            with self.subTest(serial=serial):
+                sock.sendto(request(serial), path)
+                self.assertEqual(self.replies(sock), [serial])
+
     def test_remote_module_without_a_local_address(self):
         """tac_plus-ng through mavisd without "local address": mavisd answers to the autobind address of each daemon."""
         server = f'path = "{self.start_mavisd()}"'
@@ -2303,9 +2320,8 @@ class Mavisd(DaemonTestCase):
                                       "FAIL_COUNT": count, "FAIL_CALLS": count + ".calls", "FAIL_MOD_DELAY": "0",
                                       "ASAN_OPTIONS": asan})
         sock = self.client()
-        sock.settimeout(10)
         sock.sendto(request(b"s1"), path)
-        self.assertEqual(attributes(sock.recv(0x20000)).get(b"6"), b"ACK")
+        self.assertEqual(self.replies(sock), [b"s1"])
         self.assertEqual(os.path.getsize(count), 1)
 
 

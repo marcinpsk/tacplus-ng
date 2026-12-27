@@ -62,15 +62,16 @@ static unsigned long long counter_answered = 0, counter_p_answered = 0;
 static unsigned long long counter_expired = 0, counter_p_expired = 0;
 static unsigned long long counter_err = 0, counter_p_err = 0;
 
-static void mavis_io(struct context *ctx)
+// app_ctx: the query of client_io(); the answer can have another serial (a "script in" can change it)
+static void mavis_io(struct query *app_ctx)
 {
     av_ctx *avc = NULL;
     struct query *q;
+    struct context *ctx;
     rb_node_t *r;
-    char *serial;
 
-    Debug((DEBUG_PROC, "mavis_io %p\n", ctx));
-    switch (mavis_recv(mcx, &avc, ctx)) {
+    Debug((DEBUG_PROC, "mavis_io %p\n", app_ctx));
+    switch (mavis_recv(mcx, &avc, app_ctx)) {
     case MAVIS_FINAL:
 	break;
     case MAVIS_TIMEOUT:
@@ -79,14 +80,7 @@ static void mavis_io(struct context *ctx)
 	return;
     }
 
-    if (!(serial = av_get(avc, AV_A_SERIAL)))
-	return;
-
-    q = alloca(sizeof(struct query));
-    q->serial = serial;
-    q->serial_crc = crc32_update(INITCRC32, (u_char *) serial, strlen(serial));
-
-    if (!(r = RB_search(deferred_by_serial, q)))
+    if (!(r = RB_search(deferred_by_serial, app_ctx)))
 	return;
 
     q = RB_payload(r, struct query *);
@@ -96,6 +90,7 @@ static void mavis_io(struct context *ctx)
 	av_unset(avc, AV_A_PASSWORD);
 	av_unset(avc, AV_A_DBPASSWORD);
     }
+    av_set(avc, AV_A_SERIAL, q->serial);
 
     ctx = io_get_ctx(io, q->fd);
 /* Send answer to client */
@@ -191,13 +186,15 @@ void client_io(struct context *ctx, int cur)
 
     av_setcb(avc, (void *) mavis_io, (void *) q);
 
+    // a "script in" of a module can change or unset the serial: the client finds its answer by the serial it sent
+    serial = Xstrdup(serial);
     switch (mavis_send(mcx, &avc)) {
     case MAVIS_DEFERRED:
 	Debug((DEBUG_PROC, "mavis_send yields DEFERRED\n"));
 	q->sa = sa;
 	q->salen = sinlen;
 	q->fd = cur;
-	q->serial = Xstrdup(serial);
+	q->serial = serial;
 	RB_insert(deferred_by_serial, q);
 	q = NULL;
 	backlog++;
@@ -216,10 +213,12 @@ void client_io(struct context *ctx, int cur)
 	    av_unset(avc, AV_A_PASSWORD);
 	    av_unset(avc, AV_A_DBPASSWORD);
 	}
+	av_set(avc, AV_A_SERIAL, serial);
 	av_send(avc, cur, &sa, sinlen, ctx->blowfish);
 	counter_answered++, counter_p_answered++;
     }
 
+    free(serial);
     av_free(avc);
 }
 
