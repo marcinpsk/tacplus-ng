@@ -2106,6 +2106,31 @@ def short_tmp(test):
     return tmp
 
 
+def run_mavisd(test, cfg, tmp, env=None):
+    """mavisd with cfg; its output and its sanitizer reports go to <tmp>/mavisd.log, which stop_mavisd() reads."""
+    log = os.path.join(tmp, "mavisd.log")
+    with open(log, "wb") as out:
+        # a session of its own: the kill in stop_mavisd() also gets the back-ends of the external module
+        p = subprocess.Popen([os.path.join(prefix(), "sbin", "mavisd"), cfg], stdin=subprocess.DEVNULL, stdout=out,
+                             stderr=out, env={**sanitizer_env(), **(env or {})}, start_new_session=True)
+    test.addCleanup(stop_mavisd, test, p, log)
+    return p
+
+
+def stop_mavisd(test, p, log):
+    """catchterm() ends mavisd with exit code 0: another exit code, a kill after 30 s or a sanitizer report fails."""
+    p.terminate()
+    try:
+        p.wait(30)
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        p.wait()
+    with open(log, "rb") as f:
+        out = f.read().decode(errors="replace")
+    report = [line for line in out.splitlines() if "Sanitizer" in line or "runtime error" in line]
+    test.assertEqual((p.returncode, report), (0, []), out[-2000:])
+
+
 def remote_module(server, local=None, options="timeout = 5\n\t\ttries = 1"):
     local = f'local address = "{local}"' if local else ""
     return f"""
@@ -2296,29 +2321,13 @@ class Mavisd(DaemonTestCase):
 	}}
 }}
 """)
-        log = open(os.path.join(self.tmp, "mavisd.log"), "wb")
-        self.addCleanup(log.close)
-        p = subprocess.Popen([os.path.join(prefix(), "sbin", "mavisd"), cfg], stdin=subprocess.DEVNULL, stdout=log,
-                             stderr=log, env={**sanitizer_env(self.tmp), **(env or {})})
-        self.addCleanup(self.stop_mavisd, p, log.name)
+        p = run_mavisd(self, cfg, self.tmp, env)
         deadline = time.monotonic() + 30
         while not os.path.exists(path):
             self.assertIsNone(p.poll(), "mavisd exited")
             self.assertLess(time.monotonic(), deadline, "mavisd did not bind its path")
             time.sleep(0.05)
         return path
-
-    def stop_mavisd(self, p, log):
-        p.terminate()
-        try:
-            p.wait(30)
-        except subprocess.TimeoutExpired:
-            p.kill()
-            p.wait()
-        with open(log, "rb") as f:
-            log = f.read().decode(errors="replace")
-        report = [line for line in log.splitlines() if "Sanitizer" in line or "runtime error" in line]
-        self.assertEqual(report, [], log[-2000:])
 
     def client(self, name="c"):
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
@@ -2445,7 +2454,7 @@ class Mavisd(DaemonTestCase):
         count = os.path.join(self.tmp, "failing_calls")
         # FAILING_CALLS of test_process: the first watch of a unix socket with a path fails in mavisd, a child of this
         # process; a gcc build: the wrapper comes before libasan
-        asan = sanitizer_env(self.tmp)["ASAN_OPTIONS"] + ":verify_asan_link_order=0"
+        asan = sanitizer_env()["ASAN_OPTIONS"] + ":verify_asan_link_order=0"
         path = self.start_mavisd(env={"IO_POLL_MECHANISM": "4", "LD_PRELOAD": lib, "FAIL": "unix", "FAIL_IN": "spawnd",
                                       "FAIL_AFTER": "0", "FAIL_TIMES": "1", "FAIL_PARENT": str(os.getpid()),
                                       "FAIL_COUNT": count, "FAIL_CALLS": count + ".calls", "FAIL_MOD_DELAY": "0",
