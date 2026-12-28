@@ -1089,6 +1089,8 @@ static void do_ascii_login(tac_session *session)
 	 */
 	res = TAC_PLUS_AUTHEN_STATUS_FAIL;
 	hint = hint_failed_password_retry;
+	// a backend answer for this password must not decide the next password
+	session->mavisauth_res = 0;
 	session->password_bad_again = 1;
     } else {
 	res = check_access(session, pwdat, session->password, &hint, &resp, &follow);

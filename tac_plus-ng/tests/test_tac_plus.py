@@ -1228,6 +1228,47 @@ class MustChangeWithoutDialog(TacPlusTestCase):
             self.assertEqual(c.pap("alice", "new").status_name, "PASS")
 
 
+class RetriedPassword(TacPlusTestCase):
+    """The ASCII login gets the failed password again, and the backend now answers ACK for it.
+
+    The retry check answers FAIL without check_access(). The ACK must not
+    decide the next password of the session. The tac_plus-ng counterpart
+    is CachedUserRealm in test_mavis.py.
+    """
+
+    CONFIG = None
+
+    def retried(self):
+        """A session after the retry check: the next GETPASS, the stub and the session."""
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + "\tpassword max-attempts = 3\n"
+                              + MAVIS_BACKEND.replace("mavis chpass", "mavis prefetch chpass"))
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw"}}, result={"alice:AUTH": "NAK"})
+        c = d.connect()
+        self.addCleanup(c.close)
+        s = c.session()
+        self.assertEqual(s.start(user="alice", authen_type=AUTHEN_TYPE_ASCII).status_name, "GETPASS")
+        self.assertEqual(s.cont("pw").status_name, "GETPASS")
+        stub.set(users={"alice": {"password": "pw"}})
+        r = s.cont("pw")
+        self.assertEqual(r.status_name, "GETPASS", r)
+        return r, stub, s
+
+    def test_next_password_fails(self):
+        first, stub, s = self.retried()
+        r = s.dialog(first, {"GETPASS": ["wrong", "pw"]})
+        self.assertEqual(r.statuses, ["GETPASS", "GETPASS", "PASS"], r)
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()],
+                         [("INFO", "ACK"), ("AUTH", "NAK"), ("AUTH", "ACK")])
+
+    def test_wrong_old_password_of_a_dialog_without_chpw_fails(self):
+        first, stub, s = self.retried()
+        r = s.dialog(first, {"GETPASS": [""], "GETDATA": ["wrong", "new", "new"]})
+        self.assertEqual(r.statuses, ["GETPASS", "GETDATA", "GETDATA", "GETDATA", "FAIL"], r)
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()],
+                         [("INFO", "ACK"), ("AUTH", "NAK"), ("AUTH", "ACK")])
+
+
 def crypt_md5(test, password):
     """An MD5-crypt hash from the crypt() of Perl (the crypt module of Python is gone in 3.13)."""
     salt = "$1$tactest$"
