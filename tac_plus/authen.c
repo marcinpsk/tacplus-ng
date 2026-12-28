@@ -919,14 +919,17 @@ static void do_enable_augmented(tac_session *session)
     if (query_mavis_info_login(session, do_enable_augmented))
 	return;
 
-    if ((!session->enable || (session->enable->type != S_permit && session->enable->type != S_follow)) && !session->authen_data->msg) {
+    // one line only: the MAVIS answer calls this function again
+    if (!session->enable_augmented_line && (!session->enable || (session->enable->type != S_permit && session->enable->type != S_follow))
+	&& !session->authen_data->msg) {
 	send_authen_reply(session, TAC_PLUS_AUTHEN_STATUS_GETPASS, "Password: ", 0, NULL, 0, TAC_PLUS_REPLY_FLAG_NOECHO);
 	return;
     }
 
-    if (session->authen_data->msg) {
+    if (!session->enable_augmented_line && session->authen_data->msg) {
 	u = strchr(session->authen_data->msg, ' ');
 	if (u) {
+	    session->enable_augmented_line = 1;
 	    *u++ = 0;
 	    session->username = session->authen_data->msg;
 	    session->password = u;
