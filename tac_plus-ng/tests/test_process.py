@@ -2588,11 +2588,11 @@ class RelativeProgramPath(DaemonTestCase):
         self.reload(d)
         self.assertEqual(self.exe(d), (programs["v2"], {programs["v2"]}))
 
-    def caps_namespace(self, mount=False, syslog=False):
+    def caps_namespace(self, syslog=False):
         """Two sets of credentials with one uid: outside, run the test in a user namespace where spawnd keeps its
         capabilities (it can search a directory of mode 0600, as root) and give False; inside, give the environment
         for the daemon: tactest/dropcaps.c drops them at the id change of the worker, as setuid() from root does.
-        mount: a mount namespace too. syslog: also /dev/log for Syslog."""
+        syslog: also a mount namespace with /dev/log for Syslog."""
         cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
         if not LINUX or not cc:
             self.skipTest("Linux and a C compiler")
@@ -2601,7 +2601,7 @@ class RelativeProgramPath(DaemonTestCase):
         if os.getuid() == 0:
             self.skipTest('uid 0 (also in a user namespace that maps root): "userid = 0" means "not set"')
         if not os.environ.get(CAPS_NAMESPACE):
-            unshare = ["unshare", "--user", "--map-current-user", "--keep-caps"] + (["--mount"] if mount or syslog else [])
+            unshare = ["unshare", "--user", "--map-current-user", "--keep-caps"] + (["--mount"] if syslog else [])
             env, fds = {CAPS_NAMESPACE: "1"}, ()
             if syslog:
                 fd, path = syslog_socket(self)
@@ -2789,7 +2789,8 @@ class RelativeProgramPath(DaemonTestCase):
     def test_caps_unreachable_program_later_worker(self):
         """As test_caps_unreachable_program for a later worker: at first tac/run has a link to the program. Without it,
         a new worker logs the error and exits; spawnd keeps serving, and starts a new worker at the next connection,
-        not at once."""
+        not at once. The connection can get a second worker: spawnd tries again when the hand-over to the first one
+        fails because it exited."""
         env = self.caps_namespace(syslog=True)
         if not env:
             return
@@ -2812,9 +2813,12 @@ class RelativeProgramPath(DaemonTestCase):
             return sum(1 for m in log.messages if re.search(line, m))
 
         self.assertFalse(self.logs_in(d))
-        wait_for(self, lambda: failures() == 1, lambda: "no log line %r: %r" % (line, log.messages))
+        wait_for(self, lambda: failures() >= 1, lambda: "no log line %r: %r" % (line, log.messages))
+        select.select([], [], [], 0.5)
+        n = failures()
+        self.assertLessEqual(n, 2, log.messages)
         select.select([], [], [], 2.0)
-        self.assertEqual(failures(), 1, log.messages)
+        self.assertEqual(failures(), n, log.messages)
         self.assertIsNone(d.proc.poll(), d.stderr_tail())
         os.link(program, link)
         wait_for(self, lambda: self.logs_in(d), "no login after the link came back")
