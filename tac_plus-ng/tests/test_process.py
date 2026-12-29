@@ -2877,6 +2877,43 @@ class RelativeProgramPath(DaemonTestCase):
         self.assertFalse(os.path.exists(marker))
 
     @needs_syslog
+    def test_caps_mount_over_unsearchable_start_directory(self):
+        """Start as ./tac_plus-ng in priv, with "userid" and without a working directory. Then priv gets mode 0600 (the
+        worker cannot search it), and a directory with another file of that name is mounted over it. A new worker
+        does not run that file: the first stat() runs with the ids of spawnd, before the id change, so the worker
+        knows the file of spawnd and sees that the absolute path names another file now."""
+        env = self.caps_namespace(syslog=True)
+        if not env:
+            return
+        log = Syslog(self)
+        top, _ = self.scratch()
+        priv, other = os.path.join(top, "priv"), os.path.join(top, "other")
+        os.mkdir(priv)
+        os.mkdir(other)
+        program = os.path.join(priv, self.PROGRAM)
+        shutil.copy2(binary(self.PROGRAM), program)
+        marker = os.path.join(top, "ran")
+        with open(os.path.join(other, self.PROGRAM), "w") as f:
+            f.write(f'#!/bin/sh\ntouch "{marker}"\nexit 1\n')
+        os.chmod(os.path.join(other, self.PROGRAM), 0o755)
+        d = self.caps_daemon(env, None, cwd=priv, path="./" + self.PROGRAM)
+        self.login(d)
+        wait_for(self, lambda: connections(d.pid) == 0, "spawnd did not read SCM_DONE")
+        os.chmod(priv, 0o600)
+        self.addCleanup(os.chmod, priv, 0o700)
+        bind_mount(self, other, priv)
+        old = d.workers()
+        for pid in old:
+            os.kill(pid, signal.SIGKILL)
+        wait_for(self, lambda: not set(d.workers()) & set(old), "the old worker is left")
+        line = b"Can't run %s as %d:%d: the path names another file now" % (re.escape(program.encode()), os.geteuid(),
+                                                                              os.getegid())
+        self.assertFalse(self.logs_in(d))
+        wait_for(self, lambda: any(re.search(line, m) for m in log.messages), lambda: "no log line %r: %r" % (line, log.messages))
+        self.assertIsNone(d.proc.poll(), d.stderr_tail())
+        self.assertFalse(os.path.exists(marker))
+
+    @needs_syslog
     def test_exec_without_slash_removed_later_worker(self):
         """"exec = wrapper" (no slash) with a "working directory"; the script is removed: a new worker logs that the file
         is not there, and the hint to use an absolute path. spawnd keeps serving."""
