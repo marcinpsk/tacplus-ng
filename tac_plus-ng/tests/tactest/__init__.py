@@ -259,6 +259,13 @@ def syslog_outside(test):
     if os.environ.get(SYSLOG):
         return False
     skip_without_namespace(test)
+    fd, path = syslog_socket(test)
+    run_in_namespace(test, test.id(), {SYSLOG: str(fd)}, (path, "/dev/log"), (fd,))
+    return True
+
+
+def syslog_socket(test):
+    """A socket for /dev/log in a namespace, open until the end of test: (its descriptor, its path)."""
     # /tmp: the path of an AF_UNIX socket has at most 107 bytes
     tmp = tempfile.mkdtemp(prefix="tactest-syslog-", dir="/tmp")
     test.addCleanup(shutil.rmtree, tmp)
@@ -267,11 +274,8 @@ def syslog_outside(test):
         log.bind(path)
         # not 0, 1 or 2: the namespace command sets those again
         fd = fcntl.fcntl(log.fileno(), fcntl.F_DUPFD, 3)
-        try:
-            run_in_namespace(test, test.id(), {SYSLOG: str(fd)}, (path, "/dev/log"), (fd,))
-        finally:
-            os.close(fd)
-    return True
+    test.addCleanup(os.close, fd)
+    return fd, path
 
 
 def concurrently(fn, items):
@@ -497,12 +501,13 @@ class DaemonTestCase(unittest.TestCase):
         self.baseline = detect.Baseline(self.daemon, since=type(self)._last)
         type(self)._last = self.baseline
 
-    def start_daemon(self, body="", check=True, cwd=None, path=None, executable=None, **kw):
+    def start_daemon(self, body="", check=True, cwd=None, path=None, executable=None, relative_config=False, cfg=None, **kw):
         """Start a daemon for this test only; stopped and checked when the test ends.
 
         check=False skips the crash detectors (a test that breaks the
         daemon on purpose); leftover processes still fail the test.
         cwd, path and executable go to Daemon.start(), the other keyword arguments to Daemon.
+        cfg: the path of the configuration file, if not in the directory of the daemon.
         """
         kw.setdefault("name", self.id().split(".")[-1])
         kw.setdefault("program", self.PROGRAM)
@@ -511,10 +516,12 @@ class DaemonTestCase(unittest.TestCase):
         if kw["program"] != test_program:
             self.fail(f"the test starts {kw['program']}, not {test_program}: mark it with @tactest.program({kw['program']!r})")
         d = Daemon(body, **kw)
+        if cfg:
+            d.cfg = cfg
         d.baseline = None
         self._scratch.append(d)
         self.addCleanup(self._finish_daemon, d, check)
-        d.start(cwd=cwd, path=path, executable=executable)
+        d.start(cwd=cwd, path=path, executable=executable, relative_config=relative_config)
         if check:
             d.baseline = detect.Baseline(d)
         return d
