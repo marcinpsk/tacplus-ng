@@ -150,14 +150,14 @@ static void periodics(struct spawnd_context *ctx, int cur __attribute__((unused)
     DebugOut(DEBUG_PROC);
 }
 
-// relative to the current directory, the path needs no search permission on its ancestors; only for the same file
+// when the user cannot search an ancestor of the absolute path: the path relative to the current directory
 const char *spawnd_exec_path(const char *path)
 {
     static char rel[PATH_MAX];
     char cwd[PATH_MAX];
-    struct stat a, r;
+    struct stat st;
 
-    if (path[0] != '/' || !getcwd(cwd, sizeof(cwd)) || cwd[0] != '/' || !cwd[1])
+    if (path[0] != '/' || !stat(path, &st) || errno != EACCES || !getcwd(cwd, sizeof(cwd)) || cwd[0] != '/' || !cwd[1])
 	return path;
     size_t len = strlen(cwd);
     if (strncmp(path, cwd, len) || path[len] != '/')
@@ -170,11 +170,6 @@ const char *spawnd_exec_path(const char *path)
     // "./": a script gets this path as $0
     memcpy(rel, "./", 2);
     memcpy(rel + 2, path + len, n + 1);
-    // EACCES: the absolute path cannot work; another file: a mount covers the current directory
-    if (stat(path, &a))
-	return errno == EACCES ? rel : path;
-    if (stat(rel, &r) || a.st_dev != r.st_dev || a.st_ino != r.st_ino)
-	return path;
     return rel;
 }
 
