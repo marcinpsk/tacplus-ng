@@ -178,6 +178,7 @@
           terminate when idle.</para>
         </listitem>
       </itemizedlist>
+      <para>If the command path or the configuration file path of the master process is relative, the master process keeps the path of the directory where it started first (the start directory). At <literal>SIGHUP</literal>, it changes to the start directory by this path, and then starts the command again. A new directory in place of the start directory, or a directory that is mounted over it, supplies the new program and the new configuration. See the <emphasis role="bold">spawnd</emphasis> documentation ("Signals") for the details.</para>
       <para>Sending <literal>SIGUSR1</literal> to the master process will cause it to abandon existing child processes (these will continue to serve the existing connections only) and start new child processes.</para>
     </section>
     <section>

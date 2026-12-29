@@ -986,8 +986,13 @@ int spawnd_main(int argc, char **argv, char **envp, char *id)
     if (common_data.progpath[0] != '/' || (cfg_is_file(common_data.conffile) && common_data.conffile[0] != '/')) {
 	char buf[PATH_MAX];
 	char *start_dir = after_sighup ? getenv(START_DIR) : NULL;
-	if (!start_dir)
+	if (!start_dir) {
+	    struct stat by_name, here;
 	    start_dir = getcwd(buf, sizeof(buf));
+	    // a mount over the current directory: its path names another directory
+	    if (start_dir && (stat(start_dir, &by_name) || stat(".", &here) || by_name.st_dev != here.st_dev || by_name.st_ino != here.st_ino))
+		start_dir = NULL;
+	}
 	if (start_dir && start_dir[0] == '/')
 	    spawnd_data.start_dir = Xstrdup(start_dir);
     }
