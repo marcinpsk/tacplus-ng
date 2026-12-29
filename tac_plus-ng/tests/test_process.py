@@ -1907,9 +1907,9 @@ class RelativeProgramPath(DaemonTestCase):
         st = os.stat(new)
         self.assertEqual(program, {(st.st_dev, st.st_ino)})
 
-    def unsearchable_start(self):
+    def unsearchable_start(self, setup=None):
         """A copy of the program in private/start, private with mode 0600: (a preexec_fn that changes to start, the
-        path of the copy).
+        path of the copy). setup(start) runs before the mode change.
 
         The absolute path needs search permission on private, the path relative to start does not.
         """
@@ -1925,6 +1925,8 @@ class RelativeProgramPath(DaemonTestCase):
         private = os.path.join(top, "private")
         os.mkdir(private)
         program = self.copy_program(private, "start")
+        if setup:
+            setup(os.path.dirname(program))
         start = os.open(os.path.dirname(program), os.O_RDONLY | os.O_DIRECTORY)
         self.addCleanup(os.close, start)
         os.chmod(private, 0o600)
@@ -1946,6 +1948,20 @@ class RelativeProgramPath(DaemonTestCase):
         d = self.start_daemon(POLICY, path=path, executable="./" + self.PROGRAM, preexec_fn=preexec)
         self.login(d)
         self.reload(d)
+
+    def test_unsearchable_ancestor_script(self):
+        """argv[0] <start>/tac_plus-ng, a script that runs real/tac_plus-ng next to its $0, while spawnd cannot search
+        the parent of start: the script gets ./tac_plus-ng as $0, not tac_plus-ng."""
+        def setup(start):
+            os.mkdir(os.path.join(start, "real"))
+            os.rename(os.path.join(start, self.PROGRAM), os.path.join(start, "real", self.PROGRAM))
+            with open(os.path.join(start, self.PROGRAM), "w") as f:
+                f.write('#!/bin/sh\nexec "${0%/*}/real/' + self.PROGRAM + '" "$@"\n')
+            os.chmod(os.path.join(start, self.PROGRAM), 0o755)
+
+        preexec, script = self.unsearchable_start(setup)
+        d = self.start_daemon(POLICY, path=script, executable=os.path.join(".", "real", self.PROGRAM), preexec_fn=preexec)
+        self.login(d)
 
     def test_unsearchable_ancestor_working_directory(self):
         """The same with "working directory = .": the worker changes to the start directory again."""
