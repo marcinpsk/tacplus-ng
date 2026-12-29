@@ -128,8 +128,10 @@ int spawnd_spawn_child(pid_t * pidp)
 	}
 	setsockopt(0, SOL_SOCKET, SO_KEEPALIVE, (char *) &one, (socklen_t) sizeof(one));
 
+	// before the id change, which can take the search permission; after a chdir, only the absolute path is valid
+	const char *path = spawnd_data.cwd ? spawnd_data.child_path : spawnd_exec_path(spawnd_data.child_path);
 	if (common_data.parse_only)
-	    execv(spawnd_data.child_path, argv);
+	    execv(path, argv);
 	else {
 	    int ids = io_child_set_ids(spawnd_data.uid, spawnd_data.gid);
 	    if (ids < 0) {
@@ -144,7 +146,7 @@ int spawnd_spawn_child(pid_t * pidp)
 	    if (spawnd_data.cwd && chdir(spawnd_data.cwd))
 		logerr("Can't chdir to %s", spawnd_data.cwd);
 
-	    execv(spawnd_data.child_path, argv);
+	    execv(path, argv);
 	}
 
 	logerr("execl (%s, ...) (%s:%d)", spawnd_data.child_path, __FILE__, __LINE__);

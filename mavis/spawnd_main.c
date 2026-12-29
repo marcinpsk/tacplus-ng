@@ -150,6 +150,19 @@ static void periodics(struct spawnd_context *ctx, int cur __attribute__((unused)
     DebugOut(DEBUG_PROC);
 }
 
+// relative to the current directory, the path needs no search permission on its ancestors; getcwd() gives where that directory is now
+const char *spawnd_exec_path(const char *path)
+{
+    char cwd[PATH_MAX];
+
+    if (path[0] != '/' || !getcwd(cwd, sizeof(cwd)) || cwd[0] != '/' || !cwd[1])
+	return path;
+    size_t len = strlen(cwd);
+    if (strncmp(path, cwd, len) || path[len] != '/' || !path[len + 1])
+	return path;
+    return path + len + 1;
+}
+
 void get_exec_path(char **path, char *dflt)
 {
     char tmp[PATH_MAX];
