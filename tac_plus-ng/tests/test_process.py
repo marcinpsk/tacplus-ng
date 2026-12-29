@@ -2356,6 +2356,22 @@ class RelativeProgramPath(DaemonTestCase):
         self.assertEqual([("PATH=" in dump, "SPAWND_START_DIR" in dump) for dump in dumps], [(True, False)] * len(dumps))
 
     @needs_syslog
+    def test_start_directory_missing_logged(self):
+        """Start as ./tac_plus-ng; the start directory is renamed away, SIGHUP: spawnd logs the failed change to the
+        start directory, with its path, and runs on."""
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        top, _ = self.scratch()
+        old = self.copy_program(top, "sbin")
+        d = self.start_daemon(POLICY, cwd=os.path.dirname(old), path="./" + self.PROGRAM)
+        self.login(d)
+        os.rename(os.path.join(top, "sbin"), os.path.join(top, "sbin.old"))
+        self.reload(d)
+        line = b"SIGHUP: can't change to the start directory " + os.path.join(top, "sbin").encode() + b";"
+        wait_for(self, lambda: any(line in m for m in log.messages), "spawnd did not log the failed chdir()")
+
+    @needs_syslog
     def test_empty_start_directory_variable(self):
         """An image after SIGHUP with an empty SPAWND_START_DIR (the start directory is not known), started as
         ./tac_plus-ng: it stays unknown, also in the image after the next SIGHUP. A new start directory, SIGHUP: all
