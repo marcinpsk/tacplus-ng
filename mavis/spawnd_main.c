@@ -150,49 +150,12 @@ static void periodics(struct spawnd_context *ctx, int cur __attribute__((unused)
     DebugOut(DEBUG_PROC);
 }
 
-// when the user cannot search an ancestor of the absolute path: the path relative to the current directory
-const char *spawnd_exec_path(const char *path)
-{
-    static char rel[PATH_MAX];
-    char cwd[PATH_MAX];
-    struct stat st;
-
-    if (path[0] != '/' || !stat(path, &st) || errno != EACCES || !getcwd(cwd, sizeof(cwd)) || cwd[0] != '/' || !cwd[1])
-	return path;
-    size_t len = strlen(cwd);
-    if (strncmp(path, cwd, len) || path[len] != '/')
-	return path;
-    size_t n = strlen(path + len);
-    if (n + 2 > sizeof(rel))
-	return path;
-    // ".": "./x", not "x" for $0 of a script, and not "/x" for "<cwd>//x"
-    rel[0] = '.';
-    memcpy(rel + 1, path + len, n + 1);
-    return rel;
-}
-
 void get_exec_path(char **path, char *dflt)
 {
     char tmp[PATH_MAX];
     ssize_t rls;
 
-    if (dflt[0] == '/') {
-	*path = strdup(dflt);
-	return;
-    }
-    // relative: the workers chdir to "working directory" before execv(); no realpath(), links keep their names
     if (strchr(dflt, '/')) {
-	char cwd[PATH_MAX];
-	size_t len;
-	if (getcwd(cwd, sizeof(cwd)) && cwd[0] == '/') {
-	    char *sep = cwd[1] ? "/" : "";
-	    len = strlen(cwd) + strlen(sep) + strlen(dflt) + 1;
-	    if (len <= PATH_MAX) {
-		*path = Xcalloc(1, len);
-		snprintf(*path, len, "%s%s%s", cwd, sep, dflt);
-		return;
-	    }
-	}
 	*path = strdup(dflt);
 	return;
     }
@@ -1073,10 +1036,6 @@ int spawnd_main(int argc, char **argv, char **envp, char *id)
     get_exec_path(&spawnd_data.child_path, argv[0]);
     spawnd_data.overload = S_queue;
     common_data.progpath = Xstrdup(spawnd_data.child_path);
-    if (strchr(argv[0], '/')) {	// the image after SIGHUP gets the same path, not one relative to the old directory
-	free(common_data.argv[0]);
-	common_data.argv[0] = Xstrdup(common_data.progpath);
-    }
     spawnd_data.keepintvl = -1;
     spawnd_data.keepcnt = -1;
     spawnd_data.keepidle = -1;
