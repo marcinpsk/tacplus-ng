@@ -54,7 +54,8 @@ from tactest import (LINUX, SOURCE, Closed, Daemon, DaemonTestCase, Packet, Prot
                      syslog_outside, wchan)
 from tactest.daemon import (EX_TEMPFAIL, STOP_TIMEOUT, TCP_LISTEN, DaemonError, alive, binary, connections, cpu_seconds,
                             free_port, free_udp_port, parse_only, prefix, proc_stat, process_title, sanitizer_env,
-                            sanitizers, signal_masks, sigstop, spawnd_queue, spawnd_socket, tcp_fds, tcp_table, unix_socket)
+                            sanitizers, signal_masks, sigstop, spawnd_queue, spawnd_socket, tcp_fds, tcp_table,
+                            unix_socket)
 from tactest.daemon import _sock_diag_dump, sock_diag_missing
 from tactest.daemon import socket_inodes as daemon_socket_inodes
 from tactest.tacacs import HEADER_LEN
@@ -1908,10 +1909,12 @@ class RelativeProgramPath(DaemonTestCase):
         self.assertEqual(program, {(st.st_dev, st.st_ino)})
 
     def unsearchable_start(self, setup=None):
-        """A copy of the program in private/start, private with mode 0600: (a preexec_fn that changes to start, the
+        """A copy of the program in private/start, private with mode 0600: (the keyword arguments for the daemon, the
         path of the copy). setup(start) runs before the mode change.
 
-        The absolute path needs search permission on private, the path relative to start does not.
+        The absolute path needs search permission on private, the path relative to start does not. The keyword
+        arguments: a preexec_fn that changes to start, and LD_LIBRARY_PATH for the libraries of the prefix, which
+        $ORIGIN/../lib does not reach.
         """
         if not LINUX:
             self.skipTest("getcwd() gives the path without search permission on the ancestors (Linux)")
@@ -1920,7 +1923,7 @@ class RelativeProgramPath(DaemonTestCase):
         if caps & (1 << 1 | 1 << 2):
             self.skipTest("CAP_DAC_OVERRIDE or CAP_DAC_READ_SEARCH: the search permission does not apply")
         if "undefined" in sanitizers(self.PROGRAM):
-            self.skipTest("the symbolizer cannot read the program there, so the UBSan suppressions by function name fail")
+            self.skipTest("the symbolizer cannot read the program there: the UBSan suppressions by function name fail")
         top, _ = self.scratch()
         private = os.path.join(top, "private")
         os.mkdir(private)
@@ -1931,21 +1934,22 @@ class RelativeProgramPath(DaemonTestCase):
         self.addCleanup(os.close, start)
         os.chmod(private, 0o600)
         self.addCleanup(os.chmod, private, 0o700)
-        return lambda: os.fchdir(start), program
+        env = {"LD_LIBRARY_PATH": os.path.join(prefix(), "lib")}
+        return {"preexec_fn": lambda: os.fchdir(start), "env": env}, program
 
     def test_unsearchable_ancestor(self):
         """Start as ./tac_plus-ng in a directory whose parent the user cannot search: the workers start, also after
         SIGHUP."""
-        d = self.start_daemon(POLICY, path="./" + self.PROGRAM, preexec_fn=self.unsearchable_start()[0])
+        d = self.start_daemon(POLICY, path="./" + self.PROGRAM, **self.unsearchable_start()[0])
         self.login(d)
         self.reload(d)
 
     def test_unsearchable_ancestor_double_slash(self):
         """argv[0] <start>//tac_plus-ng, as for root that starts spawnd with that path while the workers cannot search
         the parent: the path relative to start is ./tac_plus-ng, not /tac_plus-ng."""
-        preexec, program = self.unsearchable_start()
+        kw, program = self.unsearchable_start()
         path = os.path.dirname(program) + "//" + self.PROGRAM
-        d = self.start_daemon(POLICY, path=path, executable="./" + self.PROGRAM, preexec_fn=preexec)
+        d = self.start_daemon(POLICY, path=path, executable="./" + self.PROGRAM, **kw)
         self.login(d)
         self.reload(d)
 
@@ -1959,21 +1963,21 @@ class RelativeProgramPath(DaemonTestCase):
                 f.write('#!/bin/sh\nexec "${0%/*}/real/' + self.PROGRAM + '" "$@"\n')
             os.chmod(os.path.join(start, self.PROGRAM), 0o755)
 
-        preexec, script = self.unsearchable_start(setup)
-        d = self.start_daemon(POLICY, path=script, executable=os.path.join(".", "real", self.PROGRAM), preexec_fn=preexec)
+        kw, script = self.unsearchable_start(setup)
+        d = self.start_daemon(POLICY, path=script, executable=os.path.join(".", "real", self.PROGRAM), **kw)
         self.login(d)
 
     def test_unsearchable_ancestor_working_directory(self):
         """The same with "working directory = .": the worker changes to the start directory again."""
         d = self.start_daemon(POLICY, spawnd="\tspawn { working directory = \".\" }\n", path="./" + self.PROGRAM,
-                              preexec_fn=self.unsearchable_start()[0])
+                              **self.unsearchable_start()[0])
         self.login(d)
 
     def test_unsearchable_ancestor_parse_only(self):
         """The same with -P: the parser starts."""
-        preexec, _ = self.unsearchable_start()
+        kw, _ = self.unsearchable_start()
         cfg = self.scratch_file("parse.cfg", config.render(template=self.TEMPLATE, body=POLICY))
-        code, out = parse_only(cfg, program_path="./" + self.PROGRAM, preexec_fn=preexec)
+        code, out = parse_only(cfg, program_path="./" + self.PROGRAM, **kw)
         self.assertEqual(code, 0, out)
 
 

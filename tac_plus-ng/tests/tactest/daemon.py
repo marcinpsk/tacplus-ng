@@ -370,7 +370,8 @@ def single_process_in(text):
     return value in ("yes", "permit", "true")
 
 
-def parse_only(path, cwd=None, timeout=30, program="tac_plus-ng", options=(), preexec_fn=None, program_path=None):
+def parse_only(path, cwd=None, timeout=30, program="tac_plus-ng", options=(), preexec_fn=None, program_path=None,
+               env=None):
     """program -P path: (exit code, output); a negative code is the signal that killed the parser.
 
     Since #264 "-P" turns a parser killed by signal n into exit code 128 + n
@@ -378,10 +379,11 @@ def parse_only(path, cwd=None, timeout=30, program="tac_plus-ng", options=(), pr
     exit code 0; map it back to the -n this returns for a signal.
     options go before "-P", e.g. ("-d", "1", "-D") for the messages of ssl_init().
     preexec_fn runs in the child before the exec, e.g. to set a resource limit.
-    program_path: the program path, also argv[0]; the default is binary(program).
+    program_path: the program path, also argv[0]; the default is binary(program). env: more environment variables.
     """
     p = subprocess.run([program_path or binary(program)] + list(options) + ["-P", path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                       stdin=subprocess.DEVNULL, timeout=timeout, cwd=cwd, env=sanitizer_env(), preexec_fn=preexec_fn)
+                       stdin=subprocess.DEVNULL, timeout=timeout, cwd=cwd, env={**sanitizer_env(), **(env or {})},
+                       preexec_fn=preexec_fn)
     code = p.returncode
     out = p.stdout.decode("utf-8", "replace")
     if code >= 128:
