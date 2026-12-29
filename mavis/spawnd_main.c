@@ -158,9 +158,11 @@ const char *spawnd_exec_path(const char *path)
     if (path[0] != '/' || !getcwd(cwd, sizeof(cwd)) || cwd[0] != '/' || !cwd[1])
 	return path;
     size_t len = strlen(cwd);
-    if (strncmp(path, cwd, len) || path[len] != '/' || !path[len + 1])
+    if (strncmp(path, cwd, len) || path[len] != '/')
 	return path;
-    return path + len + 1;
+    while (path[len] == '/')
+	len++;
+    return path[len] ? path + len : path;
 }
 
 void get_exec_path(char **path, char *dflt)

@@ -51,12 +51,12 @@ import time
 import unittest
 import unittest.mock
 
-from tactest import (LINUX, SOURCE, Closed, Connection, Daemon, DaemonTestCase, Packet, ProtocolError, Syslog, detect,
-                     needs_loopback_net, needs_epoll, needs_syslog, needs_unix_diag, needs_wchan, radius, run_in_namespace,
-                     stop_in_epoll_wait, syslog_outside, wchan)
+from tactest import (LINUX, SOURCE, Closed, Connection, Daemon, DaemonTestCase, Packet, ProtocolError, Syslog, config,
+                     detect, needs_loopback_net, needs_epoll, needs_syslog, needs_unix_diag, needs_wchan, radius,
+                     run_in_namespace, stop_in_epoll_wait, syslog_outside, wchan)
 from tactest.daemon import (EX_TEMPFAIL, STOP_TIMEOUT, TCP_LISTEN, DaemonError, alive, binary, connections, cpu_seconds,
-                            free_port, free_udp_port, prefix, proc_stat, process_title, sanitizer_env, signal_masks, sigstop,
-                            spawnd_queue, spawnd_socket, tcp_fds, tcp_table, unix_socket)
+                            free_port, free_udp_port, parse_only, prefix, proc_stat, process_title, sanitizer_env,
+                            sanitizers, signal_masks, sigstop, spawnd_queue, spawnd_socket, tcp_fds, tcp_table, unix_socket)
 from tactest.daemon import _sock_diag_dump, sock_diag_missing
 from tactest.daemon import event_loop_waits as daemon_event_loop_waits
 from tactest.daemon import socket_inodes as daemon_socket_inodes
@@ -2224,14 +2224,26 @@ class RelativeProgramPath(DaemonTestCase):
         self.reload(d)
         self.assertEqual(self.exe(d), (new, {new}))
 
-    @unittest.skipUnless(LINUX, "getcwd() gives the path without search permission on the ancestors (Linux)")
-    def test_unsearchable_ancestor(self):
-        """Start as ./tac_plus-ng in a directory whose parent the user cannot search: the workers start, also after
-        SIGHUP. The absolute path needs that search, the path relative to the start directory does not."""
+    def test_double_slash(self):
+        """Start as <sbin>//tac_plus-ng in sbin: the path relative to sbin is tac_plus-ng, not /tac_plus-ng."""
+        sbin = os.path.dirname(binary(self.PROGRAM))
+        d = self.start_daemon(POLICY, cwd=sbin, path=sbin + "//" + self.PROGRAM)
+        self.login(d)
+        self.reload(d)
+
+    def unsearchable_start(self):
+        """A copy of the program in private/start, private with mode 0600: a preexec_fn that changes to start.
+
+        The absolute path needs search permission on private, the path relative to start does not.
+        """
+        if not LINUX:
+            self.skipTest("getcwd() gives the path without search permission on the ancestors (Linux)")
         with open("/proc/self/status") as f:
             caps = int(next(line for line in f if line.startswith("CapEff:")).split()[1], 16)
         if caps & (1 << 1 | 1 << 2):
             self.skipTest("CAP_DAC_OVERRIDE or CAP_DAC_READ_SEARCH: the search permission does not apply")
+        if "undefined" in sanitizers(self.PROGRAM):
+            self.skipTest("the symbolizer cannot read the program there, so the UBSan suppressions by function name fail")
         top, _ = self.scratch()
         private = os.path.join(top, "private")
         os.mkdir(private)
@@ -2240,9 +2252,27 @@ class RelativeProgramPath(DaemonTestCase):
         self.addCleanup(os.close, start)
         os.chmod(private, 0o600)
         self.addCleanup(os.chmod, private, 0o700)
-        d = self.start_daemon(POLICY, path="./" + self.PROGRAM, preexec_fn=lambda: os.fchdir(start))
+        return lambda: os.fchdir(start)
+
+    def test_unsearchable_ancestor(self):
+        """Start as ./tac_plus-ng in a directory whose parent the user cannot search: the workers start, also after
+        SIGHUP."""
+        d = self.start_daemon(POLICY, path="./" + self.PROGRAM, preexec_fn=self.unsearchable_start())
         self.login(d)
         self.reload(d)
+
+    def test_unsearchable_ancestor_working_directory(self):
+        """The same with "working directory = .": the worker changes to the start directory again."""
+        d = self.start_daemon(POLICY, spawnd="\tspawn { working directory = \".\" }\n", path="./" + self.PROGRAM,
+                              preexec_fn=self.unsearchable_start())
+        self.login(d)
+
+    def test_unsearchable_ancestor_parse_only(self):
+        """The same with -P: the parser starts."""
+        preexec = self.unsearchable_start()
+        cfg = self.scratch_file("parse.cfg", config.render(template=self.TEMPLATE, body=POLICY))
+        code, out = parse_only(cfg, program_path="./" + self.PROGRAM, preexec_fn=preexec)
+        self.assertEqual(code, 0, out)
 
 
 class DoneMessagesWaitForSpawnd:
