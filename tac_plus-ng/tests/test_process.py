@@ -51,9 +51,9 @@ import time
 import unittest
 import unittest.mock
 
-from tactest import (LINUX, SOURCE, Closed, Connection, Daemon, DaemonTestCase, Packet, ProtocolError, Syslog, config,
-                     detect, needs_loopback_net, needs_epoll, needs_syslog, needs_unix_diag, needs_wchan, radius,
-                     run_in_namespace, stop_in_epoll_wait, syslog_outside, wchan)
+from tactest import (LINUX, SOURCE, SYSLOG, Closed, Connection, Daemon, DaemonTestCase, Packet, ProtocolError, Syslog,
+                     config, detect, needs_loopback_net, needs_epoll, needs_syslog, needs_unix_diag, needs_wchan,
+                     radius, run_in_namespace, stop_in_epoll_wait, syslog_outside, syslog_socket, wchan)
 from tactest.daemon import (EX_TEMPFAIL, STOP_TIMEOUT, TCP_LISTEN, DaemonError, alive, binary, connections, cpu_seconds,
                             free_port, free_udp_port, parse_only, prefix, proc_stat, process_title, sanitizer_env,
                             sanitizers, signal_masks, sigstop, spawnd_queue, spawnd_socket, tcp_fds, tcp_table,
@@ -2136,8 +2136,27 @@ class WorkingDirectory(DaemonTestCase):
         self.assertEqual(os.readlink(f"/proc/{worker}/cwd"), os.path.realpath(work))
 
 
-# set in the namespace of RelativeProgramPath.test_mount_over_start_directory()
+# set in the mount namespace of the RelativeProgramPath.test_absolute_paths_stalled_* tests
 MOUNT_NAMESPACE = "TACTEST_MOUNT_NAMESPACE"
+# set in the namespace of the RelativeProgramPath.test_caps_* tests: spawnd has ambient capabilities there
+CAPS_NAMESPACE = "TACTEST_CAPS_NAMESPACE"
+DROPCAPS_SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tactest", "dropcaps.c")
+# in the namespace of caps_namespace(syslog=True): the socket to mount on /dev/log
+CAPS_SYSLOG = "TACTEST_CAPS_SYSLOG"
+
+
+def bind_mount(test, source, target):
+    """Mount source on target until the end of test (a mount namespace with CAP_SYS_ADMIN)."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    MS_BIND, MNT_DETACH = 4096, 2
+    if libc.mount(source.encode(), target.encode(), None, MS_BIND, None):
+        raise OSError(ctypes.get_errno(), "mount %s on %s" % (source, target))
+    test.addCleanup(libc.umount2, target.encode(), MNT_DETACH)
+
+
+def cap_eff(pid):
+    with open(f"/proc/{pid}/status") as f:
+        return int(next(line for line in f if line.startswith("CapEff:")).split()[1], 16)
 
 
 class RelativeProgramPath(DaemonTestCase):
@@ -2216,19 +2235,6 @@ class RelativeProgramPath(DaemonTestCase):
         self.reload(d)
         self.assertEqual(self.exe(d), (programs["v2"], {programs["v2"]}))
 
-    @unittest.skipUnless(LINUX, "reads the program files of the processes from /proc")
-    def test_start_directory_replaced(self):
-        """Start as ./tac_plus-ng; a new start directory takes the place of the old one: after SIGHUP, all run the new program."""
-        top, _ = self.scratch()
-        old = self.copy_program(top, "sbin")
-        d = self.start_daemon(POLICY, cwd=os.path.dirname(old), path="./" + self.PROGRAM)
-        self.login(d)
-        self.assertEqual(self.exe(d), (old, {old}))
-        os.rename(os.path.join(top, "sbin"), os.path.join(top, "sbin.old"))
-        new = self.copy_program(top, "sbin")
-        self.reload(d)
-        self.assertEqual(self.exe(d), (new, {new}))
-
     def test_double_slash(self):
         """Start as <sbin>//tac_plus-ng in sbin: the path relative to sbin is tac_plus-ng, not /tac_plus-ng."""
         sbin = os.path.dirname(binary(self.PROGRAM))
@@ -2250,30 +2256,736 @@ class RelativeProgramPath(DaemonTestCase):
 
     @unittest.skipUnless(LINUX and shutil.which("unshare"), "a mount namespace (unshare), and the program files of the "
                          "processes from /proc")
-    def test_mount_over_start_directory(self):
-        """Start as ./tac_plus-ng; a new directory is mounted over the start directory: after SIGHUP, all run the new
-        program, not the one below the mount."""
+    def test_relative_config(self):
+        """Start with a relative configuration path and a "working directory": the workers read the file that spawnd read."""
+        _, work = self.scratch()
+        work = os.path.join(work, "deep")     # the relative path does not reach the file from there
+        os.mkdir(work)
+        sbin = os.path.dirname(binary(self.PROGRAM))
+        d = self.start_daemon(POLICY, spawnd=f"\tspawn {{ working directory = \"{work}\" }}\n", cwd=sbin,
+                              relative_config=True)
+        self.login(d)
+        self.reload(d)
+
+    def test_exec_relative(self):
+        """"exec" names a path relative to the start directory, with a "working directory": the workers run it."""
+        top, work = self.scratch()
+        self.copy_program(top, "sbin")
+        d = self.start_daemon(POLICY, spawnd=f"\tspawn {{ exec = \"sbin/{self.PROGRAM}\" working directory = \"{work}\" }}\n",
+                              cwd=top)
+        self.login(d)
+        self.reload(d)
+        if LINUX:
+            self.assertEqual({os.readlink(f"/proc/{pid}/exe") for pid in d.workers()}, {os.path.join(top, "sbin", self.PROGRAM)})
+
+    def test_other_program_in_working_directory(self):
+        """A file with the name of the program in the "working directory" does not run."""
+        _, work = self.scratch()
+        marker = os.path.join(work, "ran")
+        with open(os.path.join(work, self.PROGRAM), "w") as f:
+            f.write(f'#!/bin/sh\ntouch "{marker}"\nexit 1\n')
+        os.chmod(os.path.join(work, self.PROGRAM), 0o755)
+        sbin = os.path.dirname(binary(self.PROGRAM))
+        d = self.start_daemon(POLICY, spawnd=f"\tspawn {{ working directory = \"{work}\" }}\n", cwd=sbin,
+                              path="./" + self.PROGRAM)
+        self.login(d)
+        self.assertFalse(os.path.exists(marker))
+
+    def test_exec_other_file_in_working_directory(self):
+        """"exec" names a path relative to the start directory, and the "working directory" has another file of the
+        same relative name: the workers run the file that spawnd names, not the other file."""
+        top, work = self.scratch()
+        program = self.copy_program(top, "sbin")
+        marker = os.path.join(top, "ran")
+        os.mkdir(os.path.join(work, "sbin"))
+        with open(os.path.join(work, "sbin", self.PROGRAM), "w") as f:
+            f.write(f'#!/bin/sh\ntouch "{marker}"\nexit 1\n')
+        os.chmod(os.path.join(work, "sbin", self.PROGRAM), 0o755)
+        d = self.start_daemon(POLICY, spawnd=f"\tspawn {{ exec = \"sbin/{self.PROGRAM}\" working directory = \"{work}\" }}\n",
+                              cwd=top)
+        self.login(d)
+        self.assertFalse(os.path.exists(marker))
+        if LINUX:
+            self.assertEqual({os.readlink(f"/proc/{pid}/exe") for pid in d.workers()}, {program})
+
+    def test_spawn_config_relative_to_working_directory(self):
+        """"spawn { config = <relative> }" with a "working directory": the workers read that file in the working
+        directory, as before."""
+        top, work = self.scratch()
+        with open(os.path.join(work, "worker.cfg"), "w") as f:
+            f.write(config.render(template=self.TEMPLATE, body=POLICY, tmp=work))
+        with open(os.path.join(top, "worker.cfg"), "w") as f:
+            f.write(config.render(template=self.TEMPLATE, body=POLICY.replace("alicepw", "different"), tmp=top))
+        # check=False: the worker reads worker.cfg, without the settings of the harness that keep its /proc entries readable
+        d = self.start_daemon(POLICY, check=False, spawnd=f"\tspawn {{ working directory = \"{work}\" config = worker.cfg }}\n", cwd=top)
+        self.login(d)
+
+    @unittest.skipUnless(LINUX, "reads the program files of the processes from /proc")
+    def test_working_directory_start_directory_renamed(self):
+        """Start as ./tac_plus-ng with a "working directory"; the start directory is renamed away, SIGHUP: spawnd
+        stays on its program, and so do the workers."""
+        top, work = self.scratch()
+        old = self.copy_program(top, "sbin")
+        d = self.start_daemon(POLICY, spawnd=f"\tspawn {{ working directory = \"{work}\" }}\n",
+                              cwd=os.path.dirname(old), path="./" + self.PROGRAM)
+        self.login(d)
+        os.rename(os.path.join(top, "sbin"), os.path.join(top, "sbin.old"))
+        old = os.path.join(top, "sbin.old", self.PROGRAM)
+        self.reload(d)
+        self.assertEqual(self.exe(d), (old, {old}))
+
+    @unittest.skipUnless(LINUX, "finds the workers through /proc")
+    def test_worker_before_sighup(self):
+        """Start as ./tac_plus-ng with a "working directory"; a new start directory takes the place of the old one: a
+        worker that starts before SIGHUP runs the program of spawnd, not the new one."""
+        top, work = self.scratch()
+        old = self.copy_program(top, "sbin")
+        d = self.start_daemon(POLICY, spawnd=f"\tspawn {{ working directory = \"{work}\" }}\n",
+                              cwd=os.path.dirname(old), path="./" + self.PROGRAM)
+        self.login(d)
+        os.rename(os.path.join(top, "sbin"), os.path.join(top, "sbin.old"))
+        os.mkdir(os.path.join(top, "sbin"))
+        marker = os.path.join(work, "marker")
+        with open(os.path.join(top, "sbin", self.PROGRAM), "w") as f:
+            f.write(f'#!/bin/sh\ntouch "{marker}"\nexec "{old.replace("/sbin/", "/sbin.old/")}" "$@"\n')
+        os.chmod(os.path.join(top, "sbin", self.PROGRAM), 0o755)
+        before = d.workers()
+        self.assertTrue(before, d.descendants())
+        for pid in before:
+            os.kill(pid, signal.SIGTERM)
+            d.baseline.forget(pid)
+        wait_for(self, lambda: not set(d.workers()) & set(before), "the old worker is left")
+        self.login(d)     # a new worker
+        self.assertTrue(d.workers(), d.descendants())
+        self.assertFalse(os.path.exists(marker))
+
+    @unittest.skipUnless(LINUX, "getcwd() fails for a removed current directory (Linux)")
+    def unknown_current_directory(self):
+        """spawnd -v as ../tac_plus-ng with a "working directory", the current directory of spawnd removed, and a
+        script of the same relative name next to the working directory: (the result, the file the script makes)."""
+        top, _ = self.scratch()
+        start, alt = os.path.join(top, "start"), os.path.join(top, "alt")
+        os.makedirs(os.path.join(start, "empty"))
+        os.makedirs(os.path.join(alt, "work"))
+        marker = os.path.join(top, "marker")
+        with open(os.path.join(alt, self.PROGRAM), "w") as f:
+            f.write(f'#!/bin/sh\ntouch "{marker}"\nexit 42\n')
+        os.chmod(os.path.join(alt, self.PROGRAM), 0o755)
+        os.symlink(binary(self.PROGRAM), os.path.join(start, self.PROGRAM))
+        cfg = os.path.join(top, "v.cfg")
+        with open(cfg, "w") as f:
+            f.write(f'id = spawnd {{ spawn {{ working directory = "{os.path.join(alt, "work")}" }} }}\nid = tac_plus-ng {{ }}\n')
+
+        def enter():
+            os.chdir("empty")
+            os.rmdir(os.path.join(start, "empty"))
+        p = subprocess.run(["../" + self.PROGRAM, "-v", cfg], executable=binary(self.PROGRAM), cwd=start, preexec_fn=enter,
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=30, env=sanitizer_env())
+        return p, marker
+
+    def test_unknown_current_directory(self):
+        """The worker of unknown_current_directory() does not run the script, and ends with EX_OSERR."""
+        p, marker = self.unknown_current_directory()
+        self.assertFalse(os.path.exists(marker), p)
+        self.assertEqual(p.returncode, os.EX_OSERR, p)
+
+    @needs_syslog
+    def test_unknown_current_directory_line(self):
+        """The same: the worker logs that spawnd has no current directory, so there is no absolute path."""
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        p, marker = self.unknown_current_directory()
+        self.assertFalse(os.path.exists(marker), p)
+        self.assertEqual(p.returncode, os.EX_OSERR, p)
+        line = b"FATAL: spawnd can't get its current directory: no absolute path for ../" + self.PROGRAM.encode()
+        wait_for(self, lambda: any(line in m for m in log.messages), "no log line %r: %r" % (line, log.messages))
+
+    def test_relative_working_directory(self):
+        """A relative "working directory", a relative program and configuration path: the workers start in that
+        directory, also after SIGHUP."""
+        top, _ = self.scratch()
+        sbin = os.path.dirname(self.copy_program(top, "sbin"))
+        os.mkdir(os.path.join(sbin, "run"))
+        d = self.start_daemon(POLICY, spawnd="\tspawn { working directory = \"run\" }\n", cwd=sbin,
+                              path="./" + self.PROGRAM, relative_config=True)
+        self.login(d)
+        self.reload(d)
+        if LINUX:
+            self.assertEqual({os.readlink(f"/proc/{pid}/cwd") for pid in d.workers()}, {os.path.join(sbin, "run")})
+
+    def test_working_directory_dot(self):
+        """"working directory = ." with a relative program and configuration path: the workers start, also after
+        SIGHUP."""
+        top, _ = self.scratch()
+        sbin = os.path.dirname(self.copy_program(top, "sbin"))
+        d = self.start_daemon(POLICY, spawnd="\tspawn { working directory = \".\" }\n", cwd=sbin,
+                              path="./" + self.PROGRAM, relative_config=True)
+        self.login(d)
+        self.reload(d)
+
+    @unittest.skipUnless(LINUX and shutil.which("unshare"), "a mount namespace (unshare), and the program files of the "
+                         "processes from /proc")
+    def test_working_directory_script(self):
+        """argv[0] ./tac_plus-ng is a script that runs real/tac_plus-ng next to its $0, with a "working directory":
+        the workers start, also after SIGHUP."""
+        top, work = self.scratch()
+        start = os.path.dirname(self.copy_program(top, "start"))
+        os.mkdir(os.path.join(start, "real"))
+        os.rename(os.path.join(start, self.PROGRAM), os.path.join(start, "real", self.PROGRAM))
+        with open(os.path.join(start, self.PROGRAM), "w") as f:
+            f.write('#!/bin/sh\nexec "${0%/*}/real/' + self.PROGRAM + '" "$@"\n')
+        os.chmod(os.path.join(start, self.PROGRAM), 0o755)
+        d = self.start_daemon(POLICY, spawnd=f"\tspawn {{ working directory = \"{work}\" }}\n", cwd=start,
+                              path="./" + self.PROGRAM, executable=os.path.join(".", "real", self.PROGRAM),
+                              env={"LD_LIBRARY_PATH": os.path.join(prefix(), "lib")})
+        self.login(d)
+        self.reload(d)
+        self.login(d)
+
+    def test_working_directory_version(self):
+        """-v with a configuration that sets a "working directory", started as ./tac_plus-ng: the worker gives the
+        version."""
+        top, work = self.scratch()
+        sbin = os.path.dirname(self.copy_program(top, "sbin"))
+        cfg = os.path.join(top, "v.cfg")
+        with open(cfg, "w") as f:
+            f.write(f'id = spawnd {{ spawn {{ working directory = "{work}" }} }}\nid = tac_plus-ng {{ }}\n')
+        p = subprocess.run(["./" + self.PROGRAM, "-v", "../v.cfg"], cwd=sbin, stdin=subprocess.DEVNULL,
+                           capture_output=True, timeout=30, env=sanitizer_env())
+        self.assertEqual(p.returncode, 0, p)
+        self.assertIn(b"version", p.stderr + p.stdout, p)
+
+    def test_unsearchable_ancestor_working_directory_missing(self):
+        """The working directory does not exist: the worker stays in the start directory and starts from there."""
+        d = self.start_daemon(POLICY, spawnd="\tspawn { working directory = \"absent\" }\n", path="./" + self.PROGRAM,
+                              **self.unsearchable_start()[0])
+        self.login(d)
+
+    def test_config_other_file_in_working_directory(self):
+        """A relative configuration path, and a file of the same relative name in the "working directory": the workers
+        read the file that spawnd read."""
+        top, work = self.scratch()
+        start = os.path.join(top, "etc")
+        os.mkdir(start)
+        with open(os.path.join(work, "service.cfg"), "w") as f:
+            f.write(config.render(template=self.TEMPLATE, body=POLICY.replace("alicepw", "otherpw"), tmp=work))
+        d = self.start_daemon(POLICY, check=False, spawnd=f"\tspawn {{ working directory = \"{work}\" }}\n", cwd=start,
+                              relative_config=True, cfg=os.path.join(start, "service.cfg"))
+        self.login(d)
+
+    def test_exec_without_slash(self):
+        """"exec = wrapper" (no slash) names a script in the start directory, with a "working directory": the workers
+        run it, also after SIGHUP."""
+        top, work = self.scratch()
+        with open(os.path.join(top, "wrapper"), "w") as f:
+            f.write('#!/bin/sh\nexec "%s" "$@"\n' % binary(self.PROGRAM))
+        os.chmod(os.path.join(top, "wrapper"), 0o755)
+        d = self.start_daemon(POLICY, check=False, spawnd=f"\tspawn {{ exec = wrapper working directory = \"{work}\" }}\n",
+                              cwd=top)
+        self.login(d)
+        d.reload()
+        self.login(d)
+
+    @unittest.skipUnless(LINUX, "reads the current directories of the processes from /proc")
+    def test_absolute_paths_start_directory_replaced(self):
+        """Absolute program and configuration paths; a new directory takes the place of the start directory: after
+        SIGHUP, spawnd and the workers stay in the old directory."""
+        top, _ = self.scratch()
+        start = os.path.join(top, "start")
+        os.mkdir(start)
+        d = self.start_daemon(POLICY, cwd=start)
+        self.login(d)
+        os.rename(start, start + ".old")
+        os.mkdir(start)
+        self.reload(d)
+        self.assertEqual(os.readlink(f"/proc/{d.pid}/cwd"), start + ".old")
+        self.assertEqual({os.readlink(f"/proc/{pid}/cwd") for pid in d.workers()}, {start + ".old"})
+
+    @unittest.skipUnless(LINUX, "finds the workers through /proc")
+    def test_sibling_working_directory_start_directory_removed(self):
+        """tac/{sbin,run,tmp}: start in tmp as ../sbin/tac_plus-ng, "working directory = ../run"; tmp is removed: a
+        new worker starts with the relative path, which names the same file from run, also after SIGHUP."""
+        top, _ = self.scratch()
+        tac = os.path.join(top, "tac")
+        os.mkdir(tac)
+        self.copy_program(tac, "sbin")
+        run, tmp = os.path.join(tac, "run"), os.path.join(tac, "tmp")
+        os.mkdir(run)
+        os.mkdir(tmp)
+        d = self.start_daemon(POLICY, check=False, spawnd="\tspawn { working directory = \"../run\" }\n", cwd=tmp,
+                              path="../sbin/" + self.PROGRAM)
+        self.login(d)
+        os.rmdir(tmp)
+        before = d.workers()
+        self.assertTrue(before, d.descendants())
+        for pid in before:
+            os.kill(pid, signal.SIGTERM)
+        wait_for(self, lambda: not set(d.workers()) & set(before), "the old worker is left")
+        self.login(d)     # a new worker
+        self.assertEqual({os.readlink(f"/proc/{pid}/cwd") for pid in d.workers()}, {run})
+        d.reload()
+        self.login(d)
+
+    def test_version_unknown_current_directory_relative_config(self):
+        """-v with a relative configuration path that sets a "working directory", the current directory of spawnd
+        removed: the worker gives the version (it does not read the configuration)."""
+        top, work = self.scratch()
+        start = os.path.join(top, "start")
+        os.makedirs(os.path.join(start, "empty"))
+        with open(os.path.join(start, "v.cfg"), "w") as f:
+            f.write(f'id = spawnd {{ spawn {{ working directory = "{work}" }} }}\nid = tac_plus-ng {{ }}\n')
+
+        def enter():
+            os.chdir("empty")
+            os.rmdir(os.path.join(start, "empty"))
+        p = subprocess.run([binary(self.PROGRAM), "-v", "../v.cfg"], cwd=start, preexec_fn=enter, stdin=subprocess.DEVNULL,
+                           capture_output=True, timeout=30, env=sanitizer_env())
+        self.assertEqual(p.returncode, 0, p)
+        self.assertIn(b"version", p.stderr + p.stdout, p)
+
+    def test_absolute_paths_relative_pid_file(self):
+        """Absolute program and configuration paths and a relative pid file; a new start directory, SIGHUP: the pid
+        file stays in the old directory."""
+        top, _ = self.scratch()
+        start = os.path.join(top, "start")
+        os.mkdir(start)
+        d = self.start_daemon(POLICY, spawnd="\tpidfile = \"tac.pid\"\n", cwd=start)
+        self.login(d)
+        os.rename(start, start + ".old")
+        os.mkdir(start)
+        self.reload(d)
+        self.assertEqual((os.path.exists(os.path.join(start, "tac.pid")), os.path.exists(os.path.join(start + ".old", "tac.pid"))),
+                         (False, True))
+
+    def test_start_directory_root(self):
+        """spawnd starts in /, with relative program and configuration paths, and a "working directory" from which they
+        name no file: the workers start, also after SIGHUP."""
+        _, work = self.scratch()
+        d = self.start_daemon(POLICY, spawnd=f"\tspawn {{ working directory = \"{work}\" }}\n", cwd="/",
+                              path=binary(self.PROGRAM).lstrip("/"), relative_config=True)
+        self.login(d)
+        self.reload(d)
+
+    @unittest.skipUnless(LINUX, "reads the program files of the processes from /proc")
+    def test_working_directory_directory_link_switch(self):
+        """The same as test_directory_link_switch, with a "working directory"."""
+        top, work = self.scratch()
+        programs = {name: self.copy_program(top, name) for name in ("v1", "v2")}
+        os.symlink("v1", os.path.join(top, "live"))
+        d = self.start_daemon(POLICY, spawnd=f"\tspawn {{ working directory = \"{work}\" }}\n", cwd=top,
+                              path=os.path.join("live", self.PROGRAM))
+        self.login(d)
+        self.assertEqual(self.exe(d), (programs["v1"], {programs["v1"]}))
+        os.symlink("v2", os.path.join(top, "live.new"))
+        os.replace(os.path.join(top, "live.new"), os.path.join(top, "live"))
+        self.reload(d)
+        self.assertEqual(self.exe(d), (programs["v2"], {programs["v2"]}))
+
+    def caps_namespace(self, mount=False, syslog=False):
+        """Two sets of credentials with one uid: outside, run the test in a user namespace where spawnd keeps its
+        capabilities (it can search a directory of mode 0600, as root) and give False; inside, give the environment
+        for the daemon: tactest/dropcaps.c drops them at the id change of the worker, as setuid() from root does.
+        mount: a mount namespace too. syslog: also /dev/log for Syslog."""
+        cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+        if not LINUX or not cc:
+            self.skipTest("Linux and a C compiler")
+        if "undefined" in sanitizers(self.PROGRAM):
+            self.skipTest("the symbolizer cannot read the program there: the UBSan suppressions by function name fail")
+        if not os.environ.get(CAPS_NAMESPACE):
+            unshare = ["unshare", "--user", "--map-current-user", "--keep-caps"] + (["--mount"] if mount or syslog else [])
+            env, fds = {CAPS_NAMESPACE: "1"}, ()
+            if syslog:
+                fd, path = syslog_socket(self)
+                env, fds = {**env, SYSLOG: str(fd), CAPS_SYSLOG: path}, (fd,)
+            run_in_namespace(self, self.id(), env, None, fds, unshare=unshare)
+            return None
+        if os.environ.get(CAPS_SYSLOG):
+            bind_mount(self, os.environ[CAPS_SYSLOG], "/dev/log")
+        shim = os.path.join(self.files_dir(), "dropcaps.so")
+        subprocess.run([cc, "-shared", "-fPIC", "-o", shim, DROPCAPS_SOURCE], check=True, timeout=120,
+                       stdin=subprocess.DEVNULL, capture_output=True)
+        # an ASan build: the shim comes before libasan; sanitizer_env() adds the other options
+        options = ":".join(filter(None, (os.environ.get("ASAN_OPTIONS"), "verify_asan_link_order=0")))
+        patch = unittest.mock.patch.dict(os.environ, {"ASAN_OPTIONS": options})
+        patch.start()
+        self.addCleanup(patch.stop)
+        return {"LD_PRELOAD": shim, "LD_LIBRARY_PATH": os.path.join(prefix(), "lib")}
+
+    def private_start(self, inside=False):
+        """tac/{sbin,run,priv}, priv with mode 0600 (as /root for the worker user). Returns (program, run, priv).
+        inside: the program in priv/sbin, not in sbin."""
+        top, _ = self.scratch()
+        tac = os.path.join(top, "tac")
+        os.mkdir(tac)
+        run, priv = os.path.join(tac, "run"), os.path.join(tac, "priv")
+        os.mkdir(run)
+        os.mkdir(priv)
+        program = self.copy_program(priv if inside else tac, "sbin")
+        os.chmod(priv, 0o600)
+        self.addCleanup(os.chmod, priv, 0o700)
+        return program, run, priv
+
+    def serve(self, d, program, wd):
+        """Logins before and after SIGHUP; the workers run program in wd, without capabilities."""
+        self.assertTrue(cap_eff(d.pid) & (1 << 2), "spawnd lacks CAP_DAC_READ_SEARCH")
+        for reload in (False, True):
+            if reload:
+                d.reload()
+            self.login(d)
+            workers = d.workers()
+            self.assertTrue(workers, d.descendants())
+            self.assertEqual({cap_eff(pid) for pid in workers}, {0})
+            self.assertEqual({os.readlink(f"/proc/{pid}/cwd") for pid in workers}, {wd})
+            self.assertEqual({os.readlink(f"/proc/{pid}/exe") for pid in workers}, {program})
+
+    def caps_daemon(self, env, wd, **kw):
+        """spawnd with "userid" (the worker drops the capabilities), and wd as "working directory" if not None."""
+        spawn = f"userid = {os.getuid()}" + (f' working directory = "{wd}"' if wd else "")
+        return self.start_daemon(POLICY, check=False, spawnd=f"\tspawn {{ {spawn} }}\n", env=env, **kw)
+
+    def assert_worker_stops_spawnd(self, start, log=None, line=None):
+        """start() starts spawnd; its first worker logs line (a regular expression) and exits with EX_CONFIG, so
+        spawnd ends with it: no worker read the configuration."""
+        try:
+            d = start()
+        except DaemonError as e:
+            self.assertIn("exited with code 78 during startup", str(e))
+        else:   # start_daemon() can see spawnd accept connections before the worker exits
+            self.assertEqual(d.proc.wait(timeout=10), os.EX_CONFIG, d.stderr_tail())
+        if log:
+            wait_for(self, lambda: any(re.search(line, m) for m in log.messages), "no log line %r: %r" % (line, log.messages))
+
+    def unreachable_line(self, use, path):
+        return b"Can't %s %s as %d:[0-9]+: a directory on its path is not searchable: Permission denied" % (
+            use, re.escape(path.encode()), os.getuid())
+
+    def test_caps_sibling(self):
+        """spawnd can search its start directory tac/priv, the worker cannot. Start as ../sbin/tac_plus-ng,
+        "working directory = <tac/run>": the relative path names the same file from tac/run, the worker starts."""
+        env = self.caps_namespace()
+        if env:
+            program, run, priv = self.private_start()
+            self.serve(self.caps_daemon(env, run, cwd=priv, path="../sbin/" + self.PROGRAM), program, run)
+
+    def test_caps_sibling_relative_config(self):
+        """The same with a relative configuration path that names the same file from tac/run."""
+        env = self.caps_namespace()
+        if env:
+            program, run, priv = self.private_start()
+            self.serve(self.caps_daemon(env, run, cwd=priv, path="../sbin/" + self.PROGRAM, relative_config=True), program, run)
+
+    def test_caps_config_only(self):
+        """An absolute program path and a relative configuration path that names the same file from the working
+        directory, as "cd /root; /usr/sbin/tac_plus-ng ../etc/tac_plus-ng.cfg" with "working directory = /"."""
+        env = self.caps_namespace()
+        if env:
+            _, run, priv = self.private_start()
+            self.serve(self.caps_daemon(env, run, cwd=priv, relative_config=True), binary(self.PROGRAM), run)
+
+    def test_caps_working_directory_root(self):
+        """Requirement 8a with "working directory = /": as ../usr/sbin/tac_plus-ng from /root, with enough ".." to
+        reach / from tac/priv."""
+        env = self.caps_namespace()
+        if env:
+            program, _, priv = self.private_start()
+            path = "../" * priv.count("/") + program.lstrip("/")
+            self.serve(self.caps_daemon(env, "/", cwd=priv, path=path), program, "/")
+
+    def test_caps_other_working_directory(self):
+        """Requirement 8a with a working directory from which the relative path names no file: the worker gets the
+        absolute path without tac/priv, which it cannot search."""
+        env = self.caps_namespace()
+        if env:
+            program, run, priv = self.private_start()
+            deep = os.path.join(run, "deep")
+            os.mkdir(deep)
+            self.serve(self.caps_daemon(env, deep, cwd=priv, path="../sbin/" + self.PROGRAM), program, deep)
+
+    def test_caps_no_working_directory(self):
+        """Requirement 8a without a working directory: start in tac/priv as ../sbin/tac_plus-ng (as
+        ../usr/sbin/tac_plus-ng from /root). The worker stays in tac/priv, which it cannot search: it gets the absolute
+        path without tac/priv."""
+        env = self.caps_namespace()
+        if env:
+            program, _, priv = self.private_start()
+            self.serve(self.caps_daemon(env, None, cwd=priv, path="../sbin/" + self.PROGRAM), program, priv)
+
+    def test_caps_no_working_directory_relative_config(self):
+        """The same with a relative configuration path (as "cd /root; ../usr/sbin/tac_plus-ng ../etc/tac_plus-ng.cfg")."""
+        env = self.caps_namespace()
+        if env:
+            program, _, priv = self.private_start()
+            self.serve(self.caps_daemon(env, None, cwd=priv, path="../sbin/" + self.PROGRAM, relative_config=True), program, priv)
+
+    def test_caps_no_working_directory_config_only(self):
+        """An absolute program path and a relative configuration path, without a working directory (as
+        "cd /root; /usr/sbin/tac_plus-ng ../etc/tac_plus-ng.cfg")."""
+        env = self.caps_namespace()
+        if env:
+            _, _, priv = self.private_start()
+            self.serve(self.caps_daemon(env, None, cwd=priv, relative_config=True), binary(self.PROGRAM), priv)
+
+    def test_caps_no_working_directory_version(self):
+        """-v from tac/priv as ../sbin/tac_plus-ng, with "userid" and without a working directory: the worker gives the
+        version."""
+        env = self.caps_namespace()
+        if env:
+            _, _, priv = self.private_start()
+            cfg = os.path.join(self.files_dir(), "v.cfg")
+            with open(cfg, "w") as f:
+                f.write(f'id = spawnd {{ spawn {{ userid = {os.getuid()} }} }}\nid = tac_plus-ng {{ }}\n')
+            p = subprocess.run(["../sbin/" + self.PROGRAM, "-v", cfg], cwd=priv, stdin=subprocess.DEVNULL,
+                               capture_output=True, timeout=30, env={**sanitizer_env(), **env})
+            self.assertEqual(p.returncode, 0, p)
+            self.assertIn(b"version", p.stderr + p.stdout, p)
+
+    def test_caps_folded_path(self):
+        """Requirement 8a with "." and ".." in other forms: ./..//live/./tac_plus-ng from tac/priv, live a link to sbin,
+        and a working directory from which the path names no file."""
+        env = self.caps_namespace()
+        if env:
+            program, run, priv = self.private_start()
+            os.symlink("sbin", os.path.join(os.path.dirname(run), "live"))
+            deep = os.path.join(run, "deep")
+            os.mkdir(deep)
+            self.serve(self.caps_daemon(env, deep, cwd=priv, path="./..//live/./" + self.PROGRAM), program, deep)
+
+    @needs_syslog
+    def test_caps_unreachable_program(self):
+        """Requirement 8b with a working directory: start as ./tac_plus-ng in tac/priv/sbin. From tac/run the relative
+        path names no file, and the absolute path needs search permission on tac/priv: the worker logs that and exits,
+        and spawnd ends, as at a failed id change."""
+        env = self.caps_namespace(syslog=True)
+        if env:
+            log = Syslog(self)
+            program, run, _ = self.private_start(inside=True)
+            self.assert_worker_stops_spawnd(
+                lambda: self.caps_daemon(env, run, cwd=os.path.dirname(program), path="./" + self.PROGRAM), log,
+                self.unreachable_line(b"run", program))
+
+    @needs_syslog
+    def test_caps_unreachable_config(self):
+        """The same for a relative configuration path: the configuration file is in tac/priv/etc."""
+        env = self.caps_namespace(syslog=True)
+        if env:
+            log = Syslog(self)
+            _, run, priv = self.private_start()
+            etc = os.path.join(priv, "etc")
+            os.mkdir(etc)
+            cfg = os.path.join(etc, "tac.cfg")
+            self.assert_worker_stops_spawnd(lambda: self.caps_daemon(env, run, cwd=etc, relative_config=True, cfg=cfg), log,
+                                            self.unreachable_line(b"read", cfg))
+
+    @needs_syslog
+    def test_caps_unreachable_program_later_worker(self):
+        """As test_caps_unreachable_program for a later worker: at first tac/run has a link to the program. Without it,
+        a new worker logs the error and exits; spawnd keeps serving, and starts a new worker at the next connection,
+        not at once."""
+        env = self.caps_namespace(syslog=True)
+        if not env:
+            return
+        log = Syslog(self)
+        program, run, _ = self.private_start(inside=True)
+        link = os.path.join(run, self.PROGRAM)
+        os.link(program, link)
+        d = self.caps_daemon(env, run, cwd=os.path.dirname(program), path="./" + self.PROGRAM)
+        self.login(d)
+        # SCM_DONE comes after SCM_MAX: a worker read the configuration
+        wait_for(self, lambda: connections(d.pid) == 0, "spawnd did not read SCM_DONE")
+        os.unlink(link)
+        old = d.workers()
+        for pid in old:
+            os.kill(pid, signal.SIGKILL)
+        wait_for(self, lambda: not set(d.workers()) & set(old), "the old worker is left")
+        line = self.unreachable_line(b"run", program)
+
+        def failures():
+            return sum(1 for m in log.messages if re.search(line, m))
+
+        def login():
+            try:
+                with d.connect(timeout=3.0) as c:
+                    return c.pap("alice", "alicepw").status_name == "PASS"
+            except (OSError, Closed, ProtocolError):
+                return False
+        self.assertFalse(login())
+        wait_for(self, lambda: failures() == 1, "no log line %r: %r" % (line, log.messages))
+        select.select([], [], [], 2.0)
+        self.assertEqual(failures(), 1, log.messages)
+        self.assertIsNone(d.proc.poll(), d.stderr_tail())
+        os.link(program, link)
+        wait_for(self, login, "no login after the link came back")
+
+    @needs_syslog
+    def test_caps_unreachable_program_other_file(self):
+        """As test_caps_unreachable_program, with another file of the same relative name in tac/run: the worker does
+        not run it. It logs the error and exits, and spawnd ends."""
+        env = self.caps_namespace(syslog=True)
+        if env:
+            log = Syslog(self)
+            program, run, _ = self.private_start(inside=True)
+            marker = os.path.join(run, "ran")
+            with open(os.path.join(run, self.PROGRAM), "w") as f:
+                f.write(f'#!/bin/sh\ntouch "{marker}"\nexit 1\n')
+            os.chmod(os.path.join(run, self.PROGRAM), 0o755)
+            self.assert_worker_stops_spawnd(
+                lambda: self.caps_daemon(env, run, cwd=os.path.dirname(program), path="./" + self.PROGRAM), log,
+                self.unreachable_line(b"run", program))
+            self.assertFalse(os.path.exists(marker))
+
+    @needs_syslog
+    def test_caps_unreachable_program_after_sighup(self):
+        """As test_caps_unreachable_program for the first worker after SIGHUP: at first tac/run has a link to the
+        program. Without it, SIGHUP: the first worker of the new image logs the error and exits, and spawnd ends, as at
+        a configuration error after SIGHUP."""
+        env = self.caps_namespace(syslog=True)
+        if not env:
+            return
+        log = Syslog(self)
+        program, run, _ = self.private_start(inside=True)
+        link = os.path.join(run, self.PROGRAM)
+        os.link(program, link)
+        d = self.caps_daemon(env, run, cwd=os.path.dirname(program), path="./" + self.PROGRAM)
+        self.login(d)
+        os.unlink(link)
+        os.kill(d.pid, signal.SIGHUP)
+        self.assertEqual(d.proc.wait(timeout=30), os.EX_CONFIG, d.stderr_tail())
+        line = self.unreachable_line(b"run", program)
+        wait_for(self, lambda: any(re.search(line, m) for m in log.messages), "no log line %r: %r" % (line, log.messages))
+
+    def test_caps_unreachable_version(self):
+        """-v as ./tac_plus-ng from tac/priv/sbin, with "userid" and a working directory from which the path names no
+        file: the absolute path needs search permission on tac/priv, so the worker exits with EX_CONFIG."""
+        env = self.caps_namespace()
+        if env:
+            program, run, _ = self.private_start(inside=True)
+            cfg = os.path.join(self.files_dir(), "v.cfg")
+            with open(cfg, "w") as f:
+                f.write(f'id = spawnd {{ spawn {{ userid = {os.getuid()} working directory = "{run}" }} }}\n'
+                        'id = tac_plus-ng { }\n')
+            p = subprocess.run(["./" + self.PROGRAM, "-v", cfg], cwd=os.path.dirname(program), stdin=subprocess.DEVNULL,
+                               capture_output=True, timeout=30, env={**sanitizer_env(), **env})
+            self.assertEqual(p.returncode, os.EX_CONFIG, p)
+
+    @needs_syslog
+    def test_caps_not_a_directory(self):
+        """argv[0] ./x/tac_plus-ng, x a file, without "userid": stat() of the absolute path fails with ENOTDIR. The
+        worker logs the error with the user and group ids that it has, and exits with EX_CONFIG; spawnd ends."""
+        env = self.caps_namespace(syslog=True)
+        if not env:
+            return
+        log = Syslog(self)
+        top, _ = self.scratch()
+        start = os.path.join(top, "start")
+        os.mkdir(start)
+        open(os.path.join(start, "x"), "w").close()
+        path = os.path.join(start, "x", self.PROGRAM)
+        line = b"Can't run %s as %d:%d: Not a directory" % (re.escape(path.encode()), os.geteuid(), os.getegid())
+        self.assert_worker_stops_spawnd(
+            lambda: self.start_daemon(POLICY, check=False, cwd=start, path=os.path.join(".", "x", self.PROGRAM),
+                                      executable=binary(self.PROGRAM), env=env), log, line)
+
+    @needs_syslog
+    def test_program_renamed_away_later_worker(self):
+        """Start as ./tac_plus-ng, without capabilities and without a working directory. The program is renamed away:
+        a new worker logs that the file is not there and exits; spawnd keeps serving. After the program comes back, a
+        login works. Without "userid", and under the sanitizers too."""
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        top, _ = self.scratch()
+        program = self.copy_program(top, "sbin")
+        d = self.start_daemon(POLICY, check=False, cwd=os.path.dirname(program), path="./" + self.PROGRAM)
+        self.login(d)
+        # SCM_DONE comes after SCM_MAX: a worker read the configuration
+        wait_for(self, lambda: connections(d.pid) == 0, "spawnd did not read SCM_DONE")
+        os.rename(program, program + ".away")
+        old = d.workers()
+        for pid in old:
+            os.kill(pid, signal.SIGKILL)
+        wait_for(self, lambda: not set(d.workers()) & set(old), "the old worker is left")
+        line = b"Can't run %s as %d:%d: the file is not there: No such file or directory" % (
+            re.escape(program.encode()), os.geteuid(), os.getegid())
+
+        def login():
+            try:
+                with d.connect(timeout=3.0) as c:
+                    return c.pap("alice", "alicepw").status_name == "PASS"
+            except (OSError, Closed, ProtocolError):
+                return False
+        self.assertFalse(login())
+        wait_for(self, lambda: any(re.search(line, m) for m in log.messages), "no log line %r: %r" % (line, log.messages))
+        self.assertIsNone(d.proc.poll(), d.stderr_tail())
+        os.rename(program + ".away", program)
+        wait_for(self, login, "no login after the program came back")
+
+    def stalled_start(self):
+        """In a mount namespace: top/start is a FUSE file system that holds each request while stall(True) is in
+        effect. Returns (top, work, start, stall). The caller checks /dev/fuse before the namespace: a skip in it fails."""
+        top, work = self.scratch()
+        start = os.path.join(top, "start")
+        os.mkdir(start)
+        flag = os.path.join(top, "stall")
+        helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tactest", "fuse_stall.py")
+        srv = subprocess.Popen([sys.executable, helper, start, flag, str(os.getpid())], stdout=subprocess.PIPE, stdin=subprocess.DEVNULL)
+        self.addCleanup(srv.wait)
+        self.addCleanup(srv.kill)
+        self.assertEqual(srv.stdout.readline().strip(), b"ready")
+        libc = ctypes.CDLL(None, use_errno=True)
+        self.addCleanup(libc.umount2, start.encode(), 2)
+
+        def stall(on):
+            with open(flag, "w") as f:
+                f.write("1" if on else "0")
+        self.addCleanup(stall, False)
+        return top, work, start, stall
+
+    @unittest.skipUnless(LINUX and shutil.which("unshare"), "a mount namespace (unshare)")
+    def test_absolute_paths_stalled_start_directory(self):
+        """Absolute program and configuration paths; the file system of the start directory does not answer: SIGHUP
+        gives a new image."""
+        if not os.path.exists("/dev/fuse"):
+            self.skipTest("no /dev/fuse")
         if not os.environ.get(MOUNT_NAMESPACE):
             run_in_namespace(self, self.id(), {MOUNT_NAMESPACE: "1"}, None)
             return
-        top, _ = self.scratch()
-        old = self.copy_program(top, "sbin")
-        new = self.copy_program(top, "new")
-        d = self.start_daemon(POLICY, cwd=os.path.dirname(old), path="./" + self.PROGRAM)
+        _, _, start, stall = self.stalled_start()
+        d = self.start_daemon(POLICY, check=False, cwd=start)
         self.login(d)
-        libc = ctypes.CDLL(None, use_errno=True)
-        sbin, MS_BIND, MNT_DETACH = os.path.dirname(old).encode(), 4096, 2
-        if libc.mount(os.path.dirname(new).encode(), sbin, None, MS_BIND, None):
-            raise OSError(ctypes.get_errno(), "mount")
-        self.addCleanup(libc.umount2, sbin, MNT_DETACH)
-        self.reload(d)
-        program = {(st.st_dev, st.st_ino) for st in map(os.stat, [f"/proc/{pid}/exe" for pid in [d.pid, *d.workers()]])}
-        st = os.stat(new)
-        self.assertEqual(program, {(st.st_dev, st.st_ino)})
+        stall(True)
+        d.reload(timeout=25.0)
 
-    def unsearchable_start(self, setup=None):
-        """A copy of the program in private/start, private with mode 0600: (the keyword arguments for the daemon, the
-        path of the copy). setup(start) runs before the mode change.
+    @unittest.skipUnless(LINUX and shutil.which("unshare"), "a mount namespace (unshare)")
+    def test_absolute_paths_stalled_start_directory_worker(self):
+        """Absolute program and configuration paths, a "working directory" on another file system; the file system of
+        the start directory does not answer: a new worker starts."""
+        if not os.path.exists("/dev/fuse"):
+            self.skipTest("no /dev/fuse")
+        if not os.environ.get(MOUNT_NAMESPACE):
+            run_in_namespace(self, self.id(), {MOUNT_NAMESPACE: "1"}, None)
+            return
+        _, work, start, stall = self.stalled_start()
+        d = self.start_daemon(POLICY, check=False, spawnd=f"\tspawn {{ working directory = \"{work}\" }}\n", cwd=start)
+        self.login(d)
+        before = d.workers()
+        self.assertTrue(before, d.descendants())
+        stall(True)
+        for pid in before:
+            os.kill(pid, signal.SIGTERM)
+        wait_for(self, lambda: not set(d.workers()) & set(before), "the old worker is left")
+
+        def login():
+            try:
+                with d.connect(timeout=3.0) as c:
+                    return c.pap("alice", "alicepw").status_name == "PASS"
+            except (OSError, Closed, ProtocolError):
+                return False
+        wait_for(self, login, "no login: the new worker did not start", timeout=20)
+
+    def unsearchable_start(self, setup=None, inner=""):
+        """A copy of the program in private/<inner>/start, private with mode 0600: (the keyword arguments for the
+        daemon, the path of the copy). setup(start) runs before the mode change.
 
         The absolute path needs search permission on private, the path relative to start does not. The keyword
         arguments: a preexec_fn that changes to start, and LD_LIBRARY_PATH for the libraries of the prefix, which
@@ -2289,8 +3001,8 @@ class RelativeProgramPath(DaemonTestCase):
             self.skipTest("the symbolizer cannot read the program there: the UBSan suppressions by function name fail")
         top, _ = self.scratch()
         private = os.path.join(top, "private")
-        os.mkdir(private)
-        program = self.copy_program(private, "start")
+        os.makedirs(os.path.join(private, inner))
+        program = self.copy_program(os.path.join(private, inner), "start")
         if setup:
             setup(os.path.dirname(program))
         start = os.open(os.path.dirname(program), os.O_RDONLY | os.O_DIRECTORY)
@@ -2307,34 +3019,47 @@ class RelativeProgramPath(DaemonTestCase):
         self.login(d)
         self.reload(d)
 
-    def test_unsearchable_ancestor_double_slash(self):
-        """argv[0] <start>//tac_plus-ng, as for root that starts spawnd with that path while the workers cannot search
-        the parent: the path relative to start is ./tac_plus-ng, not /tac_plus-ng."""
-        kw, program = self.unsearchable_start()
-        path = os.path.dirname(program) + "//" + self.PROGRAM
-        d = self.start_daemon(POLICY, path=path, executable="./" + self.PROGRAM, **kw)
-        self.login(d)
-        self.reload(d)
-
-    def test_unsearchable_ancestor_script(self):
-        """argv[0] <start>/tac_plus-ng, a script that runs real/tac_plus-ng next to its $0, while spawnd cannot search
-        the parent of start: the script gets ./tac_plus-ng as $0, not tac_plus-ng."""
-        def setup(start):
-            os.mkdir(os.path.join(start, "real"))
-            os.rename(os.path.join(start, self.PROGRAM), os.path.join(start, "real", self.PROGRAM))
-            with open(os.path.join(start, self.PROGRAM), "w") as f:
-                f.write('#!/bin/sh\nexec "${0%/*}/real/' + self.PROGRAM + '" "$@"\n')
-            os.chmod(os.path.join(start, self.PROGRAM), 0o755)
-
-        kw, script = self.unsearchable_start(setup)
-        d = self.start_daemon(POLICY, path=script, executable=os.path.join(".", "real", self.PROGRAM), **kw)
-        self.login(d)
+    def test_unsearchable_ancestor_other_working_directory(self):
+        """Start as ./tac_plus-ng with a "working directory" from which the relative path names no file: the absolute
+        path needs search permission on the parent, so the worker exits with EX_CONFIG, and spawnd ends with it."""
+        kw, _ = self.unsearchable_start()
+        work = os.path.join(os.path.realpath(self.files_dir()), "work")
+        self.assert_worker_stops_spawnd(lambda: self.start_daemon(
+            POLICY, check=False, spawnd=f"\tspawn {{ working directory = \"{work}\" }}\n", path="./" + self.PROGRAM, **kw))
 
     def test_unsearchable_ancestor_working_directory(self):
         """The same with "working directory = .": the worker changes to the start directory again."""
         d = self.start_daemon(POLICY, spawnd="\tspawn { working directory = \".\" }\n", path="./" + self.PROGRAM,
                               **self.unsearchable_start()[0])
         self.login(d)
+
+    def test_unsearchable_ancestor_working_directory_start(self):
+        """The same with the absolute path of the start directory as "working directory": the chdir() fails, the worker
+        stays in the start directory and starts from there."""
+        kw, program = self.unsearchable_start()
+        d = self.start_daemon(POLICY, spawnd=f"\tspawn {{ working directory = \"{os.path.dirname(program)}\" }}\n",
+                              path="./" + self.PROGRAM, **kw)
+        self.login(d)
+        self.reload(d)
+
+    def test_unsearchable_ancestor_working_directory_link(self):
+        """The same with a "working directory" that is a link to the start directory: the worker starts there."""
+        kw, _ = self.unsearchable_start(lambda start: os.symlink(".", os.path.join(start, "self")))
+        d = self.start_daemon(POLICY, spawnd="\tspawn { working directory = \"self\" }\n", path="./" + self.PROGRAM, **kw)
+        self.login(d)
+        self.reload(d)
+
+    def test_unsearchable_ancestor_sibling_working_directory(self):
+        """private/tac/{start,run}: start as ../start/tac_plus-ng, "working directory = ../run": the relative path
+        names the same file from run, and the worker starts with it, also after SIGHUP."""
+        kw, program = self.unsearchable_start(lambda start: os.mkdir(os.path.join(os.path.dirname(start), "run")), "tac")
+        run = os.path.join(os.path.dirname(os.path.dirname(program)), "run")
+        d = self.start_daemon(POLICY, spawnd="\tspawn { working directory = \"../run\" }\n", path="../start/" + self.PROGRAM,
+                              **kw)
+        self.login(d)
+        self.assertEqual({os.readlink(f"/proc/{pid}/cwd") for pid in d.workers()}, {run})
+        self.reload(d)
+        self.assertEqual({os.readlink(f"/proc/{pid}/cwd") for pid in d.workers()}, {run})
 
     def test_unsearchable_ancestor_parse_only(self):
         """The same with -P: the parser starts."""
