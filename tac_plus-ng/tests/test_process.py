@@ -2719,6 +2719,25 @@ class RelativeProgramPath(DaemonTestCase):
             program, _, priv = self.private_start()
             self.serve(self.caps_daemon(env, None, cwd=priv, path="../sbin/" + self.PROGRAM), program, priv)
 
+    def test_caps_unsearchable_parent(self):
+        """Start as ./tac_plus-ng in tac/priv/sbin, with "userid" and without a working directory. The worker cannot
+        search tac/priv, but the relative path names the program from the start directory: the worker starts, also
+        after SIGHUP."""
+        env = self.caps_namespace()
+        if env:
+            program, _, _ = self.private_start(inside=True)
+            start = os.path.dirname(program)
+            self.serve(self.caps_daemon(env, None, cwd=start, path="./" + self.PROGRAM), program, start)
+
+    def test_caps_unsearchable_parent_relative_config(self):
+        """The same with a relative configuration path in tac/priv/sbin."""
+        env = self.caps_namespace()
+        if env:
+            program, _, _ = self.private_start(inside=True)
+            start = os.path.dirname(program)
+            self.serve(self.caps_daemon(env, None, cwd=start, path="./" + self.PROGRAM, relative_config=True,
+                                        cfg=os.path.join(start, "tac.cfg")), program, start)
+
     def test_caps_no_working_directory_relative_config(self):
         """The same with a relative configuration path (as "cd /root; ../usr/sbin/tac_plus-ng ../etc/tac_plus-ng.cfg")."""
         env = self.caps_namespace()
