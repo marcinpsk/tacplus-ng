@@ -592,6 +592,7 @@ struct mavis_action *mavis_action_new(struct sym *sym, mem_t *);
 
 void mavis_cond_optimize(struct mavis_cond **, mem_t *);
 
+int cfg_is_file(char *);
 int cfg_open_and_read(char *, char **, int *);
 int cfg_close(char *, char *, int);
 int ipc_create(char *, int);

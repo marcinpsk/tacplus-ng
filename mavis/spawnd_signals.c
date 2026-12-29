@@ -116,7 +116,7 @@ static void catchhup(int i __attribute__((unused)))
 
     logmsg("SIGHUP: restarting");
     pid_unlink(&common_data.pidfile);
-    execve(spawnd_exec_path(common_data.progpath), common_data.argv, spawnd_keep_sockets());
+    execve(common_data.progpath, common_data.argv, spawnd_keep_sockets());
     exit(EX_OSERR);
 }
 

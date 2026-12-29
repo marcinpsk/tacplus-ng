@@ -1152,24 +1152,30 @@ static int mmap_open_and_read(char *url, char **buf, int *buflen)
     return 0;
 }
 
-int cfg_open_and_read(char *url, char **buf, int *buflen)
-{
 #define CFG_FILE 0
 #define CFG_IPC 1
 #define CFG_CURL 2
-    int cfgloc = CFG_FILE;
-
+static int cfg_location(char *url __attribute__((unused)))
+{
 #ifdef WITH_IPC
     if (!strncmp(url, "ipc://", 6))
-	cfgloc = CFG_IPC;
+	return CFG_IPC;
 #endif
 #ifdef WITH_CURL
-#ifdef WITH_IPC
-    else
-#endif
     if (strstr(url, "://"))
-	cfgloc = CFG_CURL;
+	return CFG_CURL;
 #endif
+    return CFG_FILE;
+}
+
+int cfg_is_file(char *url)
+{
+    return cfg_location(url) == CFG_FILE;
+}
+
+int cfg_open_and_read(char *url, char **buf, int *buflen)
+{
+    int cfgloc = cfg_location(url);
 
     switch (cfgloc) {
 #ifdef WITH_IPC
@@ -1194,19 +1200,7 @@ int cfg_open_and_read(char *url, char **buf, int *buflen)
 
 int cfg_close(char *url __attribute__((unused)), char *buf, int buflen)
 {
-    int cfgloc = CFG_FILE;
-
-#ifdef WITH_IPC
-    if (!strncmp(url, "ipc://", 6))
-	cfgloc = CFG_IPC;
-#endif
-#ifdef WITH_CURL
-#ifdef WITH_IPC
-    else
-#endif
-    if (strstr(url, "://"))
-	cfgloc = CFG_CURL;
-#endif
+    int cfgloc = cfg_location(url);
 
     switch (cfgloc) {
 #ifdef WITH_IPC

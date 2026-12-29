@@ -63,6 +63,7 @@ struct spawnd_data {
     char *conffile;
     char *child_id;
     char *child_config;
+    int child_config_spawn;	/* child_config from "spawn { config = ... }" */
     char *child_path;
     uid_t uid;
     gid_t gid;
@@ -133,7 +134,6 @@ struct spawnd_context {
 };
 
 void get_exec_path(char **, char *);
-const char *spawnd_exec_path(const char *);
 void spawnd_setup_signals(void);
 void spawnd_process_signals(void);
 void spawnd_exit(int);
