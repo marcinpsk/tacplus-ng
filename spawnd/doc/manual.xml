@@ -635,6 +635,7 @@ syslog severity = INFO</screen>
     scratch. Listening sockets that the new configuration still
     has are kept open across the restart, so clients are neither
     refused nor reset during a reload.</para>
+    <para>If the program path or the configuration file path of <emphasis role="bold">spawnd</emphasis> is relative, <emphasis role="bold">spawnd</emphasis> keeps the path of the directory where it started first (the start directory). This path comes from <literal>getcwd()</literal> and has no symbolic links. At SIGHUP, <emphasis role="bold">spawnd</emphasis> changes to the start directory by this path, and then starts the program again. A new directory in place of the start directory (for example, after a package update) supplies the new program and the new configuration. A directory that is mounted over the start directory also supplies them. If <emphasis role="bold">spawnd</emphasis> cannot change to the start directory, it logs an error, and the relative paths stay relative to its current directory. If <emphasis role="bold">spawnd</emphasis> cannot get the start directory at the first start, it does not change directory at SIGHUP. If <emphasis role="bold">spawnd</emphasis> cannot start the program, it logs an error and ends (exit code 71).</para>
     <para>The daemon is only checking for signals every couple of seconds, so
     actions aren't necessarily immediate.</para>
   </section>

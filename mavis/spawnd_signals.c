@@ -116,7 +116,11 @@ static void catchhup(int i __attribute__((unused)))
 
     logmsg("SIGHUP: restarting");
     pid_unlink(&common_data.pidfile);
+    // the start directory by name: a new directory in its place, or one mounted over it, holds the new program
+    if (spawnd_data.start_dir && chdir(spawnd_data.start_dir))
+	logerr("SIGHUP: can't change to the start directory %s; relative paths stay relative to the current directory", spawnd_data.start_dir);
     execve(common_data.progpath, common_data.argv, spawnd_keep_sockets());
+    logerr("SIGHUP: can't execute %s", common_data.progpath);
     exit(EX_OSERR);
 }
 

@@ -215,6 +215,7 @@ struct spawnd_context *spawnd_new_context(struct io_context *io)
 #define LISTEN_FDS "SPAWND_LISTEN_FDS"
 #define SERVER_FDS "SPAWND_SERVER_FDS"
 #define SECRET_FD "SPAWND_SECRET_FD"	// the image after a SIGHUP: the socket with the secret
+#define START_DIR "SPAWND_START_DIR"	// the image after a SIGHUP: the start directory of the first image, empty if unknown or not needed
 static int after_sighup = 0;	// LISTEN_FDS was in the environment
 
 // The secret of the DTLS cookies of tac_plus-ng. No environment holds it: /proc/<pid>/environ shows that of a new process.
@@ -356,14 +357,19 @@ char **spawnd_keep_sockets(void)
     n = 0;
     while (common_data.envp[n])
 	n++;
-    char **envp = Xcalloc(n + 4, sizeof(char *));
+    char **envp = Xcalloc(n + 5, sizeof(char *));
     n = 0;
     for (char **v = common_data.envp; *v; v++)
 	if (strncmp(*v, LISTEN_FDS "=", sizeof(LISTEN_FDS)) && strncmp(*v, SERVER_FDS "=", sizeof(SERVER_FDS))
-	    && strncmp(*v, SECRET_FD "=", sizeof(SECRET_FD)))
+	    && strncmp(*v, SECRET_FD "=", sizeof(SECRET_FD)) && strncmp(*v, START_DIR "=", sizeof(START_DIR)))
 	    envp[n++] = *v;
     envp[n++] = e;
     envp[n++] = s;
+    // also when it is unknown (empty): the next image does not take another directory
+    char *start_dir = spawnd_data.start_dir ? spawnd_data.start_dir : "";
+    size_t start_len = sizeof(START_DIR "=") + strlen(start_dir);
+    envp[n] = Xcalloc(1, start_len);
+    snprintf(envp[n++], start_len, "%s=%s", START_DIR, start_dir);
     // a socket pair, not a pipe: another process cannot open it through /proc/<pid>/fd; sp[0] stays open across execve()
     int sp[2];
     if (secret_ok && socketpair(AF_UNIX, SOCK_STREAM, 0, sp))
@@ -975,6 +981,17 @@ int spawnd_main(int argc, char **argv, char **envp, char *id)
 	common_data.confdir = "./";
     if (argv[optind + 1])
 	common_data.id = strdup(argv[optind + 1]);
+
+    // by name, for all images, and only for a relative program or configuration path: catchhup() changes to it
+    if (common_data.progpath[0] != '/' || (cfg_is_file(common_data.conffile) && common_data.conffile[0] != '/')) {
+	char buf[PATH_MAX];
+	char *start_dir = after_sighup ? getenv(START_DIR) : NULL;
+	if (!start_dir)
+	    start_dir = getcwd(buf, sizeof(buf));
+	if (start_dir && start_dir[0] == '/')
+	    spawnd_data.start_dir = Xstrdup(start_dir);
+    }
+    unsetenv(START_DIR);
 
     logmsg("startup%s (version " VERSION ")", spawnd_data.inetd ? " via inetd" : "");
 

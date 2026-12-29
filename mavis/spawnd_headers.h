@@ -68,6 +68,7 @@ struct spawnd_data {
     uid_t uid;
     gid_t gid;
     char *cwd;			/* child's working directory */
+    char *start_dir;		/* getcwd() at the first start, kept across SIGHUP; NULL if unknown or not needed */
     int inetd;
     int reuse_port;
     int abandon;
