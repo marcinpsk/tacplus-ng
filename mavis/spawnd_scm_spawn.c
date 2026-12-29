@@ -113,7 +113,8 @@ static int same_file(char *path, struct stat *st)
 }
 
 // in the worker: the worker never resolves a relative path of spawnd inside another directory
-static char *needed(char *abs_form, char *path, int program)
+// known: the file that path named before the id change, if stat() worked then
+static char *needed(char *abs_form, char *path, int program, struct stat *known)
 {
     struct stat st;
     int code;
@@ -126,6 +127,10 @@ static char *needed(char *abs_form, char *path, int program)
 	logmsg("Can't %s %s as %lu:%lu: %s%s", program ? "run" : "read", abs_form, (u_long) geteuid(), (u_long) getegid(), reason,
 	       strerror(e));
 	// spawnd ends when no worker has read the configuration yet
+	code = EX_CONFIG;
+    } else if (known && (st.st_dev != known->st_dev || st.st_ino != known->st_ino)) {
+	logmsg("Can't %s %s as %lu:%lu: the path names another file now", program ? "run" : "read", abs_form, (u_long) geteuid(),
+	       (u_long) getegid());
 	code = EX_CONFIG;
     } else
 	return abs_form;
@@ -155,14 +160,12 @@ int spawnd_spawn_child(pid_t * pidp)
     int config_rel = !common_data.parse_only && our_config && spawnd_data.child_config[0] != '/';
     char *abs_path = NULL, *abs_config = NULL;
     if (path_rel || config_rel) {
-	char *cwd = getcwd(NULL, 0);
-	if (cwd && cwd[0] != '/')
-	    Xfree(&cwd);
+	char buf[PATH_MAX];
+	char *cwd = getcwd(buf, sizeof(buf)) && buf[0] == '/' ? buf : NULL;
 	if (path_rel)
 	    abs_path = in_dir(cwd, spawnd_data.child_path);
 	if (config_rel)
 	    abs_config = in_dir(cwd, spawnd_data.child_config);
-	free(cwd);
     }
 
     argv[i++] = spawnd_data.child_path;
@@ -224,9 +227,9 @@ int spawnd_spawn_child(pid_t * pidp)
 		logerr("Can't chdir to %s", spawnd_data.cwd);
 	    // a relative path stays as given if it names the same file here, with the ids of the worker
 	    if (path_rel && !same_file(spawnd_data.child_path, path_known ? &path_st : NULL))
-		argv[0] = needed(abs_path, spawnd_data.child_path, 1);
+		argv[0] = needed(abs_path, spawnd_data.child_path, 1, path_known ? &path_st : NULL);
 	    if (config_rel && !same_file(spawnd_data.child_config, config_known ? &config_st : NULL))
-		argv[config_i] = needed(abs_config, spawnd_data.child_config, 0);
+		argv[config_i] = needed(abs_config, spawnd_data.child_config, 0, config_known ? &config_st : NULL);
 
 	    execv(argv[0], argv);
 	}
