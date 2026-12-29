@@ -1884,7 +1884,8 @@ class RelativeProgramPath(DaemonTestCase):
         d = self.start_daemon(POLICY, spawnd=f"\tspawn {{ exec = \"{script}\" }}\n", cwd=sbin, path="./" + self.PROGRAM)
         self.login(d)
 
-    @unittest.skipUnless(LINUX, "a mount namespace, and the program files of the processes from /proc")
+    @unittest.skipUnless(LINUX and shutil.which("unshare"), "a mount namespace (unshare), and the program files of the "
+                         "processes from /proc")
     def test_mount_over_start_directory(self):
         """Start as ./tac_plus-ng; a new directory is mounted over the start directory: after SIGHUP, all run the new
         program, not the one below the mount."""
@@ -1907,7 +1908,8 @@ class RelativeProgramPath(DaemonTestCase):
         self.assertEqual(program, {(st.st_dev, st.st_ino)})
 
     def unsearchable_start(self):
-        """A copy of the program in private/start, private with mode 0600: a preexec_fn that changes to start.
+        """A copy of the program in private/start, private with mode 0600: (a preexec_fn that changes to start, the
+        path of the copy).
 
         The absolute path needs search permission on private, the path relative to start does not.
         """
@@ -1927,24 +1929,33 @@ class RelativeProgramPath(DaemonTestCase):
         self.addCleanup(os.close, start)
         os.chmod(private, 0o600)
         self.addCleanup(os.chmod, private, 0o700)
-        return lambda: os.fchdir(start)
+        return lambda: os.fchdir(start), program
 
     def test_unsearchable_ancestor(self):
         """Start as ./tac_plus-ng in a directory whose parent the user cannot search: the workers start, also after
         SIGHUP."""
-        d = self.start_daemon(POLICY, path="./" + self.PROGRAM, preexec_fn=self.unsearchable_start())
+        d = self.start_daemon(POLICY, path="./" + self.PROGRAM, preexec_fn=self.unsearchable_start()[0])
+        self.login(d)
+        self.reload(d)
+
+    def test_unsearchable_ancestor_double_slash(self):
+        """argv[0] <start>//tac_plus-ng, as for root that starts spawnd with that path while the workers cannot search
+        the parent: the path relative to start is ./tac_plus-ng, not /tac_plus-ng."""
+        preexec, program = self.unsearchable_start()
+        path = os.path.dirname(program) + "//" + self.PROGRAM
+        d = self.start_daemon(POLICY, path=path, executable="./" + self.PROGRAM, preexec_fn=preexec)
         self.login(d)
         self.reload(d)
 
     def test_unsearchable_ancestor_working_directory(self):
         """The same with "working directory = .": the worker changes to the start directory again."""
         d = self.start_daemon(POLICY, spawnd="\tspawn { working directory = \".\" }\n", path="./" + self.PROGRAM,
-                              preexec_fn=self.unsearchable_start())
+                              preexec_fn=self.unsearchable_start()[0])
         self.login(d)
 
     def test_unsearchable_ancestor_parse_only(self):
         """The same with -P: the parser starts."""
-        preexec = self.unsearchable_start()
+        preexec, _ = self.unsearchable_start()
         cfg = self.scratch_file("parse.cfg", config.render(template=self.TEMPLATE, body=POLICY))
         code, out = parse_only(cfg, program_path="./" + self.PROGRAM, preexec_fn=preexec)
         self.assertEqual(code, 0, out)
