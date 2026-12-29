@@ -50,7 +50,8 @@ import unittest
 import unittest.mock
 
 from tactest import (LINUX, SOURCE, Closed, Daemon, DaemonTestCase, Packet, ProtocolError, Syslog, config, detect,
-                     needs_loopback_net, needs_syslog, needs_unix_diag, needs_wchan, radius, syslog_outside, wchan)
+                     needs_loopback_net, needs_syslog, needs_unix_diag, needs_wchan, radius, run_in_namespace,
+                     syslog_outside, wchan)
 from tactest.daemon import (EX_TEMPFAIL, STOP_TIMEOUT, TCP_LISTEN, DaemonError, alive, binary, connections, cpu_seconds,
                             free_port, free_udp_port, parse_only, prefix, proc_stat, process_title, sanitizer_env,
                             sanitizers, signal_masks, sigstop, spawnd_queue, spawnd_socket, tcp_fds, tcp_table, unix_socket)
@@ -1771,6 +1772,10 @@ class WorkingDirectory(DaemonTestCase):
         self.assertEqual(os.readlink(f"/proc/{worker}/cwd"), os.path.realpath(work))
 
 
+# set in the namespace of RelativeProgramPath.test_mount_over_start_directory()
+MOUNT_NAMESPACE = "TACTEST_MOUNT_NAMESPACE"
+
+
 class RelativeProgramPath(DaemonTestCase):
     """spawnd started with a relative program path: the workers and the image after SIGHUP run that program."""
 
@@ -1866,6 +1871,39 @@ class RelativeProgramPath(DaemonTestCase):
         d = self.start_daemon(POLICY, cwd=sbin, path=sbin + "//" + self.PROGRAM)
         self.login(d)
         self.reload(d)
+
+    def test_exec_script(self):
+        """"exec" names a script in the start directory that runs the program next to its $0: $0 keeps a slash."""
+        top, _ = self.scratch()
+        sbin = os.path.dirname(self.copy_program(top, "sbin"))
+        script = os.path.join(sbin, "script")
+        with open(script, "w") as f:
+            f.write('#!/bin/sh\nexec "${0%/*}/' + self.PROGRAM + '" "$@"\n')
+        os.chmod(script, 0o755)
+        d = self.start_daemon(POLICY, spawnd=f"\tspawn {{ exec = \"{script}\" }}\n", cwd=sbin, path="./" + self.PROGRAM)
+        self.login(d)
+
+    @unittest.skipUnless(LINUX, "a mount namespace, and the program files of the processes from /proc")
+    def test_mount_over_start_directory(self):
+        """Start as ./tac_plus-ng; a new directory is mounted over the start directory: after SIGHUP, all run the new
+        program, not the one below the mount."""
+        if not os.environ.get(MOUNT_NAMESPACE):
+            run_in_namespace(self, self.id(), {MOUNT_NAMESPACE: "1"}, None)
+            return
+        top, _ = self.scratch()
+        old = self.copy_program(top, "sbin")
+        new = self.copy_program(top, "new")
+        d = self.start_daemon(POLICY, cwd=os.path.dirname(old), path="./" + self.PROGRAM)
+        self.login(d)
+        libc = ctypes.CDLL(None, use_errno=True)
+        sbin, MS_BIND, MNT_DETACH = os.path.dirname(old).encode(), 4096, 2
+        if libc.mount(os.path.dirname(new).encode(), sbin, None, MS_BIND, None):
+            raise OSError(ctypes.get_errno(), "mount")
+        self.addCleanup(libc.umount2, sbin, MNT_DETACH)
+        self.reload(d)
+        program = {(st.st_dev, st.st_ino) for st in map(os.stat, [f"/proc/{pid}/exe" for pid in [d.pid, *d.workers()]])}
+        st = os.stat(new)
+        self.assertEqual(program, {(st.st_dev, st.st_ino)})
 
     def unsearchable_start(self):
         """A copy of the program in private/start, private with mode 0600: a preexec_fn that changes to start.
