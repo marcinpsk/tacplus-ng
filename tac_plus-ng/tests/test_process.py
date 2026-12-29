@@ -3094,7 +3094,7 @@ class RelativeProgramPath(DaemonTestCase):
             POLICY, check=False, spawnd=f"\tspawn {{ working directory = \"{work}\" }}\n", path="./" + self.PROGRAM, **kw))
 
     def test_unsearchable_ancestor_working_directory(self):
-        """The same with "working directory = .": the worker changes to the start directory again."""
+        """As test_unsearchable_ancestor, with "working directory = .": the worker changes to the start directory again."""
         d = self.start_daemon(POLICY, spawnd="\tspawn { working directory = \".\" }\n", path="./" + self.PROGRAM,
                               **self.unsearchable_start()[0])
         self.login(d)
@@ -3128,7 +3128,7 @@ class RelativeProgramPath(DaemonTestCase):
         self.assertEqual({os.readlink(f"/proc/{pid}/cwd") for pid in d.workers()}, {run})
 
     def test_unsearchable_ancestor_parse_only(self):
-        """The same with -P: the parser starts."""
+        """As test_unsearchable_ancestor, with -P: the parser starts."""
         kw, _ = self.unsearchable_start()
         cfg = self.scratch_file("parse.cfg", config.render(template=self.TEMPLATE, body=POLICY))
         code, out = parse_only(cfg, program_path="./" + self.PROGRAM, **kw)
