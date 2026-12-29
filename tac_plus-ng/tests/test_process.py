@@ -52,8 +52,8 @@ import unittest
 import unittest.mock
 
 from tactest import (LINUX, SOURCE, SYSLOG, Closed, Connection, Daemon, DaemonTestCase, Packet, ProtocolError, Syslog,
-                     config, detect, needs_loopback_net, needs_epoll, needs_syslog, needs_unix_diag, needs_wchan,
-                     radius, run_in_namespace, stop_in_epoll_wait, syslog_outside, syslog_socket, wchan)
+                     config, detect, features, needs_loopback_net, needs_epoll, needs_syslog, needs_unix_diag,
+                     needs_wchan, radius, run_in_namespace, stop_in_epoll_wait, syslog_outside, syslog_socket, wchan)
 from tactest.daemon import (EX_TEMPFAIL, STOP_TIMEOUT, TCP_LISTEN, DaemonError, alive, binary, connections, cpu_seconds,
                             free_port, free_udp_port, parse_only, prefix, proc_stat, process_title, sanitizer_env,
                             sanitizers, signal_masks, sigstop, spawnd_queue, spawnd_socket, tcp_fds, tcp_table,
@@ -2188,6 +2188,14 @@ class RelativeProgramPath(DaemonTestCase):
         with self.connect(daemon=d) as c:
             self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS", d.stderr_tail())
 
+    def logs_in(self, d):
+        """A login works now (False if no worker takes the connection)."""
+        try:
+            with d.connect(timeout=3.0) as c:
+                return c.pap("alice", "alicepw").status_name == "PASS"
+        except (OSError, Closed, ProtocolError):
+            return False
+
     def reload(self, d):
         """SIGHUP, and a login to the new image: its worker serves. Returns when the workers of the old image are gone."""
         old = d.workers()
@@ -2236,7 +2244,8 @@ class RelativeProgramPath(DaemonTestCase):
         self.assertEqual(self.exe(d), (programs["v2"], {programs["v2"]}))
 
     def test_double_slash(self):
-        """Start as <sbin>//tac_plus-ng in sbin: the path relative to sbin is tac_plus-ng, not /tac_plus-ng."""
+        """Start as <sbin>//tac_plus-ng, an absolute path with a double slash: the workers and the image after SIGHUP
+        use it as given."""
         sbin = os.path.dirname(binary(self.PROGRAM))
         d = self.start_daemon(POLICY, cwd=sbin, path=sbin + "//" + self.PROGRAM)
         self.login(d)
@@ -2254,16 +2263,14 @@ class RelativeProgramPath(DaemonTestCase):
         d = self.start_daemon(POLICY, spawnd=f"\tspawn {{ exec = \"{script}\" }}\n", cwd=sbin, path="./" + self.PROGRAM)
         self.login(d)
 
-    @unittest.skipUnless(LINUX and shutil.which("unshare"), "a mount namespace (unshare), and the program files of the "
-                         "processes from /proc")
     def test_relative_config(self):
-        """Start with a relative configuration path and a "working directory": the workers read the file that spawnd read."""
-        _, work = self.scratch()
-        work = os.path.join(work, "deep")     # the relative path does not reach the file from there
-        os.mkdir(work)
-        sbin = os.path.dirname(binary(self.PROGRAM))
-        d = self.start_daemon(POLICY, spawnd=f"\tspawn {{ working directory = \"{work}\" }}\n", cwd=sbin,
-                              relative_config=True)
+        """Start in etc with the relative configuration path service.cfg and a "working directory" that has no such
+        file: the workers read the file that spawnd read."""
+        top, work = self.scratch()
+        start = os.path.join(top, "etc")
+        os.mkdir(start)
+        d = self.start_daemon(POLICY, spawnd=f"\tspawn {{ working directory = \"{work}\" }}\n", cwd=start,
+                              relative_config=True, cfg=os.path.join(start, "service.cfg"))
         self.login(d)
         self.reload(d)
 
@@ -2399,7 +2406,7 @@ class RelativeProgramPath(DaemonTestCase):
         self.assertFalse(os.path.exists(marker), p)
         self.assertEqual(p.returncode, os.EX_OSERR, p)
         line = b"FATAL: spawnd can't get its current directory: no absolute path for ../" + self.PROGRAM.encode()
-        wait_for(self, lambda: any(line in m for m in log.messages), "no log line %r: %r" % (line, log.messages))
+        wait_for(self, lambda: any(line in m for m in log.messages), lambda: "no log line %r: %r" % (line, log.messages))
 
     def test_relative_working_directory(self):
         """A relative "working directory", a relative program and configuration path: the workers start in that
@@ -2424,8 +2431,6 @@ class RelativeProgramPath(DaemonTestCase):
         self.login(d)
         self.reload(d)
 
-    @unittest.skipUnless(LINUX and shutil.which("unshare"), "a mount namespace (unshare), and the program files of the "
-                         "processes from /proc")
     def test_working_directory_script(self):
         """argv[0] ./tac_plus-ng is a script that runs real/tac_plus-ng next to its $0, with a "working directory":
         the workers start, also after SIGHUP."""
@@ -2527,6 +2532,7 @@ class RelativeProgramPath(DaemonTestCase):
         d.reload()
         self.login(d)
 
+    @unittest.skipUnless(LINUX, "a lookup of .. in a removed current directory (Linux)")
     def test_version_unknown_current_directory_relative_config(self):
         """-v with a relative configuration path that sets a "working directory", the current directory of spawnd
         removed: the worker gives the version (it does not read the configuration)."""
@@ -2592,6 +2598,8 @@ class RelativeProgramPath(DaemonTestCase):
             self.skipTest("Linux and a C compiler")
         if "undefined" in sanitizers(self.PROGRAM):
             self.skipTest("the symbolizer cannot read the program there: the UBSan suppressions by function name fail")
+        if os.getuid() == 0:
+            self.skipTest('uid 0 (also in a user namespace that maps root): "userid = 0" means "not set"')
         if not os.environ.get(CAPS_NAMESPACE):
             unshare = ["unshare", "--user", "--map-current-user", "--keep-caps"] + (["--mount"] if mount or syslog else [])
             env, fds = {CAPS_NAMESPACE: "1"}, ()
@@ -2654,7 +2662,7 @@ class RelativeProgramPath(DaemonTestCase):
         else:   # start_daemon() can see spawnd accept connections before the worker exits
             self.assertEqual(d.proc.wait(timeout=10), os.EX_CONFIG, d.stderr_tail())
         if log:
-            wait_for(self, lambda: any(re.search(line, m) for m in log.messages), "no log line %r: %r" % (line, log.messages))
+            wait_for(self, lambda: any(re.search(line, m) for m in log.messages), lambda: "no log line %r: %r" % (line, log.messages))
 
     def unreachable_line(self, use, path):
         return b"Can't %s %s as %d:[0-9]+: a directory on its path is not searchable: Permission denied" % (
@@ -2684,7 +2692,7 @@ class RelativeProgramPath(DaemonTestCase):
             self.serve(self.caps_daemon(env, run, cwd=priv, relative_config=True), binary(self.PROGRAM), run)
 
     def test_caps_working_directory_root(self):
-        """Requirement 8a with "working directory = /": as ../usr/sbin/tac_plus-ng from /root, with enough ".." to
+        """".." in the path with "working directory = /": as ../usr/sbin/tac_plus-ng from /root, with enough ".." to
         reach / from tac/priv."""
         env = self.caps_namespace()
         if env:
@@ -2693,7 +2701,7 @@ class RelativeProgramPath(DaemonTestCase):
             self.serve(self.caps_daemon(env, "/", cwd=priv, path=path), program, "/")
 
     def test_caps_other_working_directory(self):
-        """Requirement 8a with a working directory from which the relative path names no file: the worker gets the
+        """".." in the path with a working directory from which the relative path names no file: the worker gets the
         absolute path without tac/priv, which it cannot search."""
         env = self.caps_namespace()
         if env:
@@ -2703,7 +2711,7 @@ class RelativeProgramPath(DaemonTestCase):
             self.serve(self.caps_daemon(env, deep, cwd=priv, path="../sbin/" + self.PROGRAM), program, deep)
 
     def test_caps_no_working_directory(self):
-        """Requirement 8a without a working directory: start in tac/priv as ../sbin/tac_plus-ng (as
+        """".." in the path without a working directory: start in tac/priv as ../sbin/tac_plus-ng (as
         ../usr/sbin/tac_plus-ng from /root). The worker stays in tac/priv, which it cannot search: it gets the absolute
         path without tac/priv."""
         env = self.caps_namespace()
@@ -2741,7 +2749,7 @@ class RelativeProgramPath(DaemonTestCase):
             self.assertIn(b"version", p.stderr + p.stdout, p)
 
     def test_caps_folded_path(self):
-        """Requirement 8a with "." and ".." in other forms: ./..//live/./tac_plus-ng from tac/priv, live a link to sbin,
+        """"." and ".." in other forms: ./..//live/./tac_plus-ng from tac/priv, live a link to sbin,
         and a working directory from which the path names no file."""
         env = self.caps_namespace()
         if env:
@@ -2753,7 +2761,7 @@ class RelativeProgramPath(DaemonTestCase):
 
     @needs_syslog
     def test_caps_unreachable_program(self):
-        """Requirement 8b with a working directory: start as ./tac_plus-ng in tac/priv/sbin. From tac/run the relative
+        """A program that the worker cannot reach, with a working directory: start as ./tac_plus-ng in tac/priv/sbin. From tac/run the relative
         path names no file, and the absolute path needs search permission on tac/priv: the worker logs that and exits,
         and spawnd ends, as at a failed id change."""
         env = self.caps_namespace(syslog=True)
@@ -2803,19 +2811,85 @@ class RelativeProgramPath(DaemonTestCase):
         def failures():
             return sum(1 for m in log.messages if re.search(line, m))
 
-        def login():
-            try:
-                with d.connect(timeout=3.0) as c:
-                    return c.pap("alice", "alicepw").status_name == "PASS"
-            except (OSError, Closed, ProtocolError):
-                return False
-        self.assertFalse(login())
-        wait_for(self, lambda: failures() == 1, "no log line %r: %r" % (line, log.messages))
+        self.assertFalse(self.logs_in(d))
+        wait_for(self, lambda: failures() == 1, lambda: "no log line %r: %r" % (line, log.messages))
         select.select([], [], [], 2.0)
         self.assertEqual(failures(), 1, log.messages)
         self.assertIsNone(d.proc.poll(), d.stderr_tail())
         os.link(program, link)
-        wait_for(self, login, "no login after the link came back")
+        wait_for(self, lambda: self.logs_in(d), "no login after the link came back")
+
+    @needs_syslog
+    @unittest.skipUnless(LINUX, "a bind mount in a user and mount namespace")
+    def test_mount_over_start_directory_later_worker(self):
+        """Start as ./tac_plus-ng with a "working directory"; then a directory with another file of that name is mounted
+        over the start directory. A new worker does not run that file: the absolute path names another file than the
+        one of spawnd. The worker logs that and exits, and spawnd keeps serving."""
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        top, work = self.scratch()
+        program = self.copy_program(top, "sbin")
+        other = os.path.join(top, "other")
+        os.mkdir(other)
+        marker = os.path.join(top, "ran")
+        with open(os.path.join(other, self.PROGRAM), "w") as f:
+            f.write(f'#!/bin/sh\ntouch "{marker}"\nexit 1\n')
+        os.chmod(os.path.join(other, self.PROGRAM), 0o755)
+        d = self.start_daemon(POLICY, check=False, spawnd=f"\tspawn {{ working directory = \"{work}\" }}\n",
+                              cwd=os.path.dirname(program), path="./" + self.PROGRAM)
+        self.login(d)
+        # SCM_DONE comes after SCM_MAX: a worker read the configuration
+        wait_for(self, lambda: connections(d.pid) == 0, "spawnd did not read SCM_DONE")
+        bind_mount(self, other, os.path.dirname(program))
+        old = d.workers()
+        for pid in old:
+            os.kill(pid, signal.SIGKILL)
+        wait_for(self, lambda: not set(d.workers()) & set(old), "the old worker is left")
+        line = b"Can't run %s as %d:%d: the path names another file now" % (re.escape(program.encode()), os.geteuid(),
+                                                                              os.getegid())
+        self.assertFalse(self.logs_in(d))
+        wait_for(self, lambda: any(re.search(line, m) for m in log.messages), lambda: "no log line %r: %r" % (line, log.messages))
+        self.assertIsNone(d.proc.poll(), d.stderr_tail())
+        self.assertFalse(os.path.exists(marker))
+
+    @needs_syslog
+    def test_exec_without_slash_removed_later_worker(self):
+        """"exec = wrapper" (no slash) with a "working directory"; the script is removed: a new worker logs that the file
+        is not there, and the hint to use an absolute path. spawnd keeps serving."""
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        top, work = self.scratch()
+        wrapper = os.path.join(top, "wrapper")
+        with open(wrapper, "w") as f:
+            f.write('#!/bin/sh\nexec "%s" "$@"\n' % binary(self.PROGRAM))
+        os.chmod(wrapper, 0o755)
+        d = self.start_daemon(POLICY, check=False, spawnd=f"\tspawn {{ exec = wrapper working directory = \"{work}\" }}\n",
+                              cwd=top)
+        self.login(d)
+        wait_for(self, lambda: connections(d.pid) == 0, "spawnd did not read SCM_DONE")
+        os.rename(wrapper, wrapper + ".away")
+        old = d.workers()
+        for pid in old:
+            os.kill(pid, signal.SIGKILL)
+        wait_for(self, lambda: not set(d.workers()) & set(old), "the old worker is left")
+        self.assertFalse(self.logs_in(d))
+        for line in (b"Can't run %s as %d:%d: the file is not there: No such file or directory" % (
+                         re.escape(wrapper.encode()), os.geteuid(), os.getegid()),
+                     b"Try calling wrapper with its absolute path"):
+            wait_for(self, lambda: any(re.search(line, m) for m in log.messages),
+                     lambda: "no log line %r: %r" % (line, log.messages))
+        self.assertIsNone(d.proc.poll(), d.stderr_tail())
+
+    def test_configuration_url(self):
+        """The configuration as a file:// URL, with a "working directory": the URL is not a relative path, the workers
+        get it as given."""
+        if "curl" not in features(self.PROGRAM):
+            self.skipTest("a build without curl")
+        _, work = self.scratch()
+        d = self.start_daemon(POLICY, spawnd=f"\tspawn {{ working directory = \"{work}\" }}\n", config_url=True)
+        self.login(d)
 
     @needs_syslog
     def test_caps_unreachable_program_other_file(self):
@@ -2852,7 +2926,7 @@ class RelativeProgramPath(DaemonTestCase):
         os.kill(d.pid, signal.SIGHUP)
         self.assertEqual(d.proc.wait(timeout=30), os.EX_CONFIG, d.stderr_tail())
         line = self.unreachable_line(b"run", program)
-        wait_for(self, lambda: any(re.search(line, m) for m in log.messages), "no log line %r: %r" % (line, log.messages))
+        wait_for(self, lambda: any(re.search(line, m) for m in log.messages), lambda: "no log line %r: %r" % (line, log.messages))
 
     def test_caps_unreachable_version(self):
         """-v as ./tac_plus-ng from tac/priv/sbin, with "userid" and a working directory from which the path names no
@@ -2908,17 +2982,11 @@ class RelativeProgramPath(DaemonTestCase):
         line = b"Can't run %s as %d:%d: the file is not there: No such file or directory" % (
             re.escape(program.encode()), os.geteuid(), os.getegid())
 
-        def login():
-            try:
-                with d.connect(timeout=3.0) as c:
-                    return c.pap("alice", "alicepw").status_name == "PASS"
-            except (OSError, Closed, ProtocolError):
-                return False
-        self.assertFalse(login())
-        wait_for(self, lambda: any(re.search(line, m) for m in log.messages), "no log line %r: %r" % (line, log.messages))
+        self.assertFalse(self.logs_in(d))
+        wait_for(self, lambda: any(re.search(line, m) for m in log.messages), lambda: "no log line %r: %r" % (line, log.messages))
         self.assertIsNone(d.proc.poll(), d.stderr_tail())
         os.rename(program + ".away", program)
-        wait_for(self, login, "no login after the program came back")
+        wait_for(self, lambda: self.logs_in(d), "no login after the program came back")
 
     def stalled_start(self):
         """In a mount namespace: top/start is a FUSE file system that holds each request while stall(True) is in
@@ -2975,13 +3043,7 @@ class RelativeProgramPath(DaemonTestCase):
             os.kill(pid, signal.SIGTERM)
         wait_for(self, lambda: not set(d.workers()) & set(before), "the old worker is left")
 
-        def login():
-            try:
-                with d.connect(timeout=3.0) as c:
-                    return c.pap("alice", "alicepw").status_name == "PASS"
-            except (OSError, Closed, ProtocolError):
-                return False
-        wait_for(self, login, "no login: the new worker did not start", timeout=20)
+        wait_for(self, lambda: self.logs_in(d), "no login: the new worker did not start", timeout=20)
 
     def unsearchable_start(self, setup=None, inner=""):
         """A copy of the program in private/<inner>/start, private with mode 0600: (the keyword arguments for the
