@@ -2323,10 +2323,10 @@ class RelativeProgramPath(DaemonTestCase):
         self.login(d)
         self.assertEqual(self.exe(d), (new, {new}))
 
-    @unittest.skipUnless(LINUX, "reads the program files and environments of the processes from /proc")
+    @unittest.skipUnless(LINUX, "reads the program files of the processes from /proc")
     def test_start_directory_variable_at_the_first_start(self):
-        """SPAWND_START_DIR at the first start names another directory with a program of the same name: SIGHUP does
-        not go there, and no worker gets the variable."""
+        """SPAWND_START_DIR at the first start names another directory with a program of the same name: two SIGHUPs do
+        not go there, and no worker gets the variable ("exec" is a script that writes its environment to a file)."""
         top, _ = self.scratch()
         old = self.copy_program(top, "sbin")
         other = os.path.join(top, "other")
@@ -2335,20 +2335,68 @@ class RelativeProgramPath(DaemonTestCase):
         with open(os.path.join(other, self.PROGRAM), "w") as f:
             f.write(f'#!/bin/sh\ntouch "{marker}"\nexit 1\n')
         os.chmod(os.path.join(other, self.PROGRAM), 0o755)
-        d = self.start_daemon(POLICY, check=False, cwd=os.path.dirname(old), path="./" + self.PROGRAM,
-                              env={"SPAWND_START_DIR": other})
-
-        def no_variable():
-            for pid in d.workers():
-                with open(f"/proc/{pid}/environ", "rb") as f:
-                    self.assertNotIn(b"SPAWND_START_DIR", f.read())
+        envs = os.path.join(top, "envs")
+        os.mkdir(envs)
+        script = os.path.join(top, "script")
+        with open(script, "w") as f:
+            f.write(f'#!/bin/sh\nenv > "{envs}/$$"\nexec "{old}" "$@"\n')
+        os.chmod(script, 0o755)
+        d = self.start_daemon(POLICY, check=False, spawnd=f"\tspawn {{ exec = \"{script}\" }}\n", cwd=os.path.dirname(old),
+                              path="./" + self.PROGRAM, env={"SPAWND_START_DIR": other})
         self.login(d)
-        no_variable()
-        d.reload()
-        self.login(d)
-        no_variable()
+        for _ in range(2):
+            d.reload()
+            self.login(d)
         self.assertFalse(os.path.exists(marker))
         self.assertEqual(self.exe(d), (old, {old}))
+        dumps = []
+        for name in os.listdir(envs):
+            with open(os.path.join(envs, name)) as f:
+                dumps.append(f.read())
+        self.assertGreaterEqual(len(dumps), 3, "a worker of each image")
+        self.assertEqual([("PATH=" in dump, "SPAWND_START_DIR" in dump) for dump in dumps], [(True, False)] * len(dumps))
+
+    @unittest.skipUnless(LINUX, "reads the program files of the processes from /proc")
+    def test_empty_start_directory_variable(self):
+        """An image after SIGHUP with an empty SPAWND_START_DIR (the start directory is not known), started as
+        ./tac_plus-ng: it stays unknown, also in the image after the next SIGHUP. A new start directory, SIGHUP: all
+        stay on the old program, as without a known start directory."""
+        top, _ = self.scratch()
+        old = self.copy_program(top, "sbin")
+        d = self.start_daemon(POLICY, check=False, cwd=os.path.dirname(old), path="./" + self.PROGRAM,
+                              env={"SPAWND_LISTEN_FDS": "", "SPAWND_START_DIR": ""})
+        self.login(d)
+        d.reload()
+        self.login(d)
+        os.rename(os.path.join(top, "sbin"), os.path.join(top, "sbin.old"))
+        self.copy_program(top, "sbin")
+        old = os.path.join(top, "sbin.old", self.PROGRAM)
+        d.reload()
+        self.login(d)
+        self.assertEqual(self.exe(d), (old, {old}))
+
+    def test_start_directory_covered_at_the_first_start(self):
+        """spawnd starts as ./tac_plus-ng in a directory that an empty directory already covers (a mount), so the path
+        that getcwd() gives names the empty directory. spawnd does not take that path as its start directory: SIGHUP
+        starts the program from the current directory."""
+        if not os.environ.get(MOUNT_NAMESPACE):
+            run_in_namespace(self, self.id(), {MOUNT_NAMESPACE: "1"}, None)
+            return
+        top, _ = self.scratch()
+        old = self.copy_program(top, "sbin")
+        cover = os.path.join(top, "cover")
+        os.mkdir(cover)
+        fd = os.open(os.path.dirname(old), os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        program = os.stat(old)
+        bind_mount(self, cover, os.path.dirname(old))
+        d = self.start_daemon(POLICY, check=False, path="./" + self.PROGRAM, preexec_fn=lambda: os.fchdir(fd))
+        self.login(d)
+        self.assertEqual(os.readlink(f"/proc/{d.pid}/cwd"), os.path.dirname(old))
+        d.reload()
+        self.login(d)
+        st = os.stat(f"/proc/{d.pid}/exe")
+        self.assertEqual((st.st_dev, st.st_ino), (program.st_dev, program.st_ino))
 
     def test_relative_pid_file_start_directory_replaced(self):
         """A relative program path and a relative pid file; a new start directory, SIGHUP: the pid file is in the new
