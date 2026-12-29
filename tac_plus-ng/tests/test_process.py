@@ -1911,6 +1911,18 @@ class RelativeProgramPath(DaemonTestCase):
         self.login(d)
         self.reload(d)
 
+    def test_relative_config_include_confdir(self):
+        """As test_relative_config, with the policy in part.cfg next to service.cfg, included as "$CONFDIR/part.cfg":
+        the worker gets the absolute configuration path, so $CONFDIR names etc, not the working directory."""
+        top, work = self.scratch()
+        start = os.path.join(top, "etc")
+        os.mkdir(start)
+        with open(os.path.join(start, "part.cfg"), "w") as f:
+            f.write(POLICY)
+        d = self.start_daemon('include = "$$CONFDIR/part.cfg"\n', spawnd=f"\tspawn {{ working directory = \"{work}\" }}\n",
+                              cwd=start, relative_config=True, cfg=os.path.join(start, "service.cfg"))
+        self.login(d)
+
     def test_exec_relative(self):
         """"exec" names a path relative to the start directory, with a "working directory": the workers run it."""
         top, work = self.scratch()
@@ -2302,8 +2314,9 @@ class RelativeProgramPath(DaemonTestCase):
             wait_for(self, lambda: any(re.search(line, m) for m in log.messages), lambda: "no log line %r: %r" % (line, log.messages))
 
     def unreachable_line(self, use, path):
-        return b"Can't %s %s as %d:[0-9]+: a directory on its path is not searchable: Permission denied" % (
-            use, re.escape(path.encode()), os.getuid())
+        # "userid" without "groupid": the worker keeps the group of spawnd
+        return b"Can't %s %s as %d:%d: a directory on its path is not searchable: Permission denied" % (
+            use, re.escape(path.encode()), os.getuid(), os.getegid())
 
     def test_caps_sibling(self):
         """spawnd can search its start directory tac/priv, the worker cannot. Start as ../sbin/tac_plus-ng,
@@ -2376,7 +2389,7 @@ class RelativeProgramPath(DaemonTestCase):
                                         cfg=os.path.join(start, "tac.cfg")), program, start)
 
     def test_caps_no_working_directory_relative_config(self):
-        """The same with a relative configuration path (as "cd /root; ../usr/sbin/tac_plus-ng ../etc/tac_plus-ng.cfg")."""
+        """As test_caps_no_working_directory, with a relative configuration path (as "cd /root; ../usr/sbin/tac_plus-ng ../etc/tac_plus-ng.cfg")."""
         env = self.caps_namespace()
         if env:
             program, _, priv = self.private_start()
@@ -2659,9 +2672,9 @@ class RelativeProgramPath(DaemonTestCase):
 
     @needs_syslog
     def test_program_renamed_away_later_worker(self):
-        """Start as ./tac_plus-ng, without capabilities and without a working directory. The program is renamed away:
+        """Start as ./tac_plus-ng, without "userid" and without a working directory. The program is renamed away:
         a new worker logs that the file is not there and exits; spawnd keeps serving. After the program comes back, a
-        login works. Without "userid", and under the sanitizers too."""
+        login works. This test also runs under the sanitizers."""
         if syslog_outside(self):
             return
         log = Syslog(self)
