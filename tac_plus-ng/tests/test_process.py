@@ -1860,6 +1860,26 @@ class RelativeProgramPath(DaemonTestCase):
         self.reload(d)
         self.assertEqual(self.exe(d), (new, {new}))
 
+    @unittest.skipUnless(LINUX, "getcwd() gives the path without search permission on the ancestors (Linux)")
+    def test_unsearchable_ancestor(self):
+        """Start as ./tac_plus-ng in a directory whose parent the user cannot search: the workers start, also after
+        SIGHUP. The absolute path needs that search, the path relative to the start directory does not."""
+        with open("/proc/self/status") as f:
+            caps = int(next(line for line in f if line.startswith("CapEff:")).split()[1], 16)
+        if caps & (1 << 1 | 1 << 2):
+            self.skipTest("CAP_DAC_OVERRIDE or CAP_DAC_READ_SEARCH: the search permission does not apply")
+        top, _ = self.scratch()
+        private = os.path.join(top, "private")
+        os.mkdir(private)
+        program = self.copy_program(private, "start")
+        start = os.open(os.path.dirname(program), os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, start)
+        os.chmod(private, 0o600)
+        self.addCleanup(os.chmod, private, 0o700)
+        d = self.start_daemon(POLICY, path="./" + self.PROGRAM, preexec_fn=lambda: os.fchdir(start))
+        self.login(d)
+        self.reload(d)
+
 
 class DoneMessagesWaitForSpawnd:
     """A worker tells spawnd with SCM_DONE that a user is gone, and with SCM_DYING that it retires.

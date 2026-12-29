@@ -133,6 +133,7 @@ struct spawnd_context {
 };
 
 void get_exec_path(char **, char *);
+const char *spawnd_exec_path(const char *);
 void spawnd_setup_signals(void);
 void spawnd_process_signals(void);
 void spawnd_exit(int);
