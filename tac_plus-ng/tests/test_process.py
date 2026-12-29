@@ -1873,12 +1873,13 @@ class RelativeProgramPath(DaemonTestCase):
         self.reload(d)
 
     def test_exec_script(self):
-        """"exec" names a script in the start directory that runs the program next to its $0: $0 keeps a slash."""
+        """"exec" names a script in the start directory that changes to / and runs the program next to its $0: $0 is
+        the absolute path."""
         top, _ = self.scratch()
         sbin = os.path.dirname(self.copy_program(top, "sbin"))
         script = os.path.join(sbin, "script")
         with open(script, "w") as f:
-            f.write('#!/bin/sh\nexec "${0%/*}/' + self.PROGRAM + '" "$@"\n')
+            f.write('#!/bin/sh\ncd / && exec "${0%/*}/' + self.PROGRAM + '" "$@"\n')
         os.chmod(script, 0o755)
         d = self.start_daemon(POLICY, spawnd=f"\tspawn {{ exec = \"{script}\" }}\n", cwd=sbin, path="./" + self.PROGRAM)
         self.login(d)
