@@ -601,13 +601,13 @@ class DaemonTestCase(unittest.TestCase):
         self.baseline = detect.Baseline(self.daemon, since=type(self)._last)
         type(self)._last = self.baseline
 
-    def start_daemon(self, body="", check=True, sockets=True, cwd=None, path=None, **kw):
+    def start_daemon(self, body="", check=True, sockets=True, cwd=None, path=None, executable=None, **kw):
         """Start a daemon for this test only; stopped and checked when the test ends.
 
         check=False skips the crash detectors (a test that breaks the
         daemon on purpose); leftover processes still fail the test.
         sockets=False skips only the TCP socket count (workers that are not dumpable).
-        cwd and path go to Daemon.start(), the other keyword arguments to Daemon.
+        cwd, path and executable go to Daemon.start(), the other keyword arguments to Daemon.
         """
         kw.setdefault("name", self.id().split(".")[-1])
         kw.setdefault("program", self.PROGRAM)
@@ -617,7 +617,7 @@ class DaemonTestCase(unittest.TestCase):
         self._scratch.append(d)
         self.addCleanup(self._finish_daemon, d, check)
         start = detect.Position(d)
-        d.start(cwd=cwd, path=path)
+        d.start(cwd=cwd, path=path, executable=executable)
         if check:
             d.baseline = detect.Baseline(d, since=start, sockets=sockets)
         return d

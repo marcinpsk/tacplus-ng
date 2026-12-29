@@ -162,14 +162,12 @@ const char *spawnd_exec_path(const char *path)
     size_t len = strlen(cwd);
     if (strncmp(path, cwd, len) || path[len] != '/')
 	return path;
-    while (path[len] == '/')
-	len++;
     size_t n = strlen(path + len);
-    if (!n || n + 3 > sizeof(rel))
+    if (n + 2 > sizeof(rel))
 	return path;
-    // "./": a script gets this path as $0
-    memcpy(rel, "./", 2);
-    memcpy(rel + 2, path + len, n + 1);
+    // ".": "./x", not "x" for $0 of a script, and not "/x" for "<cwd>//x"
+    rel[0] = '.';
+    memcpy(rel + 1, path + len, n + 1);
     return rel;
 }
 

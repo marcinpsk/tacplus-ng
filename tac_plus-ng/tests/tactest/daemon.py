@@ -1302,7 +1302,7 @@ class Daemon:
     def pid(self):
         return self.proc.pid
 
-    def start(self, may_exit=False, cwd=None, path=None):
+    def start(self, may_exit=False, cwd=None, path=None, executable=None):
         """Start the master and wait until it accepts connections.
 
         An exit before that is a failure, unless may_exit: then start()
@@ -1310,6 +1310,7 @@ class Daemon:
 
         cwd: the start directory of spawnd. path: the program path, also argv[0];
         a relative path is relative to cwd, as in "cd cwd; path ...". The default is binary(program).
+        executable: the file to run, when argv[0] is not that path.
         """
         self.port = free_port(self.address)
         if self.udp:
@@ -1331,7 +1332,7 @@ class Daemon:
             env["SPAWND_LISTEN_FDS"] = str(self.inherit.fileno())
         self.stopped = False
         self.proc = subprocess.Popen(argv + ["-f", self.cfg], stderr=stderr, stdout=stderr,
-                                     stdin=self.stdin, pass_fds=fds, env=env, cwd=cwd,
+                                     stdin=self.stdin, pass_fds=fds, env=env, cwd=cwd, executable=executable,
                                      preexec_fn=self.preexec_fn)
         stderr.close()
         self.exit_code = self._wait_ready()
