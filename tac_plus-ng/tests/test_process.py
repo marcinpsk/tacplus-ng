@@ -1840,7 +1840,8 @@ class RelativeProgramPath(DaemonTestCase):
         self.login(d)
         wait_for(self, lambda: not any(alive(pid, start) for pid, start in old.items()), "a worker of the old image is left")
         for pid in old:
-            d.baseline.forget(pid)
+            if d.baseline:
+                d.baseline.forget(pid)
 
     def test_working_directory(self):
         """Start as ./tac_plus-ng in sbin, with a "working directory": the workers start, also after SIGHUP."""
@@ -2319,8 +2320,7 @@ class RelativeProgramPath(DaemonTestCase):
         self.login(d)
         os.rename(os.path.join(top, "sbin"), os.path.join(top, "sbin.old"))
         new = self.copy_program(top, "sbin")
-        d.reload()
-        self.login(d)
+        self.reload(d)
         self.assertEqual(self.exe(d), (new, {new}))
 
     @unittest.skipUnless(LINUX, "reads the program files of the processes from /proc")
@@ -2345,8 +2345,7 @@ class RelativeProgramPath(DaemonTestCase):
                               path="./" + self.PROGRAM, env={"SPAWND_START_DIR": other})
         self.login(d)
         for _ in range(2):
-            d.reload()
-            self.login(d)
+            self.reload(d)
         self.assertFalse(os.path.exists(marker))
         self.assertEqual(self.exe(d), (old, {old}))
         dumps = []
@@ -2356,24 +2355,26 @@ class RelativeProgramPath(DaemonTestCase):
         self.assertGreaterEqual(len(dumps), 3, "a worker of each image")
         self.assertEqual([("PATH=" in dump, "SPAWND_START_DIR" in dump) for dump in dumps], [(True, False)] * len(dumps))
 
-    @unittest.skipUnless(LINUX, "reads the program files of the processes from /proc")
+    @needs_syslog
     def test_empty_start_directory_variable(self):
         """An image after SIGHUP with an empty SPAWND_START_DIR (the start directory is not known), started as
         ./tac_plus-ng: it stays unknown, also in the image after the next SIGHUP. A new start directory, SIGHUP: all
-        stay on the old program, as without a known start directory."""
+        stay on the old program, as without a known start directory, and spawnd does not try to change directory."""
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
         top, _ = self.scratch()
         old = self.copy_program(top, "sbin")
         d = self.start_daemon(POLICY, check=False, cwd=os.path.dirname(old), path="./" + self.PROGRAM,
                               env={"SPAWND_LISTEN_FDS": "", "SPAWND_START_DIR": ""})
         self.login(d)
-        d.reload()
-        self.login(d)
+        self.reload(d)
         os.rename(os.path.join(top, "sbin"), os.path.join(top, "sbin.old"))
         self.copy_program(top, "sbin")
         old = os.path.join(top, "sbin.old", self.PROGRAM)
-        d.reload()
-        self.login(d)
+        self.reload(d)
         self.assertEqual(self.exe(d), (old, {old}))
+        self.assertFalse([m for m in log.messages if b"can't change to the start directory" in m])
 
     def test_start_directory_covered_at_the_first_start(self):
         """spawnd starts as ./tac_plus-ng in a directory that an empty directory already covers (a mount), so the path
@@ -2723,8 +2724,7 @@ class RelativeProgramPath(DaemonTestCase):
         self.login(d)
         self.assertTrue(cap_eff(d.pid) & (1 << 2), "spawnd lacks CAP_DAC_READ_SEARCH")
         bind_mount(self, os.path.dirname(new), os.path.dirname(old))
-        d.reload()
-        self.login(d)
+        self.reload(d)
         self.assertTrue(d.workers(), d.descendants())
         self.assertEqual({cap_eff(pid) for pid in d.workers()}, {0})
         program = {(st.st_dev, st.st_ino) for st in map(os.stat, [f"/proc/{pid}/exe" for pid in [d.pid, *d.workers()]])}
