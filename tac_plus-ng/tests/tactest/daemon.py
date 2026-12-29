@@ -1303,7 +1303,7 @@ class Daemon:
     def pid(self):
         return self.proc.pid
 
-    def start(self, may_exit=False, cwd=None, path=None, executable=None):
+    def start(self, may_exit=False, cwd=None, path=None, executable=None, relative_config=False):
         """Start the master and wait until it accepts connections.
 
         An exit before that is a failure, unless may_exit: then start()
@@ -1332,7 +1332,7 @@ class Daemon:
             fds += (self.inherit.fileno(),)
             env["SPAWND_LISTEN_FDS"] = str(self.inherit.fileno())
         self.stopped = False
-        self.proc = subprocess.Popen(argv + ["-f", self.cfg], stderr=stderr, stdout=stderr,
+        self.proc = subprocess.Popen(argv + ["-f", os.path.relpath(self.cfg, cwd) if relative_config else self.cfg], stderr=stderr, stdout=stderr,
                                      stdin=self.stdin, pass_fds=fds, env=env, cwd=cwd, executable=executable,
                                      preexec_fn=self.preexec_fn)
         stderr.close()
