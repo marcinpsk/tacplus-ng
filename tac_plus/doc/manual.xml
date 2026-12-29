@@ -1619,6 +1619,7 @@ host = router { ... client realm = clients ... }</screen>
               <emphasis>level</emphasis> defaults to 15.</para>
               <para>Enable passwords specified at host level have a lower
               precedence as those defined at user or group level.</para>
+              <para>If the enable request has a user name, the MAVIS user lookup for it gives no usable answer, and the daemon does not know the user (from the configuration or from an earlier answer), the host enable password does not apply. A <literal>fallback-only</literal> user of the configuration is known only in the fallback period, and a timeout does not start the fallback period. The lookup gives no usable answer if it gets no answer in time, if the back-end reports an error, if the user profile or a list in the answer does not parse, or if the answer was refused because of a malformed list (for example, by a <literal>groups filter</literal>). For an error, or a profile or list that does not parse, the enable attempt gets a TACACS+ error status if <literal>authentication fallback</literal> is permitted (the default). In all other cases, the enable attempt fails. This rule does not apply to an enable request without a user name, or with a user name that <literal>enable user acl</literal> permits (for example <literal>$enab15$</literal>). If <literal>anonymous-enable = deny</literal> makes the daemon ask for the user name, the rule applies to that name, and the enable attempt fails (it gets no error status).</para>
               <note>
                 <title>Password Hashes</title>
                 <para>You can use the <literal>openssl passwd</literal>
@@ -1664,7 +1665,8 @@ host = router { ... client realm = clients ... }</screen>
               <para><literal>permit if-authenticated =</literal> (
             <literal>yes</literal> | <literal>no</literal> )</para>
               <para>This will cause authorization for users unknown to the daemon to succeed (e.g. when logging in locally while the daemon is down or while initially configuring TACACS+ support and messing up).</para>
-              <para>A user is not unknown if the MAVIS answer for the user has a malformed list (for example, after a <literal>groups filter</literal> or a module script refused the answer). Authorization for this user fails.</para>
+              <para>A user is not unknown if the MAVIS answer for the user was refused because of a malformed list (for example, by a <literal>groups filter</literal> or a module script). Authorization for this user fails. If the user profile or a list in the answer does not parse, authorization gets a TACACS+ error status.</para>
+              <para>If the MAVIS user lookup gets no answer in time and the daemon does not know the user (from the configuration or from an earlier answer), authorization for this user fails.</para>
             </listitem>
           </itemizedlist>
         </section>
