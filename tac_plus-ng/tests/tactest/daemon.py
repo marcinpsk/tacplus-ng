@@ -1400,7 +1400,10 @@ class Daemon:
                 if (self.address, self.port) not in listen_addresses(self.pid):
                     return False
             except subprocess.CalledProcessError:
-                if self.proc.poll() is not None:
+                # OpenBSD fstat finds no process that has begun to exit, before waitpid() can collect it
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    self.proc.wait(timeout=5)
+                if self.proc.returncode is not None:
                     return False    # spawnd exited: _wait_ready() takes its exit code
                 raise
         # spawnd binds before it listens, and OpenBSD fstat shows no difference: connect too

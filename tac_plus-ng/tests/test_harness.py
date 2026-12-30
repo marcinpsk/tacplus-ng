@@ -577,6 +577,17 @@ class ListenerPorts(DaemonTestCase):
         self.assertEqual(len(binds), 1, binds)     # one start of spawnd
         self.assertIn(binds[0], str(e.exception))
 
+    def test_each_exit_at_the_start_gives_its_exit_code(self):
+        """OpenBSD fstat finds no process while spawnd exits: the readiness check must wait for the exit code, not fail."""
+        template = self.unbound_only()
+        for i in range(50):
+            with self.subTest(start=i):
+                d = Daemon(POLICY, name=self.id().split(".")[-1], template=template)
+                self._scratch.append(d)
+                self.addCleanup(self._finish_daemon, d, False)
+                d.start(may_exit=True)
+                self.assertEqual(d.exit_code, daemon.EX_TEMPFAIL)
+
     @unittest.skipUnless(LINUX, "reads /proc/<pid>/fd")
     def test_stdin_goes_to_spawnd(self):
         r, w = os.pipe()
