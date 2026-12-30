@@ -3435,14 +3435,13 @@ class RunTestsTimeLimit(unittest.TestCase):
             start = time.monotonic()
             try:
                 p = run_session([os.path.join(tests, "run-tests")], 90, env=env)
-            except subprocess.TimeoutExpired:
+                self.assertLess(time.monotonic() - start, 60)
+                # GNU timeout exits with the status of the killed command, FreeBSD timeout with 124
+                self.assertIn(p.returncode, (124, 128 + signal.SIGKILL), p.stdout + p.stderr)
+            finally:
                 # timeout(1) puts itself and the sleeper in a new process group, out of reach of run_session()
-                with open(pid_file) as f:
+                with contextlib.suppress(FileNotFoundError, ProcessLookupError), open(pid_file) as f:
                     os.killpg(os.getpgid(int(f.read())), signal.SIGKILL)
-                raise
-            self.assertLess(time.monotonic() - start, 60)
-            # GNU timeout exits with the status of the killed command, FreeBSD timeout with 124
-            self.assertIn(p.returncode, (124, 128 + signal.SIGKILL), p.stdout + p.stderr)
 
 
 class PsCpuTime(unittest.TestCase):
