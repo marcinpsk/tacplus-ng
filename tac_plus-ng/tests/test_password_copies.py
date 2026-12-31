@@ -7,6 +7,7 @@ pointers over the start of a freed block, so the tests look for the end of
 the password.
 """
 
+import errno
 import os
 import re
 import signal
@@ -33,6 +34,55 @@ NAS = "127.0.0.6"
 SHA512_CRYPT = re.compile(rb"\$6\$[./0-9A-Za-z]{16}\$[./0-9A-Za-z]{86}")
 SCAN_TIMEOUT = 5.0
 DEBUG_ACL = 1 << 9
+PAGE_SIZE = os.sysconf("SC_PAGE_SIZE")
+# /proc/<pid>/pagemap (Linux 6.15 and later): the page is a guard region of madvise(MADV_GUARD_INSTALL)
+PM_GUARD_REGION = 1 << 58
+
+
+def guard_page(pid, address):
+    """The page of address in pid is a guard page of madvise(MADV_GUARD_INSTALL)."""
+    with open("/proc/%d/pagemap" % pid, "rb", 0) as pagemap:
+        pagemap.seek(address // PAGE_SIZE * 8)
+        return bool(int.from_bytes(pagemap.read(8), "little") & PM_GUARD_REGION)
+
+
+def read_region(pid, mem, start, end):
+    """The bytes of [start, end) of pid; a guard page reads as zeros (glibc 2.42 and later put them in thread stacks)."""
+    mem.seek(start)
+    try:
+        data = mem.read(end - start)
+    except OSError as e:
+        if e.errno != errno.EIO:
+            raise
+        data = b""
+    if len(data) == end - start:
+        return data
+    # the kernel stops the read at the first page it cannot read
+    data = bytearray()
+    for address in range(start, end, PAGE_SIZE):
+        mem.seek(address)
+        try:
+            data += mem.read(PAGE_SIZE)
+        except OSError as e:
+            if e.errno != errno.EIO:
+                raise
+            assert guard_page(pid, address), "%#x: no guard page" % address
+            data += bytes(PAGE_SIZE)
+    return bytes(data)
+
+
+def until_clean(scan, timeout=SCAN_TIMEOUT):
+    """The result of scan() when it finds nothing, else after the process ran timeout between the scans."""
+    left = timeout
+    while True:
+        begin = time.monotonic()
+        found = scan()
+        if not found or left <= 0:
+            return found
+        # a scan stops the process, and a scan of a sanitizer build can take longer than SCAN_TIMEOUT
+        pause = min(left, max(0.1, time.monotonic() - begin))
+        time.sleep(pause)
+        left -= pause
 
 
 def copies(pid, *passwords):
@@ -58,8 +108,7 @@ def scan(pid, pattern):
                 # the heap, the stacks and anonymous memory; not the files, and not the large reserved areas of ASan
                 if not fields[1].startswith("rw") or path not in ("", "[heap]", "[stack]") or end - start > 1 << 28:
                     continue
-                mem.seek(start)
-                data = mem.read(end - start)
+                data = read_region(pid, mem, start, end)
                 # a scan with a gap would find nothing there
                 assert len(data) == end - start, line
                 found += [(m.group(), hex(start + m.start())) for m in pattern.finditer(data)]
@@ -79,10 +128,7 @@ class PasswordCopiesCase(DaemonTestCase):
         sends the reply), or after the worker counts the connection no more.
         """
         (pid,) = (d or self.daemon).workers()
-        deadline = time.monotonic() + timeout
-        while (found := copies(pid, *passwords)) and time.monotonic() < deadline:
-            time.sleep(0.1)
-        self.assertEqual(found, [])
+        self.assertEqual(until_clean(lambda: copies(pid, *passwords), timeout), [])
 
 
 # raw mmap(2), because CPython 3.13 and later name the regions of its mmap module ("[anon:...]") and copies() skips them
@@ -102,6 +148,49 @@ while True:
     for region in regions:
         libc.munmap(region, 1 << 16)
 """
+
+
+# a password behind a guard page in the middle of one anonymous region
+GUARD = """
+import ctypes, sys
+libc = ctypes.CDLL(None, use_errno=True)
+libc.mmap.restype = ctypes.c_void_p
+libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
+libc.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+page = int(sys.argv[2])
+region = libc.mmap(None, 3 * page, 3, 0x22, -1, 0)
+ctypes.memmove(region + 2 * page, sys.argv[1].encode(), len(sys.argv[1]))
+# MADV_GUARD_INSTALL
+if libc.madvise(region + page, page, 102):
+    sys.stdout.write("error %d\\n" % ctypes.get_errno())
+else:
+    sys.stdout.write("ready %d\\n" % region)
+sys.stdout.flush()
+sys.stdin.read()
+"""
+
+
+@unittest.skipUnless(LINUX, "madvise(MADV_GUARD_INSTALL) of Linux")
+class ScanAroundAGuardPage(unittest.TestCase):
+    def test_copy_behind_a_guard_page(self):
+        """copies() reads the pages of a region before and after its guard page; the guard page reads as zeros."""
+        p = subprocess.Popen([sys.executable, "-c", GUARD, PASSWORD, str(PAGE_SIZE)], stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.stdin.close)
+        self.addCleanup(p.stdout.close)
+        state, value = p.stdout.readline().split()
+        if state == b"error":
+            self.assertEqual(int(value), errno.EINVAL)
+            self.skipTest("no madvise(MADV_GUARD_INSTALL): Linux 6.12 or earlier")
+        if tuple(int(n) for n in re.match(r"(\d+)\.(\d+)", os.uname().release).groups()) < (6, 15):
+            self.skipTest("no PM_GUARD_REGION in /proc/<pid>/pagemap: Linux 6.13 and 6.14")
+        region = int(value)
+        self.assertTrue(guard_page(p.pid, region + PAGE_SIZE))
+        self.assertFalse(guard_page(p.pid, region))
+        # the argv of the child has the password too
+        behind = hex(region + 2 * PAGE_SIZE + len(PASSWORD) - 16)
+        self.assertIn(behind, [address for _, address in copies(p.pid, PASSWORD)])
 
 
 @unittest.skipUnless(LINUX, "/proc/<pid>/mem")
