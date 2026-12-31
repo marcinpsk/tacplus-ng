@@ -39,6 +39,7 @@ import fcntl
 import functools
 import glob
 import os
+import pathlib
 import re
 import resource
 import select
@@ -1333,7 +1334,8 @@ class Daemon:
             fds += (self.inherit.fileno(),)
             env["SPAWND_LISTEN_FDS"] = str(self.inherit.fileno())
         self.stopped = False
-        cfg = os.path.relpath(self.cfg, cwd) if relative_config else "file://" + self.cfg if config_url else self.cfg
+        cfg = (os.path.relpath(self.cfg, cwd) if relative_config
+               else pathlib.Path(self.cfg).as_uri() if config_url else self.cfg)
         self.proc = subprocess.Popen(argv + ["-f", cfg], stderr=stderr, stdout=stderr,
                                      stdin=self.stdin, pass_fds=fds, env=env, cwd=cwd, executable=executable,
                                      preexec_fn=self.preexec_fn)

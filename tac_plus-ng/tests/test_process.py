@@ -2962,11 +2962,14 @@ class RelativeProgramPath(DaemonTestCase):
 
     def test_configuration_url(self):
         """The configuration as a file:// URL, with a "working directory": the URL is not a relative path, the workers
-        get it as given."""
+        get it as given. The directory of the file has characters that the URL must encode."""
         if "curl" not in features(self.PROGRAM):
             self.skipTest("a build without curl")
-        _, work = self.scratch()
-        d = self.start_daemon(POLICY, spawnd=f"\tspawn {{ working directory = \"{work}\" }}\n", config_url=True)
+        top, work = self.scratch()
+        etc = os.path.join(top, "e tc#%41?")
+        os.mkdir(etc)
+        d = self.start_daemon(POLICY, spawnd=f"\tspawn {{ working directory = \"{work}\" }}\n", config_url=True,
+                              cfg=os.path.join(etc, "service.cfg"))
         self.login(d)
 
     @needs_syslog
