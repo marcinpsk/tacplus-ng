@@ -7,8 +7,8 @@ test starts, so the read works also with Yama ptrace_scope 1.
 
 The libraries of the back-ends keep copies that the back-ends cannot
 erase: libldap frees the encoded bind and password modify requests
-without an erase. library_copy() tells these copies from the copies of
-the back-end.
+without an erase, and radcli keeps the password in its stack frames.
+library_copy() tells these copies from the copies of the back-end.
 """
 
 import os
@@ -17,6 +17,7 @@ import struct
 import unittest
 
 import test_ldapmavis as ldap
+import test_radmavis as rad
 from tactest import LINUX, DaemonTestCase
 from tactest.daemon import sigstop
 from test_password_copies import NEW_PASSWORD, PASSWORD, WRONG_PASSWORD, copies, until_clean
@@ -167,6 +168,31 @@ class LdapMt(ldap.LdapHarness, DaemonTestCase):
 
     def test_external(self):
         self.assert_logins("external")
+
+
+@unittest.skipUnless(LINUX, "the memory of the back-end from /proc")
+class Radmavis(rad.RadmavisTestCase):
+    """radmavis-mt with external-mt and with external (the legacy protocol), and radmavis with external; a RADIUS
+    responder of the test answers."""
+
+    def assert_logins(self, module, backend):
+        conf = self.radcli_conf(self.responder((rad.ACCESS_ACCEPT, [])).port)
+        name = os.path.basename(backend)
+        a = self.start_daemon(rad.CLIENT.substitute(module=rad.MODULE.substitute(
+            module=module, path=backend, name=name, conf=conf, args="")))
+        for password in (PASSWORD, WRONG_PASSWORD):
+            with self.subTest(password=password), a.connect() as c:
+                self.assertEqual(c.pap("alice", password).status_name, "PASS")
+        assert_no_backend_copies(self, a, name)
+
+    def test_radmavis_mt(self):
+        self.assert_logins("external-mt", rad.RADMAVIS_MT)
+
+    def test_radmavis_mt_legacy_protocol(self):
+        self.assert_logins("external", rad.RADMAVIS_MT)
+
+    def test_radmavis(self):
+        self.assert_logins("external", rad.RADMAVIS)
 
 
 if __name__ == "__main__":
