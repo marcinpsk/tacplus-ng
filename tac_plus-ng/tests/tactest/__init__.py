@@ -274,6 +274,8 @@ PID_NAMESPACE = "TACTEST_PID_NAMESPACE"
 
 def skip_without_namespace(test, unshare=UNSHARE):
     """test skips where the namespaces of unshare cannot be made."""
+    if not shutil.which(unshare[0]):
+        test.skipTest("no %s" % unshare[0])
     probe = subprocess.run(unshare + ["true"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                            stdin=subprocess.DEVNULL, timeout=30, check=False)
     if probe.returncode:

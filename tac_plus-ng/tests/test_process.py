@@ -51,9 +51,10 @@ import time
 import unittest
 import unittest.mock
 
-from tactest import (LINUX, SOURCE, SYSLOG, Closed, Connection, Daemon, DaemonTestCase, Packet, ProtocolError, Syslog,
-                     config, detect, features, needs_loopback_net, needs_epoll, needs_syslog, needs_unix_diag,
-                     needs_wchan, radius, run_in_namespace, stop_in_epoll_wait, syslog_outside, syslog_socket, wchan)
+from tactest import (LINUX, SOURCE, SYSLOG, UNSHARE, Closed, Connection, Daemon, DaemonTestCase, Packet, ProtocolError,
+                     Syslog, config, detect, features, needs_loopback_net, needs_epoll, needs_syslog, needs_unix_diag,
+                     needs_wchan, radius, run_in_namespace, skip_without_namespace, stop_in_epoll_wait, syslog_outside,
+                     syslog_socket, wchan)
 from tactest.daemon import (EX_TEMPFAIL, STOP_TIMEOUT, TCP_LISTEN, DaemonError, alive, binary, connections, cpu_seconds,
                             free_port, free_udp_port, parse_only, prefix, proc_stat, process_title, sanitizer_env,
                             sanitizers, signal_masks, sigstop, spawnd_queue, spawnd_socket, tcp_fds, tcp_table,
@@ -2138,6 +2139,10 @@ class WorkingDirectory(DaemonTestCase):
 
 # set in the mount namespace of the RelativeProgramPath.test_absolute_paths_stalled_* tests
 MOUNT_NAMESPACE = "TACTEST_MOUNT_NAMESPACE"
+# set in the namespace of test_fuse_probe_unusable_device, where /dev/fuse is /dev/null
+FUSE_UNUSABLE = "TACTEST_FUSE_UNUSABLE"
+# a FUSE file system that holds its requests on demand
+FUSE_STALL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tactest", "fuse_stall.py")
 # set in the namespace of the RelativeProgramPath.test_caps_* tests: spawnd has ambient capabilities there
 CAPS_NAMESPACE = "TACTEST_CAPS_NAMESPACE"
 DROPCAPS_SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tactest", "dropcaps.c")
@@ -3061,15 +3066,29 @@ class RelativeProgramPath(DaemonTestCase):
         os.rename(program + ".away", program)
         wait_for(self, lambda: self.logs_in(d), "no login after the program came back")
 
+    def skip_without_fuse(self):
+        """Skip where tactest/fuse_stall.py cannot mount its file system in the namespace of run_in_namespace()."""
+        if not os.path.exists("/dev/fuse"):
+            self.skipTest("no /dev/fuse")
+        skip_without_namespace(self)
+        mp = tempfile.mkdtemp(prefix="tactest-fuse-")
+        self.addCleanup(os.rmdir, mp)
+        with subprocess.Popen(UNSHARE + [sys.executable, FUSE_STALL, mp, os.devnull, str(os.getpid())], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+            ready = select.select([p.stdout], [], [], 30)[0] and p.stdout.readline().strip() == b"ready"
+            p.kill()
+            err = p.communicate()[1].decode("utf-8", "replace").strip()
+        if not ready:
+            self.skipTest("no FUSE mount in a user and mount namespace: %s" % (err.splitlines() or ["no answer in 30 s"])[-1])
+
     def stalled_start(self):
         """In a mount namespace: top/start is a FUSE file system that holds each request while stall(True) is in
-        effect. Returns (top, work, start, stall). The caller checks /dev/fuse before the namespace: a skip in it fails."""
+        effect. Returns (top, work, start, stall). The caller runs skip_without_fuse() before the namespace: a skip in it fails."""
         top, work = self.scratch()
         start = os.path.join(top, "start")
         os.mkdir(start)
         flag = os.path.join(top, "stall")
-        helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tactest", "fuse_stall.py")
-        srv = subprocess.Popen([sys.executable, helper, start, flag, str(os.getpid())], stdout=subprocess.PIPE, stdin=subprocess.DEVNULL)
+        srv = subprocess.Popen([sys.executable, FUSE_STALL, start, flag, str(os.getpid())], stdout=subprocess.PIPE, stdin=subprocess.DEVNULL)
         self.addCleanup(srv.wait)
         self.addCleanup(srv.kill)
         self.assertEqual(srv.stdout.readline().strip(), b"ready")
@@ -3083,12 +3102,22 @@ class RelativeProgramPath(DaemonTestCase):
         return top, work, start, stall
 
     @unittest.skipUnless(LINUX and shutil.which("unshare"), "a mount namespace (unshare)")
+    def test_fuse_probe_unusable_device(self):
+        """A /dev/fuse that cannot mount (here /dev/null): skip_without_fuse() skips before the namespace of the test."""
+        if not os.environ.get(FUSE_UNUSABLE):
+            if not os.path.exists("/dev/fuse"):
+                self.skipTest("no /dev/fuse to mount on")
+            run_in_namespace(self, self.id(), {FUSE_UNUSABLE: "1"}, ("/dev/null", "/dev/fuse"))
+            return
+        with self.assertRaisesRegex(unittest.SkipTest, r"^no FUSE mount in a user and mount namespace: OSError: \[Errno 22\] mount$"):
+            self.skip_without_fuse()
+
+    @unittest.skipUnless(LINUX and shutil.which("unshare"), "a mount namespace (unshare)")
     def test_absolute_paths_stalled_start_directory(self):
         """Absolute program and configuration paths; the file system of the start directory does not answer: SIGHUP
         gives a new image."""
-        if not os.path.exists("/dev/fuse"):
-            self.skipTest("no /dev/fuse")
         if not os.environ.get(MOUNT_NAMESPACE):
+            self.skip_without_fuse()
             run_in_namespace(self, self.id(), {MOUNT_NAMESPACE: "1"}, None)
             return
         _, _, start, stall = self.stalled_start()
@@ -3101,9 +3130,8 @@ class RelativeProgramPath(DaemonTestCase):
     def test_absolute_paths_stalled_start_directory_worker(self):
         """Absolute program and configuration paths, a "working directory" on another file system; the file system of
         the start directory does not answer: a new worker starts."""
-        if not os.path.exists("/dev/fuse"):
-            self.skipTest("no /dev/fuse")
         if not os.environ.get(MOUNT_NAMESPACE):
+            self.skip_without_fuse()
             run_in_namespace(self, self.id(), {MOUNT_NAMESPACE: "1"}, None)
             return
         _, work, start, stall = self.stalled_start()
