@@ -1719,8 +1719,12 @@ static void *run_thread(void *arg)
 		struct berval bv = { 0, NULL };
 		ber_flatten2(ber, &bv, 0);
 		int rc = ldap_extended_operation_s(ldap, LDAP_EXOP_MODIFY_PASSWD, &bv, NULL, NULL, NULL, NULL);
-		// bv is the buffer of ber (ber_flatten2() without a copy): the old and the new password
-		memwipe(bv.bv_val, bv.bv_len);
+		// bv is the buffer of ber (ber_flatten2() without a copy); liblber leaves bytes of the new password behind bv_len
+		if (bv.bv_val) {
+		    ber_len_t total = bv.bv_len;
+		    ber_get_option(ber, LBER_OPT_BER_TOTAL_BYTES, &total);
+		    memwipe(bv.bv_val, total);
+		}
 		ber_free(ber, 1);
 
 		if (rc == LDAP_SUCCESS) {
