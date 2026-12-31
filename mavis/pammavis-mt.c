@@ -72,7 +72,10 @@ static int pam_conv(int num_msg, PAM_CONV_ARG2_TYPE ** msg, struct pam_response 
 	    break;
 	default:
 	    while (--count > -1)
-		free(reply[count].resp);
+		if (reply[count].resp) {
+		    memwipe(reply[count].resp, strlen(reply[count].resp));
+		    free(reply[count].resp);
+		}
 	    free(reply);
 	    return PAM_CONV_ERR;	/* won't happen */
 	}
@@ -130,7 +133,8 @@ static pthread_mutex_t mutex_lock;
 static void av_write(av_ctx * ac, uint32_t result)
 {
     size_t len = av_array_to_char_len(ac);
-    char *buf = Xcalloc(1, len + sizeof(struct mavis_ext_hdr_v1));
+    size_t size = len + sizeof(struct mavis_ext_hdr_v1);
+    char *buf = Xcalloc(1, size);
     if (is_mt == TRISTATE_YES) {
 	len = av_array_to_char(ac, buf + sizeof(struct mavis_ext_hdr_v1), len, NULL);
 
@@ -148,6 +152,8 @@ static void av_write(av_ctx * ac, uint32_t result)
 	len += snprintf(buf + len, sizeof(struct mavis_ext_hdr_v1), "=%u\n", result);
 	UNUSED_RESULT(Write(1, buf, len));
     }
+    // the answer has the attributes of the request, the passwords too
+    memwipe(buf, size);
     free(buf);
     av_free(ac);
 }
@@ -328,6 +334,7 @@ int main(int argc, char **argv)
 	    }
 	    ac = av_new(NULL, NULL);
 	    av_char_to_array(ac, b, NULL);
+	    memwipe(b, len);
 	    free(b);
 	} else {
 	    if (is_mt == TRISTATE_YES) {
@@ -362,8 +369,11 @@ int main(int argc, char **argv)
 			ac = av_new(NULL, NULL);
 			av_char_to_array(ac, buf, NULL);
 			end += 3;
-			memmove(buf, end, off - (end - buf) + 1);
-			off -= end - buf;
+			size_t used = (size_t) (end - buf);
+			memmove(buf, end, off - used + 1);
+			// the request stays behind the moved rest
+			memwipe(buf + off - used + 1, used);
+			off -= used;
 			break;
 		    }
 		}
