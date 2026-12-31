@@ -687,7 +687,12 @@ class PasswordCopies(DaemonTestCase):
                 for password in (PASSWORD, WRONG_PASSWORD):
                     with d.connect() as c:
                         self.assertEqual(c.pap("root", password).status_name, "FAIL")
-                assert_no_backend_copies(self, d, name)
+                # a line of 256 bytes or more moves to a larger buffer; the copy of a 300-byte value has another size
+                # than the old buffer, so it does not take it; the scan looks for a part in the middle of the old buffer
+                long_password = "".join(f"{i:03d}" for i in range(100))
+                with d.connect() as c:
+                    self.assertEqual(c.ascii_login("root", long_password).statuses[-1], "FAIL")
+                assert_no_backend_copies(self, d, name, (PASSWORD, WRONG_PASSWORD, long_password[100:116]))
                 # PAM reports the password as expired: the password change dialog
                 if os.path.exists(CHANGED):
                     os.unlink(CHANGED)
