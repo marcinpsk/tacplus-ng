@@ -20,6 +20,7 @@ import unittest
 from tactest import LINUX, DaemonTestCase, Stub, features, needs_loopback_net, radius, tacacs, tls
 from tactest.daemon import sigstop
 from tactest.failing_alloc import FailingAlloc
+from test_mavis import TEE_IDS
 from test_mavis_refused_answer import BACKEND, Peer, built
 from test_radius import DICTIONARY, SECRET
 from test_shadowmavis import sha512
@@ -508,6 +509,17 @@ class EchoBackend(PasswordCopiesCase):
 
     def test_remote(self):
         self.assert_login(Peer(self).module())
+
+    def test_tee(self):
+        """The tee module writes the request to a file from a buffer on the stack."""
+        path = os.path.join(os.path.dirname(self.scratch_file("empty", "")), "requests.log")
+        self.assert_login(f'\tmavis module = tee {{ path in = "{path}" {TEE_IDS} }}\n' + self.external("external"))
+        with open(path) as f:
+            self.assertIn(f"\n8 {PASSWORD}\n", f.read())
+
+    def test_tee_write_error(self):
+        """The tee module erases the text also after a failed write (/dev/full)."""
+        self.assert_login(f'\tmavis module = tee {{ path in = "/dev/full" {TEE_IDS} }}\n' + self.external("external"))
 
 
 class TlsRecordsCase(TlsTestCase, PasswordCopiesCase):

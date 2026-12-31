@@ -167,6 +167,8 @@ static void write_av(mavis_ctx * mcx, int fd, av_ctx ** ac)
     char *b = buf;
     ssize_t l = av_array_to_char(*ac, buf,
 				 sizeof(buf) - 3, NULL);
+    // the text has the attributes of the request, the passwords too; a text that does not fit leaves a part of it
+    size_t len = l > -1 ? (size_t) l + 2 : sizeof(buf);
     if (l > -1) {
 	buf[l++] = '=';
 	buf[l++] = '\n';
@@ -179,11 +181,12 @@ static void write_av(mavis_ctx * mcx, int fd, av_ctx ** ac)
 		    mcx->fd_in = -1;
 		if (fd == mcx->fd_out)
 		    mcx->fd_out = -1;
-		return;
+		break;
 	    }
 	    l -= i, b += i;
 	}
     }
+    memwipe(buf, len);
 }
 
 #define HAVE_mavis_send_in
