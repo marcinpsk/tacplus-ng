@@ -13,6 +13,9 @@
 #include "misc/sysconf.h"
 
 #include <stdio.h>
+#include <ctype.h>
+#include <stdint.h>
+#include <stdlib.h>
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -212,7 +215,7 @@ static void get_hash(mavis_ctx *mcx, av_ctx *ac, char *buf)
 }
 
 // The count is on the first line; the attribute lines after it can make the file longer than buf.
-// -1: a read error (errno), -2: the file does not start with "count = N"
+// -1: a read error (errno), -2: the first line is not "count = N" as mavis_recv_out() writes it
 static int read_count(int fn, uint32_t *count)
 {
     char buf[80];
@@ -221,7 +224,16 @@ static int read_count(int fn, uint32_t *count)
     if (len < 0)
 	return -1;
     buf[len] = 0;
-    return sscanf(buf, "count = %u", count) == 1 ? 0 : -2;
+    static const char prefix[] = "count = ";
+    char *digits = buf + sizeof(prefix) - 1, *end;
+    if (strncmp(buf, prefix, sizeof(prefix) - 1) || !isdigit((u_char) *digits))
+	return -2;
+    errno = 0;
+    unsigned long u = strtoul(digits, &end, 10);
+    if (errno || u > UINT32_MAX || *end != '\n')
+	return -2;
+    *count = (uint32_t) u;
+    return 0;
 }
 
 // the module cannot read the count: the limit cannot apply, so the login fails, and mavis_recv_out() does not count it

@@ -8636,9 +8636,12 @@ class TacauthLimitConcurrent(DaemonTestCase):
         """A count file whose first line is not "count = N" is a count that the module cannot read.
 
         The module took such a file as count 0: the login went to the backend without the limit.
+        sscanf("count = %u") also read a count after a line feed, without spaces, with a minus sign, above 2^32 - 1,
+        with text after it, and without a line feed.
         """
         d, stub = self.start("one", hook=False)
-        cases = {"alice": b"", "bob": b"user = bob\n"}
+        cases = {"alice": b"", "bob": b"user = bob\n", "carol": b"count = \n1\n", "dave": b"count=1\n", "erin": b"count = -1\n",
+                 "frank": b"count = 4294967296\n", "grace": b"count = 1x\n", "heidi": b"count = 1"}
         stub.set(users={user: {"password": "pw"} for user in cases})
         for user, content in cases.items():
             with self.subTest(content=content):
