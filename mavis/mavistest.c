@@ -14,6 +14,7 @@
 #include <string.h>
 #include <dlfcn.h>
 #include <time.h>
+#include <sys/time.h>
 #include <sysexits.h>
 #include <errno.h>
 #include <ctype.h>
@@ -138,6 +139,8 @@ int main(int argc, char *argv[])
     argv += 1;
     argc--;
 
+    // no event loop sets io_now here, and the cache modules read it
+    gettimeofday(&io_now, NULL);
     mavis_init(mcx, MAVIS_API_VERSION, MAVIS_TOKEN_VERSION);
 
     start = time(NULL);
@@ -190,6 +193,7 @@ int main(int argc, char *argv[])
 	    av_dump(ac);
 	}
 
+	gettimeofday(&io_now, NULL);
 	if (mavis_send(mcx, &ac) == MAVIS_FINAL && !timing) {
 	    fprintf(stderr, "\nOutput ");
 	    av_dump(ac);
