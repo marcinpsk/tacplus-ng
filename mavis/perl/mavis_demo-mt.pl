@@ -35,7 +35,8 @@ sub run($)
 
 	# FIXME. Here's the place to process the av pairs.
 
-	write_av($av_pairs, MAVIS_FINAL);
+	# the skeleton checks nothing: the next module decides
+	write_av($av_pairs, MAVIS_DOWN);
 }
 
 while (1) {
