@@ -3396,6 +3396,64 @@ class CommandWithLineFeed(TacPlusTestCase):
         self.assertEqual(self.statuses("tty1"), self.ALL_FAIL)
 
 
+class ClientRegex(TacPlusTestCase):
+    """tac_plus: a client regex permits and refuses a NAC address as a client address range does."""
+
+    CONFIG = """
+	user = range {
+		pap = clear pw
+		client = 192.0.2.0/24
+	}
+	user = posix {
+		pap = clear pw
+		client regex = "^192[.]0[.]2[.]"
+	}
+	user = pcre2 {
+		pap = clear pw
+		client regex = /^192[.]0[.]2[.]/
+	}
+	user = range-deny {
+		pap = clear pw
+		client = deny 192.0.2.0/24
+		client = 0.0.0.0/0
+	}
+	user = posix-deny {
+		pap = clear pw
+		client regex = deny "^192[.]0[.]2[.]"
+		client regex = "."
+	}
+	user = pcre2-deny {
+		pap = clear pw
+		client regex = deny /^192[.]0[.]2[.]/
+		client regex = /./
+	}
+	user = console {
+		pap = clear pw
+		client regex = "^console$$"
+	}
+"""
+
+    def pap(self, user, rem_addr):
+        return self.connect().pap(user, "pw", rem_addr=rem_addr).status_name
+
+    def test_permit(self):
+        for user in ("range", "posix", "pcre2"):
+            with self.subTest(user=user):
+                self.assertEqual(self.pap(user, "192.0.2.1"), "PASS")
+                self.assertEqual(self.pap(user, "198.51.100.1"), "FAIL")
+
+    def test_deny(self):
+        for user in ("range-deny", "posix-deny", "pcre2-deny"):
+            with self.subTest(user=user):
+                self.assertEqual(self.pap(user, "192.0.2.1"), "FAIL")
+                self.assertEqual(self.pap(user, "198.51.100.1"), "PASS")
+
+    def test_name(self):
+        """A NAC address that is not an IP address."""
+        self.assertEqual(self.pap("console", "console"), "PASS")
+        self.assertEqual(self.pap("console", "tty1"), "FAIL")
+
+
 class ClientRegexWithLineFeed(TacPlusTestCase):
     """tac_plus: a client regex applies to the full NAC address; with a line feed, the result is that of an address that does not match."""
 

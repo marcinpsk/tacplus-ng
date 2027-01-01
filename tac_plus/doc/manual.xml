@@ -2452,18 +2452,25 @@ user = marc {
     client = deny customer3</screen>
                 <para>If the <literal>regex</literal> keyword is used,
                 <emphasis>string</emphasis> is expected to be a valid regular
-                expression. Regular expression search is expensive and only
-                used if the NAC address sent by the NAS ist
-                <emphasis>not</emphasis> an IP address. Example for regular
+                expression. The regular expression applies to the NAC
+                address as the NAS sends it, also to an IP address.
+                Regular expression search is expensive. Example for regular
                 expression client matching:</para>
                 <screen xml:space="preserve">    # if compiled with PCRE:
-    client = deny /^async$/
+    client regex = deny /^async$/
     client regex = /^console$/
 
     # without PCRE:
-    client = deny "^async$"
+    client regex = deny "^async$"
     client regex = "^console$"
 </screen>
+                <para>For addresses, the most specific address range that
+                matches the NAC address decides. For regular expressions, the
+                first one that matches decides. If it is a
+                <literal>permit</literal> entry, the NAC address is accepted.
+                If it is a <literal>deny</literal> entry, or if no entry
+                matches, the daemon continues with the groups of the user.
+                The NAC address is refused if no group accepts it.</para>
                 <note>
                   <title>Evaluation Order</title>
                   <para>Please keep in mind that ACLs are checked
