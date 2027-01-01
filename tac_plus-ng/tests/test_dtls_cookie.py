@@ -228,9 +228,10 @@ class HelloVerifyRequest(CookieInputCase, DtlsCookie, TlsTestCase):
         self.assertEqual(zero[:5] + zero[11:], copy[:5] + copy[11:])
 
 
-def client_hello(versions=(0xfefc, 0xfefd), cookie=b"", cookie13=False, msg_seq=0, cut=None):
+def client_hello(versions=(0xfefc, 0xfefd), cookie=b"", cookie13=False, msg_seq=0, cut=None, ciphers=(0x1301,)):
     """A DTLS record with a ClientHello. versions: those of supported_versions (None: no such extension); cookie: the
-    DTLS 1.2 cookie; cookie13: the cookie extension of DTLS 1.3; cut: the first fragment of that many body bytes."""
+    DTLS 1.2 cookie; cookie13: the cookie extension of DTLS 1.3; cut: the first fragment of that many body bytes;
+    ciphers: the cipher suites."""
     ext = b""
     if versions is not None:
         v = b"".join(struct.pack("!H", x) for x in versions)
@@ -238,7 +239,8 @@ def client_hello(versions=(0xfefc, 0xfefd), cookie=b"", cookie13=False, msg_seq=
     if cookie13:
         ext += struct.pack("!HHH", 44, 2 + 4, 4) + b"\x01\x02\x03\x04"
     ext += struct.pack("!HHHH", 10, 4, 2, 29)   # supported_groups: X25519
-    body = (b"\xfe\xfd" + bytes(32) + b"\x00" + bytes([len(cookie)]) + cookie + struct.pack("!HH", 2, 0x1301) + b"\x01\x00"
+    suites = struct.pack("!H", 2 * len(ciphers)) + b"".join(struct.pack("!H", c) for c in ciphers)
+    body = (b"\xfe\xfd" + bytes(32) + b"\x00" + bytes([len(cookie)]) + cookie + suites + b"\x01\x00"
             + struct.pack("!H", len(ext)) + ext)
     frag = body if cut is None else body[:cut]
     msg = b"\x01" + len(body).to_bytes(3, "big") + struct.pack("!H", msg_seq) + bytes(3) + len(frag).to_bytes(3, "big") + frag

@@ -19,7 +19,9 @@ Where a sandbox refuses the netlink socket with EPERM or EACCES, all
 these checks are skipped. Other errors of the netlink socket make them
 fail. The self-tests of sock_diag in test_harness.py need sock_diag.
 On FreeBSD, the checks get the UDP sockets from netstat. On other
-systems, they are skipped.
+systems, they are skipped. The tests of DTLS between the remote module
+and mavisd find the port of mavisd in the same way, so they are skipped
+where the checks of UDP sockets are skipped.
 On FreeBSD and OpenBSD, lo0 has only 127.0.0.1; as root,
 "sh tac_plus-ng/tests/loopback-aliases" adds the other local
 addresses that the tests bind. If one of them is missing, those tests
