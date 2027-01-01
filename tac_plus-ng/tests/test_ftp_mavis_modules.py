@@ -417,6 +417,18 @@ class CertSubjectOfTheUser(MavisTestCase):
         self.check(f'\tmavis module = asciiftp {{\n\t\tfile = "{users}"\n\t}}\n')
 
 
+class LimitParseError(MavisTestCase):
+    """limit: the parse error for an unknown keyword names the keywords of the module."""
+
+    def test_unknown_keyword(self):
+        cfg = self.scratch_file("limit.cfg", "id = test {\n\tmavis module = limit {\n\t\texpire = 1\n\t}\n}\n")
+        p = subprocess.run([os.path.join(prefix(), "bin", "mavistest"), "-P", cfg, "test", "FTP", "alice"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60, env=sanitizer_env(), check=False)
+        stderr = p.stderr.decode(errors="replace")
+        self.assertEqual(p.returncode, 78, stderr)
+        self.assertIn("Expected 'action', 'blacklist', 'purge', 'script' or '}', but got 'expire'", stderr)
+
+
 class CacheKeepsNoFailure(MavisTestCase):
     """cache: only an answer with DBPASSWORD and no result is kept, so a later request gets the same answer."""
 
