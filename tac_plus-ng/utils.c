@@ -1492,9 +1492,10 @@ static str_t *eval_log_format_peer(tac_session *session __attribute__((unused)),
 
 static str_t *eval_log_format_host(tac_session *session, struct context *ctx, struct logfile *lf __attribute__((unused)))
 {
-    if (session)
+    // a rejected connection can have no device ("host unknown")
+    if (session && session->host)
 	return &session->host->name;
-    if (ctx)
+    if (ctx && ctx->host)
 	return &ctx->host->name;
     return NULL;
 }
@@ -2147,7 +2148,7 @@ char *eval_log_format(tac_session *session, struct context *ctx, struct logfile 
 	efun[S_home] = &eval_log_format_home;
 	efun[S_host] = &eval_log_format_host;
 	efun[S_device] = &eval_log_format_host;
-	efun[S_devicename] = &eval_log_format_hostname;
+	efun[S_devicename] = &eval_log_format_host;
 	efun[S_server_name] = &eval_log_format_hostname;
 	efun[S_server_address] = &eval_log_format_server_address;
 	efun[S_server_port] = &eval_log_format_server_port;
