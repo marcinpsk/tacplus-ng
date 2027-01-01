@@ -1558,16 +1558,14 @@ static void parse_password(struct sym *sym, tac_user * user)
 
     pw = parse_pw(sym, user->mem, 0);
 
-    if (pw_ix < PW_MAVIS) {
-	pp[pw_ix] = pw;
+    if (pw_ix < PW_MAVIS)
 	for (i = 0; i < PW_MAVIS; i++)
 	    if (
 #ifdef SUPPORT_SENDAUTH
 		   i != PW_OPAP &&
 #endif
 		   ((pp[i] == passwd_deny_dflt) || (pp[i] == passwd_login_dflt) || (pp[i] == passwd_mavis_dflt)))
-		pp[i] = pp[pw_ix];
-    }
+		pp[i] = pw;
 }
 
 struct groups_s {
