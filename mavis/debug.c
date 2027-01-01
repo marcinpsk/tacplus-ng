@@ -50,7 +50,7 @@ void debug(u_long level, char *format, ...)
 	    if (iscntrl((int) *t))
 		*t = '^';
 
-	fprintf(stderr, "%6ld: %.*s%s", (long) common_data.pid, indent, spaces, tmpbuf);
+	fprintf(stderr, "%ld: %.*s%s", (long) common_data.pid, indent, spaces, tmpbuf);
 
 	if (tmpbuf[0] == '+' && indent < (int) sizeof(spaces) - 2)
 	    indent++;
