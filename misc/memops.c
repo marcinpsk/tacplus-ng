@@ -50,6 +50,25 @@ int vsnprintf_buf(char **out, char *buf, size_t buf_len, const char *fmt, va_lis
     return len2;
 }
 
+void stderr_printf(const char *fmt, ...)
+{
+    char buf[1024], *out;
+    va_list ap;
+    va_start(ap, fmt);
+    int len = vsnprintf_buf(&out, buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (out == buf && len == (int) sizeof(buf) - 1)
+	buf[len - 1] = '\n';	// a text cut without memory keeps the line end of fmt
+    fputs(out, stderr);
+    fflush(stderr);
+    // the text can hold a password; buf has a part of it also when out is a larger copy
+    memwipe(buf, sizeof(buf));
+    if (out != buf) {
+	memwipe(out, (size_t) len);
+	free(out);
+    }
+}
+
 // the one place that ends the process when the system has no memory
 static void __attribute__((noreturn)) alloc_failed(const char *what, char *file, int line)
 {

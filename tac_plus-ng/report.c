@@ -59,8 +59,7 @@ static void report_msg(tac_session *session, int priority, int level, char *msg)
 
     if (common_data.parse_only && priority <= LOG_ERR) {
 	// "-P": an error is printed whatever stderr is (a tty, a pipe, a file), as a syntax error is
-	fprintf(stderr, "%s\n", msg);
-	fflush(stderr);
+	stderr_printf("%s\n", msg);
 	if (common_data.syslog_dflt)
 	    syslog(priority, "%s %s%s", device_addr, priority == LOG_ERR ? "Error: " : "", msg);
 	return;
@@ -68,8 +67,7 @@ static void report_msg(tac_session *session, int priority, int level, char *msg)
 
     if ((common_data.debug & level) || (session && (session->debug & level))) {
 	if (common_data.debug & DEBUG_TACTRACE_FLAG) {
-	    fprintf(stderr, "%s %s\n", device_addr, msg);
-	    fflush(stderr);
+	    stderr_printf("%s %s\n", device_addr, msg);
 	    return;
 	}
 	if (common_data.debugtty || common_data.debug_redirected || common_data.debugstderr) {
@@ -90,11 +88,10 @@ static void report_msg(tac_session *session, int priority, int level, char *msg)
 		struct tm *tm = localtime(&dummy);
 		strftime(now, sizeof(now), "%H:%M:%S", tm);
 	    }
-	    fprintf(stderr, "%ld: %s.%.3lu %x/%.8x: %s %s\n", (long int) pid,
+	    stderr_printf("%ld: %s.%.3lu %x/%.8x: %s %s\n", (long int) pid,
 		    now, (u_long) io_now.tv_usec / 1000, (session
 							  && session->ctx) ? session->ctx->id : 0, session ? ntohl(session->session_id) : 0, device_addr,
 		    msg);
-	    fflush(stderr);
 	    return;
 	}
 	if (common_data.syslog_dflt) {

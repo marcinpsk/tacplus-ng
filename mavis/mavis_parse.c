@@ -1371,15 +1371,13 @@ void report_cfg_error(int priority, int level, char *fmt, ...)
     if ((common_data.debug & level) /*|| common_data.parse_only */ ) {
 	// "-P" prints an error on stderr also when stderr is not a terminal
 	if (common_data.debugtty || common_data.debugstderr || (common_data.parse_only && (priority & LOG_PRIMASK) != LOG_DEBUG)) {
-	    fprintf(stderr, "%ld: %s\n", (long int) common_data.pid, msg);
-	    fflush(stderr);
+	    stderr_printf("%ld: %s\n", (long int) common_data.pid, msg);
 	} else
 	    syslog(LOG_DEBUG, "%s%s", (priority & LOG_PRIMASK) == LOG_ERR ? "Error " : "", msg);
     } else if ((priority & LOG_PRIMASK) != LOG_DEBUG) {
 	priority &= LOG_PRIMASK;
 	if (common_data.parse_only) {
-	    fprintf(stderr, "%ld: %s\n", (long int) common_data.pid, msg);
-	    fflush(stderr);
+	    stderr_printf("%ld: %s\n", (long int) common_data.pid, msg);
 	} else
 	    syslog(priority, "%s%s", priority == LOG_ERR ? "Error " : "", msg);
     }
@@ -2614,11 +2612,11 @@ static int mavis_cond_eval_res(mavis_ctx *mcx, struct mavis_cond *m, int res)
     case S_and:
     case S_or:
 	if (common_data.debug & DEBUG_ACL_FLAG)
-	    fprintf(stderr, "%s/line %u: [%s] => %s\n", mcx->identity_source_name, m->line, codestring[m->type].txt, r);
+	    stderr_printf("%s/line %u: [%s] => %s\n", mcx->identity_source_name, m->line, codestring[m->type].txt, r);
 	break;
     default:
 	if (common_data.debug & DEBUG_ACL_FLAG)
-	    fprintf(stderr, "%s/line %u: [%s] %s%s%s '%s' => %s\n", mcx->identity_source_name, m->line,
+	    stderr_printf("%s/line %u: [%s] %s%s%s '%s' => %s\n", mcx->identity_source_name, m->line,
 		    codestring[m->s.token].txt, m->s.lhs_txt ? m->s.lhs_txt : "",
 		    m->s.lhs_txt ? " " : "", codestring[m->type].txt, m->s.rhs_txt ? m->s.rhs_txt : "", r);
     }
@@ -2764,7 +2762,7 @@ void mavis_script_drop(struct mavis_action **m)
 static void mavis_script_eval_debug(mavis_ctx *mcx, struct mavis_action *m)
 {
     if (common_data.debug & DEBUG_ACL_FLAG)
-	fprintf(stderr, "%s/line %u: [%s]\n", mcx->identity_source_name, m->line, codestring[m->code].txt);
+	stderr_printf("%s/line %u: [%s]\n", mcx->identity_source_name, m->line, codestring[m->code].txt);
 }
 
 static enum token mavis_script_eval_r(mavis_ctx *mcx, av_ctx *ac, struct mavis_action *m)
@@ -2861,7 +2859,7 @@ static enum token mavis_script_eval_r(mavis_ctx *mcx, av_ctx *ac, struct mavis_a
 		size_t olen = len * 4 + 1;
 		size_t out_len = olen;
 		char *out = Xcalloc(1, out_len);
-		fprintf(stderr, "%s/line %u: [%s] %s = \"%s\"\n", mcx->identity_source_name, m->line, codestring[m->code].txt, av_char[m->a.a].name,
+		stderr_printf("%s/line %u: [%s] %s = \"%s\"\n", mcx->identity_source_name, m->line, codestring[m->code].txt, av_char[m->a.a].name,
 			escape_string(s, len, out, &olen));
 		memwipe(out, out_len);
 		free(out);
@@ -2875,7 +2873,7 @@ static enum token mavis_script_eval_r(mavis_ctx *mcx, av_ctx *ac, struct mavis_a
 	av_unset(ac, m->a.a);
 	mavis_script_eval_debug(mcx, m);
 	if (common_data.debug & DEBUG_ACL_FLAG)
-	    fprintf(stderr, "%s/line %u: [%s] %s\n", mcx->identity_source_name, m->line, codestring[m->code].txt, av_char[m->a.a].name);
+	    stderr_printf("%s/line %u: [%s] %s\n", mcx->identity_source_name, m->line, codestring[m->code].txt, av_char[m->a.a].name);
 	break;
     case S_toupper:{
 	    char *t = av_get(ac, m->a.a);
@@ -2910,7 +2908,7 @@ static enum token mavis_script_eval_r(mavis_ctx *mcx, av_ctx *ac, struct mavis_a
 	    return S_return;
 	} else if (m->c.a) {
 	    if (common_data.debug & DEBUG_ACL_FLAG)
-		fprintf(stderr, "%s/line %u: [%s]\n", mcx->identity_source_name, m->line, codestring[S_else].txt);
+		stderr_printf("%s/line %u: [%s]\n", mcx->identity_source_name, m->line, codestring[S_else].txt);
 	    r = mavis_script_eval_r(mcx, ac, m->c.a);
 	    if (r != S_unknown)
 		return r;
