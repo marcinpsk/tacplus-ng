@@ -90,7 +90,7 @@ int dtls_hello_body(const u_char *p, size_t frag_len, size_t msg_len, struct dtl
 		hello->dtls12 |= p[i] == 0xfe && p[i + 1] == 0xfd;
 	    }
 	}
-	hello->cookie13 |= first == 1 && p[0] == 0 && p[1] == 44;
+	hello->cookie13 |= p[0] == 0 && p[1] == 44;	// also in a first fragment: only the extension type counts
 	dtls_hello_skip(&p, &left, &seen, 4 + n);
     }
     return first;
@@ -508,10 +508,11 @@ int dtls12_listener(u_int versions)
 
 // The first datagram of a DTLS client for a listener of versions: a ClientHello with a valid cookie (cookie_valid())
 // goes on. A ClientHello that offers DTLS 1.3 to a listener with DTLS 1.3 waits for its cookie if can_wait() lets it:
-// only the SSL object that sent the HelloRetryRequest can go on (RFC 9147 5.1). Else a first ClientHello of DTLS 1.2
-// gets a HelloVerifyRequest (RFC 6347 4.2.1). The first fragment of the first ClientHello (no cookie) can offer
-// DTLS 1.3 after its end: it also waits for its cookie, and OpenSSL puts the fragments together. A listener without
-// DTLS 1.3 sends the HelloVerifyRequest for it. A datagram that the feed would drop (dtls_rbio_write()) does not wait.
+// only the SSL object that sent the HelloRetryRequest can go on (RFC 9147 5.1), so one with the cookie extension gets
+// nothing. Else a first ClientHello of DTLS 1.2 gets a HelloVerifyRequest (RFC 6347 4.2.1). The first fragment of the
+// first ClientHello (no cookie) can offer DTLS 1.3 after its end: it also waits for its cookie, and OpenSSL puts the
+// fragments together. A listener without DTLS 1.3 sends the HelloVerifyRequest for it. A datagram that the feed would
+// drop (dtls_rbio_write()) does not wait.
 // hello and parsed are the result of dtls_hello_parse().
 enum dtls_hello_next dtls_hello_classify(const u_char *data, size_t len, u_int versions,
 					 int (*cookie_valid)(void *arg, const u_char *cookie, size_t len),
@@ -532,7 +533,7 @@ enum dtls_hello_next dtls_hello_classify(const u_char *data, size_t len, u_int v
     int listener13 = 0;
     for (u_int v = versions; v; v >>= 8)
 	listener13 |= (v & 0xff) == (DTLS1_3_VERSION & 0xff);
-    if (listener13 && (hello->dtls13 || *parsed == 2) && !hello->msg_seq) {	// a second ClientHello needs the SSL object of its HelloRetryRequest
+    if (listener13 && (hello->dtls13 || *parsed == 2) && !hello->msg_seq && !hello->cookie13) {	// a second ClientHello needs the SSL object of its HelloRetryRequest
 	if (dtls_pending_check(data, len) && can_wait(arg, dtls12 && listener12))	// the feed takes the datagram (dtls_rbio_write())
 	    return DTLS_HELLO_PENDING;
 	if (*parsed == 2)

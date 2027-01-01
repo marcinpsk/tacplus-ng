@@ -299,9 +299,18 @@ class HelloClassify(unittest.TestCase):
         self.assertEqual(self.classify(client_hello(cut=40), self.V12_13)[:2], (self.NONE, [0]))
 
     def test_hello_with_the_cookie_extension_gets_nothing(self):
-        for versions in (self.V12_13, self.V12) if self.dtls13 else (self.V12,):
-            with self.subTest(versions=hex(versions)):
-                self.assertEqual(self.classify(client_hello(cookie13=True, msg_seq=1), versions, wait=1)[:2], (self.NO_HVR, []))
+        """Its HelloRetryRequest is gone: also a first ClientHello (message sequence 0) does not wait, and neither does
+        a first fragment with the header of the cookie extension (cut 63: all but supported_groups; cut 57: the
+        header only). Cut 56 ends in the header: an ordinary first fragment."""
+        ordinary = {self.V12_13: (self.PENDING, [0]), self.V13: (self.PENDING, [0]), self.V12: (self.HVR, [])}
+        for versions in (self.V12_13, self.V13, self.V12) if self.dtls13 else (self.V12,):
+            for kw in ({"msg_seq": 0}, {"msg_seq": 1}, {"cut": 63}, {"cut": 57}):
+                with self.subTest(versions=hex(versions), **kw):
+                    self.assertEqual(self.classify(client_hello(cookie13=True, **kw), versions, wait=1)[:2],
+                                     (self.NO_HVR, []))
+            with self.subTest(versions=hex(versions), cut=56):
+                self.assertEqual(self.classify(client_hello(cookie13=True, cut=56), versions, wait=1)[:2],
+                                 ordinary[versions])
 
     def test_no_wait_without_dtls13_on_the_listener(self):
         hellos = (client_hello(), client_hello(cut=40), client_hello(versions=None), client_hello(cookie13=True))
