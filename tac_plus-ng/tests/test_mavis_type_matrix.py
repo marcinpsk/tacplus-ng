@@ -386,9 +386,10 @@ USER_INPUTS = (("empty", ""), ("one byte", "a"), ("long", None), ("trailing back
                ("spaces at the ends", " a "))
 PASSWORD_INPUTS = (("empty", ""), ("long", None), ("control characters", "a\tb\x01c\x7f"), ("newline", "p\nq\rr"),
                    ("invalid UTF-8", b"p\xff\xfe"), ("UTF-8", "p\u00e4ss\u2003"))
-# the longest user name and password of each protocol: TACACS+ START fields, RADIUS attributes (RFC 2865 5.1, 5.2)
-CLIENT_PROTOCOLS = {"TACACS+ PAP": (255, 255), "RADIUS PAP": (253, 128), "ASCII login": (1000, 4000),
-                    "password change": (1000, 4000)}
+# the longest user name and password of each protocol: TACACS+ START fields, RADIUS attributes (RFC 2865 5.1, 5.2),
+# the data of a CONTINUE packet with a body of 65535 bytes (RFC 8907 4.1, 5.3)
+CLIENT_PROTOCOLS = {"TACACS+ PAP": (255, 255), "RADIUS PAP": (253, 128), "ASCII login": (65530, 65530),
+                    "password change": (65530, 65530)}
 
 
 def client_value(value, limit, fill):
@@ -649,7 +650,11 @@ class Matrix:
             if proto == "password change":
                 for name, value in PASSWORD_INPUTS:
                     yield proto, f"new password {name}", self.user, password, client_value(value, pw_max, "n")
+                # each field at its longest: a request longer than one long field makes
+                yield proto, "all long", "u" * user_max, "o" * pw_max, "n" * pw_max
                 continue
+            if proto == "ASCII login":
+                yield proto, "user name and password long", "u" * user_max, "p" * pw_max, None
             for name, value in USER_INPUTS:
                 # no MAVIS request: TACACS+ PAP answers ERROR itself ("No username in packet"), ASCII asks again
                 if not (proto in ("TACACS+ PAP", "ASCII login") and value == ""):

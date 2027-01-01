@@ -378,18 +378,24 @@ static void answer_outgoing(mavis_ctx *mcx, int cur __attribute__((unused)))
     }
 }
 
-// no child takes the request (MAVIS_FINAL: a backend error), or it timed out; sent from the event loop as child_died() can run in mavis_send_in()
-static void answer_error(mavis_ctx *mcx, struct query *q, int result)
+// sent from the event loop, as child_died() can run in mavis_send_in()
+static void answer_later(mavis_ctx *mcx, struct query *q, int result)
 {
     q->result = result;
-    av_set(q->ac, AV_A_RESULT, AV_V_RESULT_ERROR);
-    if (result == MAVIS_TIMEOUT)
-	av_set(q->ac, AV_A_COMMENT, "timed out");
     RB_insert(mcx->outgoing, q);
     if (mcx->io_context_parent) {
 	io_sched_drop(mcx->io, mcx);
 	io_sched_add(mcx->io, mcx, (void *) answer_outgoing, 0, 0);
     }
+}
+
+// no child takes the request (MAVIS_FINAL: a backend error), or it timed out
+static void answer_error(mavis_ctx *mcx, struct query *q, int result)
+{
+    av_set(q->ac, AV_A_RESULT, AV_V_RESULT_ERROR);
+    if (result == MAVIS_TIMEOUT)
+	av_set(q->ac, AV_A_COMMENT, "timed out");
+    answer_later(mcx, q, result);
 }
 
 // a request too long for the child gets its answer, and the child takes the next one
@@ -827,7 +833,7 @@ static int fork_child(mavis_ctx *mcx, int i)
     return 0;
 }
 
-// -1: the request is too long for the buffer; it got a backend error, and the child is free
+// -1: the request is too long for the buffer; it failed, and the child is free
 static int start_query(struct context *ctx)
 {
     if (ctx && ctx->ac) {
@@ -842,7 +848,9 @@ static int start_query(struct context *ctx)
 	    q->ac = ctx->ac;
 	    ctx->ac = NULL;
 	    ctx->mcx->usage--;
-	    answer_error(ctx->mcx, q, MAVIS_FINAL);
+	    // the long values are client input (user name, passwords), not a backend failure
+	    av_set(q->ac, AV_A_RESULT, AV_V_RESULT_FAIL);
+	    answer_later(ctx->mcx, q, MAVIS_FINAL);
 	    return -1;
 	}
 	// child_died() takes a child with a counter below 2 as one that exited at its first request
