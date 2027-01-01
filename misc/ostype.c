@@ -40,7 +40,8 @@ char *ostypef(char *format, char *s, size_t len)
 
     len--;
     for (; *format && len; format++)
-	if (*format == '%')
+	// a % before another character, or at the end, stays as it is
+	if (*format == '%' && (format[1] == 'o' || format[1] == 'O' || format[1] == '%'))
 	    switch (*++format) {
 	    case 'o':
 		l = snprintf(t, len, "%s", ostype());

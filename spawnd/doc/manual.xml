@@ -393,7 +393,12 @@ acl accept ::1</screen>
               <listitem>
                 <para><literal>%O</literal> - compile-time OS type</para>
               </listitem>
+              <listitem>
+                <para><literal>%%</literal> - a <literal>%</literal></para>
+              </listitem>
             </itemizedlist>
+            <para>A <literal>%</literal> before another character, or at
+            the end of the path, stays as it is.</para>
             <para>The "OS type" string inserted is identical to the output
             of:</para>
             <screen xml:space="preserve">uname -srm | tr ' [:upper:]' '\-[:lower:]'</screen>

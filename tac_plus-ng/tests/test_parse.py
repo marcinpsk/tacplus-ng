@@ -1072,6 +1072,26 @@ class SpawndNegativeValues(unittest.TestCase):
                 self.assertEqual(code, 0, out)
 
 
+class SpawnExecPercent(unittest.TestCase):
+    """spawnd "exec": a % before another character, or at the end, stays in the path. Before, ostypef() dropped the %
+    and the character after it, and a % at the end made it read past the end of the value."""
+
+    def parse(self, value):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "exec.cfg")
+            with open(path, "w") as f:
+                f.write('id = spawnd {\nlisten = { port = 4949 }\nspawn { instances min = 1 exec = "%s" }\n}\n'
+                        "id = tac_plus-ng {\n}\n" % value)
+            return check(path)
+
+    def test_percent(self):
+        for value, path in (("%", "%"), ("/nonexistent/a%xb%%c", "/nonexistent/a%xb%c"), ("/nonexistent/%", "/nonexistent/%")):
+            with self.subTest(value=value):
+                code, out = self.parse(value)
+                self.assertGreater(code, 0, out)
+                self.assertIn("File %s doesn't appear to be executable" % path, out)
+
+
 # runs a program, prints the peak RSS of its children in KB
 PEAK_RSS = "import resource, subprocess, sys; subprocess.run(sys.argv[1:], stdout=subprocess.DEVNULL, " \
            "stderr=subprocess.DEVNULL); print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)"
