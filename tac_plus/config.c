@@ -1483,7 +1483,7 @@ static void parse_password(struct sym *sym, tac_user * user)
 {
     struct tac_acl *a = NULL;
     int negate = 0;
-    struct pwdat **pp;
+    struct pwdat **pp, *pw;
     enum pw_ix pw_ix = 0;
     int i;
 
@@ -1556,9 +1556,10 @@ static void parse_password(struct sym *sym, tac_user * user)
 
     for (pw_ix = 0; pw_ix < PW_MAVIS && ((pp[pw_ix] != passwd_deny_dflt) && (pp[pw_ix] != passwd_login_dflt) && (pp[pw_ix] != passwd_mavis_dflt)); pw_ix++);
 
-    pp[pw_ix] = parse_pw(sym, user->mem, 0);
+    pw = parse_pw(sym, user->mem, 0);
 
-    if (pw_ix < PW_MAVIS)
+    if (pw_ix < PW_MAVIS) {
+	pp[pw_ix] = pw;
 	for (i = 0; i < PW_MAVIS; i++)
 	    if (
 #ifdef SUPPORT_SENDAUTH
@@ -1566,6 +1567,7 @@ static void parse_password(struct sym *sym, tac_user * user)
 #endif
 		   ((pp[i] == passwd_deny_dflt) || (pp[i] == passwd_login_dflt) || (pp[i] == passwd_mavis_dflt)))
 		pp[i] = pp[pw_ix];
+    }
 }
 
 struct groups_s {
