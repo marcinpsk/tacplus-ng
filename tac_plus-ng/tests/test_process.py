@@ -837,7 +837,7 @@ if ctypes.CDLL(None, use_errno=True).epoll_ctl(ep, 2, fd, None):
 # LD_PRELOAD for spawnd (the process that the test started) or for its workers (FAIL_IN), after FAIL_AFTER calls and
 # FAIL_TIMES times (-1: each time): no epoll watch left (ENOSPC) for each listener, pipe, UDP socket or Unix datagram
 # socket with a path, or listen() fails; FAIL_CALLS gets the CLOCK_MONOTONIC time and the fd of each listen() call;
-# FAIL_MOD_DELAY: the milliseconds that each epoll_ctl(EPOLL_CTL_MOD) for a pipe (FAIL = "pipe") waits first
+# FAIL_MOD_DELAY (optional): the milliseconds that each epoll_ctl(EPOLL_CTL_MOD) for a pipe (FAIL = "pipe") waits first
 FAILING_CALLS = r"""
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -862,7 +862,8 @@ __attribute__((constructor)) static void init(void)
     active = strcmp(getenv("FAIL_IN"), "worker") ? spawnd : !spawnd;
     after = atoi(getenv("FAIL_AFTER"));
     times = atoi(getenv("FAIL_TIMES"));
-    mod_delay = atoi(getenv("FAIL_MOD_DELAY"));
+    const char *delay = getenv("FAIL_MOD_DELAY");
+    mod_delay = delay ? atoi(delay) : 0;
 }
 
 static int fail(void)
@@ -1042,6 +1043,28 @@ class FailingCalls:
         """[(CLOCK_MONOTONIC time, fd)] of the listen() calls (FAIL = "listen")."""
         with open(count + ".calls") as f:
             return [(float(t), int(fd)) for t, fd in (line.split() for line in f)]
+
+
+@unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
+class FailingCallsWrapper(unittest.TestCase):
+    """FAILING_CALLS in a process without FAIL_MOD_DELAY: the wrapper reads no delay and the process runs."""
+
+    def test_without_fail_mod_delay(self):
+        cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+        if not cc:
+            self.skipTest("no C compiler for the wrapper")
+        with tempfile.TemporaryDirectory() as tmp:
+            lib = os.path.join(tmp, "failing_calls.so")
+            with open(lib[:-3] + ".c", "w") as f:
+                f.write(FAILING_CALLS)
+            subprocess.run([cc, "-shared", "-fPIC", "-o", lib, lib[:-3] + ".c", "-ldl"], check=True)
+            env = {k: v for k, v in os.environ.items() if k != "FAIL_MOD_DELAY"}
+            env.update(LD_PRELOAD=lib, FAIL="pipe", FAIL_IN="spawnd", FAIL_AFTER="0", FAIL_TIMES="0",
+                       FAIL_PARENT=str(os.getpid()), FAIL_COUNT=os.path.join(tmp, "failing_calls"))
+            # the process tells whether the loader took the wrapper (a blank in the path splits LD_PRELOAD)
+            p = subprocess.run([sys.executable, "-c", "print('failing_calls.so' in open('/proc/self/maps').read())"],
+                               env=env, capture_output=True, timeout=60, check=False)
+        self.assertEqual((p.returncode, p.stdout), (0, b"True\n"), p.stderr.decode(errors="replace"))
 
 
 @unittest.skipUnless(LINUX, "the epoll set of spawnd is read through /proc")
