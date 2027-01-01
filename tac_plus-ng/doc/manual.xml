@@ -6628,7 +6628,7 @@ server: EAP-Success</screen>
               <entry>21</entry>
               <entry>2097152</entry>
               <entry>USERINPUT</entry>
-              <entry>Show user input (this may include passwords)</entry>
+              <entry>Show user input (this may include passwords) and the key in the packet dump</entry>
             </row>
             <row>
               <entry>31</entry>
@@ -6660,6 +6660,7 @@ server: EAP-Success</screen>
         <screen xml:space="preserve">debug = ALL USERINPUT</screen>
         <para>Be prepared to see plain text user passwords if you enable this
         option.</para>
+        <para>The <literal>PACKET</literal> debug output shows the key of each packet (the TACACS+ key or the RADIUS key) only with <literal>USERINPUT</literal>. Without <literal>USERINPUT</literal>, the line is <literal>key used: &lt;hidden&gt;</literal>. For a packet without a key, the line is <literal>key used: &lt;NULL&gt;</literal>.</para>
       </tip>
     </section>
   </section>

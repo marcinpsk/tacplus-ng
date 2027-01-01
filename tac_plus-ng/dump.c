@@ -211,10 +211,18 @@ char *summarise_outgoing_packet_type(tac_pak_hdr *hdr)
 #define DEBPACK session, LOG_DEBUG, DEBUG_PACKET_FLAG
 #define DEBHEX session, LOG_DEBUG, DEBUG_HEX_FLAG
 
+// the shared key only with USERINPUT, as the user input
+static char *key_used(tac_session *session)
+{
+    if (!session->ctx->key)
+	return "<NULL>";
+    return (session->debug & DEBUG_USERINPUT_FLAG) ? session->ctx->key->key : "<hidden>";
+}
+
 static void dump_header(tac_session *session, tac_pak_hdr *hdr, int bogus)
 {
     if (!(common_data.debug & DEBUG_TACTRACE_FLAG)) {
-	report(DEBPACK, "key used: %s", session->ctx->key ? session->ctx->key->key : "<NULL>");
+	report(DEBPACK, "key used: %s", key_used(session));
 
 	report_escaped(DEBPACK, "version: %d, type: %d, seq no: %d, flags: %s%sencrypted%s%s",
 		       hdr->version, hdr->type, hdr->seq_no,
@@ -458,7 +466,7 @@ static void rad_sanitize_pak(u_char *out, u_char *in, size_t len)
 void dump_rad_pak(tac_session *session, rad_pak_hdr *pkt)
 {
     if (!(common_data.debug & DEBUG_TACTRACE_FLAG) && !session->ctx->radius_1_1)
-	report(DEBPACK, "key used: %s", session->ctx->key ? session->ctx->key->key : "<NULL>");
+	report(DEBPACK, "key used: %s", key_used(session));
 
     report_escaped(DEBPACK, "%s---<start packet>---%s", common_data.font_green, common_data.font_plain);
     report_escaped(DEBHEX, "%spacket%s (len: %d):%s", common_data.font_red, common_data.font_plain, (int) ntohs(pkt->length), common_data.font_plain);
