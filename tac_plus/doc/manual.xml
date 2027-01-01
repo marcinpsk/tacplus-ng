@@ -966,11 +966,10 @@ line XX
               <emphasis>seconds</emphasis> seconds before returning a
               <emphasis role="underline">final</emphasis> authentication
               failure (password incorrect) message.</para>
-              <para>The <literal>max-attempts</literal> parameter limits the
-              number of <literal>Password:</literal> prompts per TACACS+
-              session at login. It currently defaults to <literal>1</literal>,
-              meaning that a typical login sequence with bad passwords would
-              look like:</para>
+              <para>The <literal>max-attempts</literal> parameter sets the
+              number of <literal>Password:</literal> prompts that follow a wrong password in a TACACS+
+              session at login. Without it (or with <literal>0</literal>), the daemon sends only the first <literal>Password:</literal> prompt.
+              A typical login sequence with bad passwords then looks like:</para>
               <screen xml:space="preserve"><emphasis role="bold">&gt;</emphasis> telnet 10.0.0.2
 <emphasis role="bold">Trying 10.0.0.2...
 Connected to 10.0.0.2.
@@ -998,9 +997,8 @@ Username:</emphasis> admin
 
 Connection closed by foreign host.</emphasis></screen>
               <para>Using, for example,</para>
-              <screen xml:space="preserve">password max-attempts = 3</screen>
-              <para>(the actual default in earlier versions was
-              <literal>4</literal>) would change this dialog to:</para>
+              <screen xml:space="preserve">password max-attempts = 2</screen>
+              <para>would change this dialog to:</para>
               <screen xml:space="preserve"><emphasis role="bold">&gt;</emphasis> telnet 10.0.0.2
 <emphasis role="bold">Trying 10.0.0.2...
 Connected to 10.0.0.2.
@@ -1613,7 +1611,7 @@ host = router { ... client realm = clients ... }</screen>
               =</literal> <emphasis>integer</emphasis> | <literal>backoff
               =</literal> <emphasis>seconds</emphasis> )</para>
               <para>The <literal>max-attempts</literal> option sets the
-              maximum number of <literal>Password:</literal> prompts per
+              number of <literal>Password:</literal> prompts that follow a wrong password in a
               session. Likewise, <literal>backoff</literal> specifies the
               (host-specific) delay before returning a <literal>Password
               incorrect.</literal> message and closing the session.</para>
