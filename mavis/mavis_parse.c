@@ -3583,11 +3583,7 @@ void mavis_setenv_parse(struct sym *sym, struct mavis_setenv **in, int *count)
 	raw_offset = as_written.tin - as_written.in;
 	// close the files that an include in this read opened and free its alias cursors; the read of sym opens them again
 	for (;;) {
-	    while (as_written.token_chain) {
-		struct token_chain *chain = as_written.token_chain->next;
-		free(as_written.token_chain);
-		as_written.token_chain = chain;
-	    }
+	    sym_free_alias_cursors(&as_written);
 	    if (!as_written.next)
 		break;
 	    struct sym *outer = as_written.next;

@@ -12020,6 +12020,14 @@ class SetenvType6(DaemonTestCase):
                               + "\ttype6-key = demo\n")
         self.assertEqual(self.child_value(d), "alicepw")
 
+    def test_value_from_an_alias(self):
+        """The read of the value as written stops inside the alias, so it frees the alias cursors of that read."""
+        module = self.module(TYPE6_ALICEPW).replace("setenv TACTEST_SECRET = '%s'" % TYPE6_ALICEPW,
+                                                    "setenv TACTEST_SECRET = SECRETVALUE")
+        d = self.start_daemon("\talias SECRETVALUE { '%s' setenv TACTEST_OTHER = x }\n" % TYPE6_ALICEPW + module
+                              + "\ttype6-key = demo\n")
+        self.assertEqual(self.child_value(d), "alicepw")
+
     def test_value_from_an_included_file(self):
         """The two reads of the value mapped the file at two addresses, so the value was not decrypted.
 
