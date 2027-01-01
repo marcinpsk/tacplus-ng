@@ -2464,6 +2464,23 @@ class Mavisd(DaemonTestCase):
                 sock.sendto(request(serial), path)
                 self.assertEqual(self.replies(sock), [serial])
 
+    def test_client_path_that_fills_sun_path(self):
+        """A client path of 108 bytes has no NUL in sun_path: Linux gives recvfrom() a length one byte above
+        sizeof(struct sockaddr_un), and sendto() refuses that length."""
+        path = self.start_mavisd()
+        name = os.path.join(self.tmp, "c" * (108 - len(self.tmp) - 1)).encode()
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.addCleanup(sock.close)
+        # Python binds no unix path of 108 bytes
+        libc = ctypes.CDLL(None, use_errno=True)
+        addr = ctypes.create_string_buffer(struct.pack("=H", socket.AF_UNIX) + name, 110)
+        self.assertEqual(libc.bind(sock.fileno(), addr, 110), 0, os.strerror(ctypes.get_errno()))
+        length = ctypes.c_uint(ctypes.sizeof(addr) + 16)
+        libc.getsockname(sock.fileno(), ctypes.create_string_buffer(length.value), ctypes.byref(length))
+        self.assertEqual(length.value, 111)
+        sock.sendto(request(b"full-path"), path)
+        self.assertEqual(self.replies(sock), [b"full-path"])
+
     def test_two_clients_with_the_same_serial(self):
         """Two clients send requests with the same serial; the back-end answers the first one after 1 s.
 

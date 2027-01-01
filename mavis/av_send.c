@@ -51,6 +51,11 @@ int av_send(av_ctx * ac, int sock, sockaddr_union * sa, socklen_t salen, struct 
 	buflen = blowfish_enc(blowfish, av_buffer, buflen + 1);
     }
 
+#ifdef AF_UNIX
+    // Linux: recvfrom() gives a path that fills sun_path one byte more, and sendto() refuses that length
+    if (sa->sa.sa_family == AF_UNIX && salen > (socklen_t) sizeof(struct sockaddr_un))
+	salen = (socklen_t) sizeof(struct sockaddr_un);
+#endif				/* AF_UNIX */
     ssize_t result = Sendto(sock, av_buffer->s, buflen, 0, &sa->sa, salen);
     memwipe(av_buffer, (size_t) buflen);
 
