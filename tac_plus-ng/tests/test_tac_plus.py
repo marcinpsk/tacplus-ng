@@ -1550,6 +1550,28 @@ class RegexMatchErrorFollow(TacPlusTestCase):
         self.assertEqual(self.connect().enable("", user="alice", port="tty0").status_name, "FOLLOW")
 
 
+class EnableLoginFollow(TacPlusTestCase):
+    """In a build with SUPPORT_FOLLOW, "enable = login" with a "follow" login password answers FOLLOW with its hosts."""
+
+    CONFIG = """
+	user = alice {
+		login = follow 192.0.2.2
+		enable = login
+	}
+"""
+
+    @classmethod
+    def setUpClass(cls):
+        if TAC_PLUS and not follow_build():
+            raise unittest.SkipTest("tac_plus without SUPPORT_FOLLOW")
+        super().setUpClass()
+
+    def test_enable(self):
+        r = self.connect().enable("", user="alice")
+        self.assertEqual((r.status_name, r.final.data), ("FOLLOW", b"192.0.2.2"), r.statuses)
+        self.assertEqual(self.connect().ascii_login("alice", "pw").status_name, "FOLLOW")
+
+
 class LongBackendProfile(TacPlusTestCase):
     """A back-end profile longer than 2 * MAX_INPUT_LINE_LEN parses as a short one."""
 
