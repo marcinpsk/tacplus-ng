@@ -2841,7 +2841,10 @@ backend backendtacplus
         Then, after a password change in the back-end, the old password can log in until the cache entry expires.
         The <literal>tacinfo_cache</literal> module keeps the successful INFO answers on disk. With the default <literal>hash</literal>,
         it also writes a successful AUTH answer to the file that INFO reads. When the module sees an INFO or AUTH answer that asks the user to change the password, it removes that file.
-        A password change does not remove these answers. A <literal>mavis cache timeout</literal> does not apply to them,
+        When the back-end accepts a password change (an ACK answer to a <literal>CHPW</literal> request), the module also makes all kept answers of the user old.
+        A password change that does not go through the module (for example a change directly in the back-end) does not,
+        and a change that times out does not either, also if the back-end made it.
+        A <literal>mavis cache timeout</literal> does not apply to these answers,
         but the <literal>user cache timeout</literal> of the module does (default: 120 seconds).
         Do not put a password into the profile of an INFO or AUTH answer.</para>
       <para>The key of a cached MAVIS user is the user name and the module chain. The key does not include the device.

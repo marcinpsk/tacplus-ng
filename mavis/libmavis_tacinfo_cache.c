@@ -582,7 +582,8 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
     if (!t || strcmp(t, AV_V_TYPE_TACPLUS))
 	return MAVIS_DOWN;
     t = av_get(*ac, AV_A_TACTYPE);
-    if (!t || (strcmp(t, AV_V_TACTYPE_AUTH) && strcmp(t, AV_V_TACTYPE_INFO) && strcmp(t, AV_V_TACTYPE_HOST) && strcmp(t, AV_V_TACTYPE_DACL) && strcmp(t, AV_V_TACTYPE_MAB)))
+    if (!t || (strcmp(t, AV_V_TACTYPE_AUTH) && strcmp(t, AV_V_TACTYPE_INFO) && strcmp(t, AV_V_TACTYPE_HOST) && strcmp(t, AV_V_TACTYPE_DACL) && strcmp(t, AV_V_TACTYPE_MAB)
+	       && strcmp(t, AV_V_TACTYPE_CHPW)))
 	return MAVIS_DOWN;
 
     char taint[TAINT_NAME_SIZE], gen[TAINT_GEN_LEN + 1];
@@ -606,8 +607,8 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
 	}
     }
     get_hash(mcx, *ac, gen, mcx->hashfile + 3);
-    // AUTH reads no file, but mavis_recv_out() writes its answer
-    if (!strcmp(t, AV_V_TACTYPE_AUTH) || no_cache) {
+    // AUTH reads no file, but mavis_recv_out() writes its answer; CHPW reads no file, its ACK is a removal
+    if (!strcmp(t, AV_V_TACTYPE_AUTH) || !strcmp(t, AV_V_TACTYPE_CHPW) || no_cache) {
 	pending_add(mcx, *ac, mcx->hashfile + 3, taint, no_cache);
 	DebugOut(DEBUG_MAVIS);
 	return MAVIS_DOWN;
@@ -701,7 +702,8 @@ static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
     char *tactype = av_get(*ac, AV_A_TACTYPE);
     int mab_verdict = tactype && !strcmp(tactype, AV_V_TACTYPE_MAB) && av_get(*ac, AV_A_VERDICT);
     // a removal only costs a backend request, so it does not need the identity of the request
-    int removal = av_get(*ac, AV_A_PASSWORD_MUSTCHANGE) || match == PENDING_OTHER || mab_verdict;
+    int removal = av_get(*ac, AV_A_PASSWORD_MUSTCHANGE) || match == PENDING_OTHER || mab_verdict
+	|| (tactype && !strcmp(tactype, AV_V_TACTYPE_CHPW));
     // an answer to a request before a removal for the user gets the name of the old generation
     int store = !removal && match == PENDING_SAME && !no_write && !taint_failed_has(mcx, taint);
     // the file content before the switch: the av_*() calls can write debug output

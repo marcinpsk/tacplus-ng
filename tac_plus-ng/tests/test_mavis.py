@@ -7365,6 +7365,63 @@ class TacinfoCacheMustChange(DaemonTestCase):
         self.assertEqual([e["type"] for e in stub.requests()], ["INFO"])
 
 
+class TacinfoCachePasswordChange(DaemonTestCase):
+    """A password change (CHPW) that the backend accepts makes the kept answers of the user old.
+
+    tacinfo_cache gave CHPW to the backend and did not look at the answer. An INFO answer with a
+    password in its profile stayed in the cache file: the old password still logged in from the cache
+    file, here in a realm with "login backend = mavis prefetch".
+    """
+
+    CONFIG = None
+    OLD = {"password": "old", "profile": "{ password login = clear old }"}
+    NEW = {"password": "new", "profile": "{ password login = clear new }"}
+
+    def start(self):
+        """The first login in "dev" keeps the INFO answer with the old password."""
+        cache = tempfile.mkdtemp(prefix="tacinfo-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, cache)
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
+        d = self.start_daemon('\tmavis module = tacinfo_cache { directory = "%s" }\n' % cache + Stub.module(childs=(1, 1))
+                              + backend + PERMIT + "\trealm dev { login backend = mavis prefetch }\n", listen={"dev": "realm = dev"})
+        stub = Stub(d)
+        stub.set(users={"alice": self.OLD})
+        with d.connect(listener="dev") as c:
+            self.assertEqual(c.ascii_login("alice", "old").status_name, "PASS")
+        return d, stub
+
+    @staticmethod
+    def change(d, stub, old):
+        """The password change dialog in the default realm: it sends CHPW. The CHPW answer has no profile."""
+        stub.set(users={"alice": {"password": "old", "new_password": "new"}})
+        with d.connect() as c:
+            return c.ascii_login("alice", "", data=[old, "new", "new"]).status_name
+
+    @staticmethod
+    def logins(d):
+        """A login in "dev" with the old password, then with the new one."""
+        statuses = []
+        for password in ("old", "new"):
+            with d.connect(listener="dev") as c:
+                statuses.append(c.ascii_login("alice", password).status_name)
+        return statuses
+
+    def test_change_makes_the_kept_answer_old(self):
+        d, stub = self.start()
+        self.assertEqual(self.change(d, stub, "old"), "PASS")
+        stub.set(users={"alice": self.NEW})
+        self.assertEqual(self.logins(d), ["FAIL", "PASS"], "the old password logged in from the cache file")
+        self.assertEqual([(e["type"], e["realm"]) for e in stub.requests()],
+                         [("INFO", "dev"), ("CHPW", "default"), ("INFO", "dev")])
+
+    def test_failed_change_keeps_the_answer(self):
+        """The backend refuses the change: the password stays, and the logins use the kept answer."""
+        d, stub = self.start()
+        self.assertEqual(self.change(d, stub, "wrong"), "FAIL")
+        self.assertEqual(self.logins(d), ["PASS", "FAIL"])
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("INFO", "ACK"), ("CHPW", "NAK")])
+
+
 class TacinfoCacheUserTaint(DaemonTestCase):
     """A must-change answer makes all kept answers of the user old, also for answers that come later and other processes.
 
