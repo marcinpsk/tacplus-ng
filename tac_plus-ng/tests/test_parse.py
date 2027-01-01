@@ -851,6 +851,41 @@ class PathListener(unittest.TestCase):
                     self.assertIn("a listener address or path must not be empty", out)
 
 
+class FileMode(unittest.TestCase):
+    """A listener "mode" and "umask" (and the other options that parse_umask() reads) are octal numbers from 0 to 0777."""
+
+    VALUES = (("0668", False), ("01000", False), ("0x1ff", False), ("+660", False), ("-1", False), ('"0660 "', False),
+              ("040000000000", False), ('""', False), ("0", True), ("660", True), ("0777", True))
+
+    def parse(self, text):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "mode.cfg")
+            with open(path, "w") as f:
+                f.write(text)
+            return check(path)
+
+    def test_listener_mode(self):
+        for value, valid in self.VALUES:
+            with self.subTest(value=value):
+                code, out = self.parse('id = spawnd {\nlisten = { path = "/run/tac.sock" mode = %s }\n}\nid = tac_plus-ng {\n}\n'
+                                       % value)
+                if valid:
+                    self.assertEqual(code, 0, out)
+                else:
+                    self.assertGreater(code, 0, out)
+                    self.assertIn("(an octal number from 0 to 0777)", out)
+
+    def test_umask(self):
+        for value, valid in self.VALUES:
+            with self.subTest(value=value):
+                code, out = self.parse("id = spawnd {\nlisten = { port = 4949 }\n}\nid = tac_plus-ng {\numask = %s\n}\n" % value)
+                if valid:
+                    self.assertEqual(code, 0, out)
+                else:
+                    self.assertGreater(code, 0, out)
+                    self.assertIn("(an octal number from 0 to 0777)", out)
+
+
 class NulEscape(unittest.TestCase):
     """A NUL byte in the configuration (also from an escape) is a parse error: options used only the text before it."""
 

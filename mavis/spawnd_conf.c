@@ -142,6 +142,7 @@ static void parse_listen(struct sym *sym)
     ctx->protocol = IPPROTO_TCP;
     ctx->uid = (uid_t) -1;	// not set: no chown() of the path
     ctx->gid = (gid_t) -1;
+    ctx->mode = 0755;
 #if defined(VRF_RTABLE) || defined(VRF_SETFIB)
     ctx->vrf_id = -1;		// no "vrf": the socket keeps the routing table of the process
 #endif
