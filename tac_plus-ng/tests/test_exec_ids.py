@@ -10,11 +10,12 @@ import os
 import pwd
 import socket
 import subprocess
+import tempfile
 import time
 import unittest
 
 from tactest import LINUX, SYSLOG, DaemonError, DaemonTestCase, Stub, Syslog, needs_syslog, syslog_outside
-from tactest.daemon import SYSCALL_MACHINE
+from tactest.daemon import SYSCALL_MACHINE, parse_only
 from test_mavis import BACKEND, PERMIT
 from test_spawnd_role import (ARCH, BPF_JEQ_K, BPF_LD_W_ABS, BPF_RET_K, PR_SET_NO_NEW_PRIVS, PR_SET_SECCOMP,
                               SECCOMP_MODE_FILTER, SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO, SockFilter, SockFprog)
@@ -422,3 +423,50 @@ class ExternalChildIds(DaemonTestCase):
         (request,) = stub.requests("AUTH", "alice")
         assert_keeps_ids(self, request["pid"])
         wait_for_log(self, log, b"The user and group ids stay 1:1: the change to " + change)
+
+
+@unittest.skipUnless(LINUX, "a user and mount namespace gives the user and group files")
+class PathListenerIds(unittest.TestCase):
+    def test_reserved_id_is_a_parse_error(self):
+        """A listener user or group with the id (uid_t) -1: lchown() takes it as "no change", so spawnd refuses it."""
+        uid, gid = os.geteuid(), os.getegid()
+        for db, line, keyword, what, ids in (("group", "reserved:x:4294967295:\n", "groupid", "group", (RESERVED,)),
+                                             ("passwd", "reserved:x:4294967295:0::/:/bin/false\n", "userid", "user",
+                                              (RESERVED, 0)),
+                                             ("passwd", "reserved:x:0:4294967295::/:/bin/false\n", "userid", "group",
+                                              (0, RESERVED))):
+            with self.subTest(db=db, line=line), tempfile.TemporaryDirectory() as tmp:
+                source, cfg = os.path.join(tmp, db), os.path.join(tmp, "ids.cfg")
+                with open(source, "w") as f:
+                    f.write(line)
+                with open(cfg, "w") as f:
+                    f.write('id = spawnd {\nlisten = { path = "%s" %s = reserved }\n}\nid = tac_plus-ng {\n}\n'
+                            % (os.path.join(tmp, "sock"), keyword))
+
+                def namespace():
+                    try:
+                        new_user_namespace(0, uid, gid, CLONE_NEWNS)
+                        checked(LIBC.mount(source.encode(), ("/etc/" + db).encode(), None, MS_BIND, None), "mount")
+                    except OSError as e:
+                        os._exit(77 if e.errno in NAMESPACE_REFUSED else 100 + min(e.errno or 0, 155))
+
+                def probe():
+                    namespace()
+                    try:  # a name service other than the files (a cache) may not see the mounted file
+                        if db == "group":
+                            seen = (grp.getgrnam("reserved").gr_gid,)
+                        else:
+                            seen = pwd.getpwnam("reserved")[2:4]
+                    except KeyError:
+                        os._exit(78)
+                    if tuple(i & RESERVED for i in seen) != ids:  # Python gives (uid_t) -1 as -1
+                        os._exit(78)
+
+                p = subprocess.run(["true"], preexec_fn=probe, timeout=30, check=False)
+                if p.returncode in (77, 78):
+                    self.skipTest("no user and mount namespace here" if p.returncode == 77 else
+                                  "the name service does not see the mounted file")
+                self.assertEqual(p.returncode, 0, "namespace probe")
+                code, out = parse_only(cfg, preexec_fn=namespace)
+                self.assertGreater(code, 0, out)
+                self.assertIn("%s id 4294967295 is not valid" % what, out)

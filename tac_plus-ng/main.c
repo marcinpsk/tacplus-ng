@@ -739,9 +739,11 @@ static int haproxy_autodetect(int s, struct scm_data_accept_ext *sd_ext)
 	if (getpeername(s, &peer.sa, &peer_len))
 	    return 0;
 	struct in6_addr a = { 0 };
-	su_ptoh(&peer, &a);
-	check_aggregate(sd_ext->realm, &a, S_device);
-	tac_host *h = radix_lookup(rxt, &a, NULL);
+	tac_host *h = NULL;
+	if (!su_ptoh(&peer, &a)) {	// the peer of a Unix socket has no IP address: no device
+	    check_aggregate(sd_ext->realm, &a, S_device);
+	    h = radix_lookup(rxt, &a, NULL);
+	}
 	if (h)
 	    complete_host(h);
 	else
@@ -2149,11 +2151,11 @@ static void accept_control_common(int s, struct scm_data_accept_ext *sd_ext, soc
 	device_addr = &peer;
 
     su_convert(device_addr, AF_INET);
-    su_ptoh(device_addr, &ctx->device_addr);
+    int no_addr = su_ptoh(device_addr, &ctx->device_addr);	// the peer of a Unix socket has no IP address: host unknown
 
     tac_host *h = NULL;
     radixtree_t *rxt = lookup_hosttree(r);
-    if (rxt) {
+    if (rxt && !no_addr) {
 	struct in6_addr agg_addr = ctx->device_addr;
 	check_aggregate(r, &agg_addr, S_device);
 	h = radix_lookup(rxt, &agg_addr, NULL);

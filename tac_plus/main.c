@@ -516,7 +516,7 @@ static void accept_control_common(int s, struct scm_data_accept *sd, sockaddr_un
     tac_host *arr[129], *h = NULL;
     int i;
     int arr_min = 0, arr_max = 0;
-    struct in6_addr addr;
+    struct in6_addr addr = { 0 };
     tac_realm *r;
     char rs[sizeof(realm) + 20];
 
@@ -540,7 +540,7 @@ static void accept_control_common(int s, struct scm_data_accept *sd, sockaddr_un
     fcntl(s, F_SETFL, O_NONBLOCK);
 
     su_convert(fromp, AF_INET);
-    su_ptoh(fromp, &addr);
+    int no_addr = su_ptoh(fromp, &addr);	// the peer of a Unix socket has no IP address: host unknown
 
     memset(arr, 0, sizeof(arr));
 
@@ -554,7 +554,7 @@ static void accept_control_common(int s, struct scm_data_accept *sd, sockaddr_un
     else
 	*rs = 0;
 
-    if (radix_lookup(r->hosttree, &addr, (void *) arr)) {
+    if (!no_addr && radix_lookup(r->hosttree, &addr, (void *) arr)) {
 
 	for (arr_max = 0; arr_max < 129 && arr[arr_max]; arr_max++);
 	arr_max--;
@@ -579,7 +579,7 @@ static void accept_control_common(int s, struct scm_data_accept *sd, sockaddr_un
 
     f = su_ntoa(fromp, afrom, sizeof(afrom)) ? afrom : "<unknown>";
 
-    if (h || r->key) {
+    if ((h || r->key) && !no_addr) {	// the key of the realm takes no peer without an address either
 	int priv_lvl, enable_implied[TAC_PLUS_PRIV_LVL_MAX + 1];
 	struct context *ctx = new_context(common_data.io, r);
 	int hc = 1;

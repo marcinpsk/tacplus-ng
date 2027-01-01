@@ -462,7 +462,6 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur __attribute__((unused))
     int s = -1, min, min_i, res, flags;
     int one = 1;
     int iteration_cur = 0;
-    struct in6_addr addr;
     sockaddr_union remote_su = { 0 };
     struct scm_data_accept *sd = NULL;
     // the send queues
@@ -557,7 +556,7 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur __attribute__((unused))
 	}
 
 	if (!spawnd_acl_check(&remote_su)) {
-	    char buf[INET6_ADDRSTRLEN];
+	    char buf[256];	// a Unix peer from inetd: su_ntoa() gives NULL for a path that does not fit
 	    close(s);
 	    if (errno != EAGAIN && errno != EWOULDBLOCK)
 		logerr("connection attempt from [%s] rejected", su_ntoa(&remote_su, buf, (socklen_t) sizeof(buf)));
@@ -616,7 +615,6 @@ void spawnd_accepted(struct spawnd_context *ctx, int cur __attribute__((unused))
     if (!common_data.singleprocess)
 	while (common_data.servers_cur < common_data.servers_min)
 	    spawnd_add_child();
-    su_ptoh(&remote_su, &addr);
 
     if (common_data.singleprocess) {
 	if (ctx->socktype == SOCK_DGRAM) {

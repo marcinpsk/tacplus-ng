@@ -454,7 +454,7 @@ void report_cfg_error(int, int, char *, ...)
 void parse_debug(struct sym *, u_int *);
 int parse_comma(struct sym *);
 
-void parse_userid(struct sym *, uid_t *, gid_t *);
+int parse_userid(struct sym *, uid_t *, gid_t *);
 void parse_groupid(struct sym *, gid_t *);
 void parse_umask(struct sym *, mode_t *);
 

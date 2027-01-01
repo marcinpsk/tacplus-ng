@@ -18,8 +18,8 @@ import time
 import unittest
 from unittest import mock
 
-from tactest import (GROUP_DB, LINUX, DaemonTestCase, Stub, Syslog, config, crypto, features, needs_loopback_net, needs_syslog,
-                     prefix, run_with_group_db, sample, syslog_outside)
+from tactest import (GROUP_DB, LINUX, Connection, DaemonTestCase, Stub, Syslog, config, crypto, features, needs_loopback_net,
+                     needs_syslog, prefix, run_with_group_db, sample, syslog_outside)
 from tactest.daemon import cpu_seconds, parse_only, proc_stat, sanitizers
 from tactest.failing_alloc import FailingAlloc
 from tactest.tacacs import (ACCT_FLAG_STOP, AUTHEN_SVC_ENABLE, AUTHEN_SVC_PPP, AUTHEN_TYPE_ASCII, AUTHEN_TYPE_MSCHAP, AUTHEN_TYPE_MSCHAPV2,
@@ -71,6 +71,27 @@ class BackendEnvironment(TacPlusTestCase):
             names = f.read().splitlines()
         self.assertIn(b"ASAN_OPTIONS", names, "the environment of the backend")
         self.assertNotIn(b"SPAWND_SECRET", names)
+
+
+class PathListener(TacPlusTestCase):
+    def test_unix_peer_is_an_unknown_host(self):
+        """The peer of a Unix socket has no IP address: "::/0" does not match it, and tac_plus rejects it. Before, the host
+        lookup read an address that was not set, and "::/0" matched it."""
+        tmp = tempfile.mkdtemp(prefix="tactest-path-", dir="/tmp")  # sun_path has 108 bytes
+        self.addCleanup(shutil.rmtree, tmp)
+        user = "\tuser = alice {\n\t\tpap = clear alicepw\n\t}\n"
+        # a host that matches each address, and a key of the realm, which takes an unknown host
+        for name, body in (("host", "\thost = anyip {\n\t\taddress = ::/0\n\t\tkey = $key\n\t}\n" + user),
+                           ("realm", "\tkey = $key\n" + user)):
+            with self.subTest(key=name):
+                path = os.path.join(tmp, name)
+                self.start_daemon(body, spawnd='\tlisten = { path = "%s" }\n' % path)
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    s.connect(path)
+                    c = Connection(("127.0.0.1", 0), "tactest", sock=s, timeout=10.0)
+                    c.tls, c.key = False, b"tactest"  # sock= is for TLS sockets; this one is plain
+                    with self.assertRaises((Closed, ConnectionError)):
+                        c.pap("alice", "alicepw")
 
 
 class Smoke(TacPlusTestCase):
