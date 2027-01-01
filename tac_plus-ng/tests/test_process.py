@@ -2894,12 +2894,17 @@ class ListenerAtTheStart(DaemonTestCase):
         self.assertLess(len(path), 108)  # sun_path
         return path, '\tlisten { path = "%s" haproxy = yes %s }\n' % (path, options)
 
+    def assert_once(self, log, line, start=0):
+        """line is in one message after message start."""
+        messages = log.messages[start:]
+        self.assertEqual(sum(line.encode() in m for m in messages), 1, "%r in %r" % (line, messages))
+
     def wait_syslog(self, log, line, start=0):
         """Wait for the line after message start; after two more retries (bind retry delay = 1), still one line."""
-        lines = lambda: sum(line.encode() in m for m in log.messages[start:])  # noqa: E731
-        wait_for(self, lambda: lines(), lambda: "%r not in %r" % (line, log.messages[start:]))
+        wait_for(self, lambda: any(line.encode() in m for m in log.messages[start:]),
+                 lambda: "%r not in %r" % (line, log.messages[start:]))
         select.select([], [], [], 2.5)
-        self.assertEqual(lines(), 1, "%r in %r" % (line, log.messages[start:]))
+        self.assert_once(log, line, start)
 
     def wait_path_listening(self, d, path):
         """The line of the bind comes before listen()."""
@@ -2917,6 +2922,7 @@ class ListenerAtTheStart(DaemonTestCase):
         self.wait_syslog(log, "bind to %s failed. Will retry every 1 seconds." % path)
         os.mkdir(os.path.dirname(path))
         self.wait_syslog(log, "bind to [%s]:0 succeeded" % path)
+        self.assert_once(log, "bind to %s failed" % path)  # the bind line comes after each line of a failed retry
         self.wait_path_listening(d, path)
         self.answers(path)
         self.assertEqual([m for m in log.messages if b"(null)" in m], [])
@@ -2937,6 +2943,7 @@ class ListenerAtTheStart(DaemonTestCase):
         self.wait_syslog(log, failed)
         os.mkdir(os.path.dirname(path))
         self.wait_syslog(log, bound)
+        self.assert_once(log, failed)  # the bind line comes after each line of a failed retry
         start = len(log.messages)
         with d.connect() as c:
             self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
@@ -2945,6 +2952,7 @@ class ListenerAtTheStart(DaemonTestCase):
         self.wait_syslog(log, failed, start)
         os.mkdir(os.path.dirname(path))
         self.wait_syslog(log, bound, start)
+        self.assert_once(log, failed, start)
         self.wait_path_listening(d, path)  # no login: it would fill the user limit and close the listeners again
 
 
