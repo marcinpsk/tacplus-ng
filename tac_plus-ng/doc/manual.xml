@@ -3536,7 +3536,7 @@ A <literal>motd banner</literal> set by a script (see "Access Control Lists") ta
               <row>
                 <entry>9</entry>
                 <entry>512</entry>
-                <entry>Ignore the request authenticator when calcuculating a RADIUS Accounting-Response Message-Authenticator.</entry>
+                <entry>Ignore the request authenticator when calculating a RADIUS Accounting-Response Message-Authenticator. An Accounting-Response to a Status-Server request keeps the Request Authenticator (RFC 5997).</entry>
               </row>
             </tbody>
           </tgroup>
