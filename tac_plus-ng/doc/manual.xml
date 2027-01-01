@@ -3343,10 +3343,10 @@ user ... {
               <literal>reject banner =</literal>
               <emphasis>string</emphasis>
             </para>
-            <para>The <literal>reject banner</literal> gets displayed in
-                place of the welcome message if a connection was rejected by
-                an <literal>access</literal> ACL defined at device, user or
-                group level.</para>
+            <para>The daemon sends the <literal>reject banner</literal> as
+                the message of a reply that rejects a user that it knows.
+                Examples are a wrong password (not for CHAP and MS-CHAP), and a device <literal>script</literal>
+                or a realm <literal>ruleset</literal> that denies the user. The last reply of a failed ASCII login dialog has the <literal>PASSWORD_INCORRECT</literal> (or <literal>RESPONSE_INCORRECT</literal>) message and the <literal>failed authentication banner</literal> instead. This does not apply to an ASCII login with the password in the START packet (<literal>bug compatibility</literal> bit 0): it gets the <literal>reject banner</literal>.</para>
             <para>These configurations will be accepted at realm level, too.</para>
           </listitem>
           <listitem>
