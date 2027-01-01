@@ -2899,6 +2899,11 @@ class ListenerAtTheStart(DaemonTestCase):
         messages = log.messages[start:]
         self.assertEqual(sum(line.encode() in m for m in messages), 1, "%r in %r" % (line, messages))
 
+    def assert_failed_once(self, log, path, start=0):
+        """One failed bind of path after message start: the line of the error and the line of the path."""
+        self.assert_once(log, "bind (", start)
+        self.assert_once(log, "bind to %s failed" % path, start)
+
     def wait_syslog(self, log, line, start=0):
         """Wait for the line after message start; after two more retries (bind retry delay = 1), still one line."""
         wait_for(self, lambda: any(line.encode() in m for m in log.messages[start:]),
@@ -2922,7 +2927,7 @@ class ListenerAtTheStart(DaemonTestCase):
         self.wait_syslog(log, "bind to %s failed. Will retry every 1 seconds." % path)
         os.mkdir(os.path.dirname(path))
         self.wait_syslog(log, "bind to [%s]:0 succeeded" % path)
-        self.assert_once(log, "bind to %s failed" % path)  # the bind line comes after each line of a failed retry
+        self.assert_failed_once(log, path)  # the bind line comes after each line of a failed retry
         self.wait_path_listening(d, path)
         self.answers(path)
         self.assertEqual([m for m in log.messages if b"(null)" in m], [])
@@ -2943,7 +2948,7 @@ class ListenerAtTheStart(DaemonTestCase):
         self.wait_syslog(log, failed)
         os.mkdir(os.path.dirname(path))
         self.wait_syslog(log, bound)
-        self.assert_once(log, failed)  # the bind line comes after each line of a failed retry
+        self.assert_failed_once(log, path)  # the bind line comes after each line of a failed retry
         start = len(log.messages)
         with d.connect() as c:
             self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
@@ -2952,7 +2957,7 @@ class ListenerAtTheStart(DaemonTestCase):
         self.wait_syslog(log, failed, start)
         os.mkdir(os.path.dirname(path))
         self.wait_syslog(log, bound, start)
-        self.assert_once(log, failed, start)
+        self.assert_failed_once(log, path, start)
         self.wait_path_listening(d, path)  # no login: it would fill the user limit and close the listeners again
 
 
