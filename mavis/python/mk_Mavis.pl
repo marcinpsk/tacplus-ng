@@ -90,12 +90,13 @@ class Mavis:
 		print("=" + str(verdict))
 		sys.stdout.flush()
 
-	def valid(self):
+	def valid(self, user_name=True):
+		# user_name=False: AV_A_USER holds another name (HOST, DACL), which has no character check
 		if not AV_A_USER in self.av_pairs:
 			self.write(MAVIS_FINAL, AV_V_RESULT_FAIL, "User not set.")
 			return False
 
-		if re.match(r'\\(|\\)|,|\\||&|=|\\*', self.av_pairs[AV_A_USER]):
+		if user_name and re.search(r'\\(|\\)|,|\\||&|=|\\*', self.av_pairs[AV_A_USER]):
 			# a user name that this module cannot look up: the next module, if any, decides
 			self.write(MAVIS_DOWN, AV_V_RESULT_NOTFOUND, None)
 			return False

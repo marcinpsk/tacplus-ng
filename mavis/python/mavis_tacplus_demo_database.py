@@ -55,7 +55,7 @@ while True:
 		D.write(MAVIS_DOWN, D.av_pairs.get(AV_A_RESULT), None)
 		continue
 
-	if not D.valid():
+	if not D.valid(user_name=not (D.is_tacplus_host or D.is_tacplus_dacl)):
 		continue
 
 	if D.is_tacplus_host:
