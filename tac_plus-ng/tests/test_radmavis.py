@@ -570,6 +570,17 @@ class RadiusTests(FailedLogin, NoCoreFiles):
         with a.connect() as c:
             self.assertEqual(c.pap("carol", "carolpw").status_name, "PASS")
 
+    def test_dictionary_without_the_password_attribute(self):
+        """radcli refuses the password when its dictionary has no attribute 2: a backend error, not a failed login,
+        so the fallback opens."""
+        with open(RADCLI_DICTIONARY) as f:
+            lines = [line for line in f if not re.match(r"ATTRIBUTE\s+\S+\s+2\s", line)]
+        _, a = self.start_pair(dictionary=self.scratch_file("dictionary", "".join(lines)))
+        with a.connect() as c:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "FAIL")
+        with a.connect() as c:
+            self.assertEqual(c.pap("rescue", "rescuepw").status_name, "PASS")
+
     def test_pap_over_tcp(self):
         """RADIUS/TCP (RFC 6613) on the TACACS+ port of B. radcli sends no Message-Authenticator here either."""
         _, a = self.start_pair(transport="tcp")

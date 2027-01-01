@@ -253,9 +253,11 @@ int main(int argc, char **argv)
 	    }
 	    // MFA: the RADIUS server asks the user for the second factor, as with radmavis-mt
 	    char *radius_pass = mfa ? "push" : pass;
-	    // a value that does not fit a RADIUS attribute (user name over 253 bytes) fails the login: no request without it
-	    if (user && radius_pass && rc_avpair_add(rh, &send, PW_USER_NAME, user, -1, 0)
-		&& rc_avpair_add(rh, &send, PW_USER_PASSWORD, radius_pass, -1, 0)) {
+	    // a missing value, or one longer than a RADIUS attribute, fails the login; a refused add is a backend error
+	    int fits = user && radius_pass && strlen(user) <= AUTH_STRING_LEN && strlen(radius_pass) <= AUTH_STRING_LEN;
+	    int added = fits && rc_avpair_add(rh, &send, PW_USER_NAME, user, -1, 0)
+		&& rc_avpair_add(rh, &send, PW_USER_PASSWORD, radius_pass, -1, 0);
+	    if (added) {
 		service = PW_AUTHENTICATE_ONLY;
 		rc_avpair_add(rh, &send, PW_SERVICE_TYPE, &service, -1, 0);
 #ifdef WITH_RADCLI
@@ -297,7 +299,7 @@ int main(int argc, char **argv)
 		}
 
 	    } else
-		result = REJECT_RC;
+		result = fits ? ERROR_RC : REJECT_RC;
 
 	    if (pass && !(mfa && result == OK_RC))
 		printf("%d %s\n", AV_A_PASSWORD, pass);
