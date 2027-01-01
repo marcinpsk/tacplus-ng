@@ -1741,6 +1741,7 @@ void complete_host(tac_host *h)
 	HS(map_pap_to_login, TRISTATE_DUNNO);
 	HS(try_mavis, TRISTATE_DUNNO);
 	HS(haproxy_autodetect, TRISTATE_DUNNO);
+	HS(radius_proxy, TRISTATE_DUNNO);
 	HS(password_expiry_warning, 0);
 #ifdef WITH_DNS
 	HS(lookup_revmap_nas, TRISTATE_DUNNO);

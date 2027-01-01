@@ -206,6 +206,7 @@ struct tac_host {
 	BISTATE(skip_parent_script);
 	BISTATE(has_address);	/* an address of the device is in the hosttree of its realm */
 	TRISTATE(haproxy_autodetect);
+	TRISTATE(radius_proxy);	/* NAS-IP-Address and NAS-IPv6-Address may select another device */
 #ifdef WITH_SSL
 	TRISTATE(tls_peer_cert_san_validation);
 	TRISTATE(tls_peer_cert_cn_validation);

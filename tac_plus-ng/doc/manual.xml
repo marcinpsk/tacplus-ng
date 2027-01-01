@@ -3065,6 +3065,13 @@ tacacs-server host 192.168.0.1 single-connection key your key here</screen>
           <para>The RADIUS secret can be set using this directive.</para>
         </listitem>
         <listitem>
+          <para><literal>radius.proxy =</literal> ( <literal>yes</literal> | <literal>no</literal> )</para>
+          <para>Lets a RADIUS request from this device select another device. Defaults to <literal>no</literal>. A child device inherits this setting from its parent device. You can also set it in realm context: it then applies to each device of the realm that does not set it, and a child realm inherits it.</para>
+          <para>With <literal>yes</literal>, the <literal>NAS-IP-Address</literal> or <literal>NAS-IPv6-Address</literal> attribute of a RADIUS request selects the device of that address in the realm. The configuration of that device then applies to the request. The RADIUS key of the device that sent the request still checks the request and signs the reply. Set <literal>yes</literal> only for a device that sends requests for other devices, for example a RADIUS proxy.</para>
+          <para>With <literal>no</literal>, the configuration of the device that sent the request applies. The attribute still sets the device address in the logs (<literal>${device.address}</literal>). The <literal>PACKET</literal> debug output shows each address that the daemon did not use to select a device.</para>
+          <para>Upgrade step: earlier versions let each device select another device with these attributes. After the upgrade, add <literal>radius.proxy = yes</literal> to the device of each RADIUS proxy that sends requests for other devices.</para>
+        </listitem>
+        <listitem>
           <para>
             <literal>address =</literal>
             <emphasis>cidr</emphasis>
