@@ -2452,8 +2452,11 @@ user = marc {
     client = deny customer3</screen>
                 <para>If the <literal>regex</literal> keyword is used,
                 <emphasis>string</emphasis> is expected to be a valid regular
-                expression. The regular expression applies to the NAC
-                address as the NAS sends it, also to an IP address.
+                expression. A <literal>client regex</literal> directive
+                takes one regular expression, not a list: use one directive
+                for each regular expression. The regular expression applies
+                to the NAC address as the NAS sends it, also to an IP
+                address.
                 Regular expression search is expensive. Example for regular
                 expression client matching:</para>
                 <screen xml:space="preserve">    # if compiled with PCRE:
