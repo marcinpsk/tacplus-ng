@@ -2894,12 +2894,12 @@ class ListenerAtTheStart(DaemonTestCase):
         self.assertLess(len(path), 108)  # sun_path
         return path, '\tlisten { path = "%s" haproxy = yes %s }\n' % (path, options)
 
-    def wait_syslog(self, log, line, count=1):
-        """Wait for count lines; after two more retries (bind retry delay = 1), still count lines."""
-        lines = lambda: sum(line.encode() in m for m in log.messages)  # noqa: E731
-        wait_for(self, lambda: lines() >= count, lambda: "%d x %r not in %r" % (count, line, log.messages))
+    def wait_syslog(self, log, line, start=0):
+        """Wait for the line after message start; after two more retries (bind retry delay = 1), still one line."""
+        lines = lambda: sum(line.encode() in m for m in log.messages[start:])  # noqa: E731
+        wait_for(self, lambda: lines(), lambda: "%r not in %r" % (line, log.messages[start:]))
         select.select([], [], [], 2.5)
-        self.assertEqual(lines(), count, "%r in %r" % (line, log.messages))
+        self.assertEqual(lines(), 1, "%r in %r" % (line, log.messages[start:]))
 
     def wait_path_listening(self, d, path):
         """The line of the bind comes before listen()."""
@@ -2937,13 +2937,14 @@ class ListenerAtTheStart(DaemonTestCase):
         self.wait_syslog(log, failed)
         os.mkdir(os.path.dirname(path))
         self.wait_syslog(log, bound)
+        start = len(log.messages)
         with d.connect() as c:
             self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
             wait_for(self, lambda: (d.port, TCP_LISTEN) not in tcp_fds(d.pid), "spawnd did not close its listeners")
             shutil.rmtree(os.path.dirname(path))
-        self.wait_syslog(log, failed, 2)
+        self.wait_syslog(log, failed, start)
         os.mkdir(os.path.dirname(path))
-        self.wait_syslog(log, bound, 2)
+        self.wait_syslog(log, bound, start)
         self.wait_path_listening(d, path)  # no login: it would fill the user limit and close the listeners again
 
 
