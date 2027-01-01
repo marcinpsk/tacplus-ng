@@ -2079,6 +2079,12 @@ static void set_ctx_info(struct context *ctx, struct scm_data_accept_ext *sd_ext
 	su_convert(&me, AF_INET);
 	snprintf(buf, 10, "%u", su_get_port(&me));
 	str_set(&ctx->server_port_ascii, mem_strdup(ctx->mem, buf), 0);
+#ifdef AF_UNIX
+	if (me.sa.sa_family == AF_UNIX && sd_ext->sd.path[0])	// the kernel gives the staging name of a path listener
+	    str_set(&ctx->server_addr_ascii,
+		    mem_strndup(ctx->mem, (u_char *) sd_ext->sd.path, strnlen(sd_ext->sd.path, sizeof(sd_ext->sd.path))), 0);
+	else
+#endif
 	if (su_ntoa(&me, buf, sizeof(buf)))
 	    str_set(&ctx->server_addr_ascii, mem_strdup(ctx->mem, buf), 0);
     }

@@ -3,8 +3,10 @@
 import os
 import re
 import select
+import shutil
 import socket
 import syslog
+import tempfile
 import time
 import unittest
 
@@ -140,6 +142,17 @@ class ListenerProtocolWarning(ProtocolProbes, DaemonTestCase):
         self.warned_ports(d)
         ports = {int(m.group(2)) for m in map(named.search, self.stderr(d).splitlines()) if m}
         self.assertEqual(len(ports - {d.port, d.ports["mixed-realm"], d.ports.get("tls"), d.ports.get("auto-split")}), 1, self.stderr(d))
+
+    def test_warning_names_the_path_of_a_path_listener(self):
+        """The warning names the path, not the name that the kernel gives the socket (its staging name)."""
+        tmp = tempfile.mkdtemp(prefix="tactest-lp-", dir="/tmp")  # sun_path has 108 bytes
+        self.addCleanup(shutil.rmtree, tmp)
+        path = os.path.join(tmp, "tac.sock")
+        d = self.start(spawnd='\tlisten { path = "%s" }\n' % path)
+        self.warned_ports(d)
+        text = 'listener %s accepts TACACS+ and RADIUS; set "aaa.protocol" to limit it' % path
+        self.assertTrue(any(line.endswith(text) for line in self.stderr(d).splitlines()), self.stderr(d))
+        self.assertNotIn(".spawnd", self.stderr(d))
 
     def test_no_check_in_single_process_mode(self):
         """As the manual tells: without a worker, no process gets the listeners for the check."""

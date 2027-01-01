@@ -235,7 +235,8 @@ static void send_listeners(int s)
 	struct scm_data_listener sd = { 0 };
 	spawnd_listener_data(l, SCM_LISTENER, &sd.sd);
 	socklen_t len = (socklen_t) sizeof(sd.sa);
-	if (l->fn < 0 || getsockname(l->fn, &sd.sa.sa, &len))	// the bound address has the port of "port = 0"
+	// the bound address has the port of "port = 0"; for a path listener, the kernel gives the staging name
+	if (l->fn < 0 || l->sa.sa.sa_family == AF_UNIX || getsockname(l->fn, &sd.sa.sa, &len))
 	    sd.sa = l->sa;
 	if (l->fn > -1) {	// from the socket, as a connection gets it (an inetd listener too)
 	    if (socket_vrf(l->fn, sd.vrf, sizeof(sd.vrf)) < 0)

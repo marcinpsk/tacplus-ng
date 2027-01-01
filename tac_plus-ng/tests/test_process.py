@@ -2960,6 +2960,107 @@ class ListenerAtTheStart(DaemonTestCase):
         self.assert_failed_once(log, path, start)
         self.wait_path_listening(d, path)  # no login: it would fill the user limit and close the listeners again
 
+    # the connection log gives the server address and port of each connection
+    REJECT_POLICY = POLICY + """
+	log connection {
+		destination = "$tmp/connection.log"
+		connection format = "$${msgid}$${FS}$${server.address}$${FS}$${server.port}"
+	}
+	connection log = connection
+"""
+
+    @unittest.skipUnless(LINUX, "Daemon.workers() reads /proc")
+    def test_server_address_of_a_path_listener(self):
+        """${server.address} of a connection of a path listener is the path (the kernel gives the staging name)."""
+        for option, header in (("", b""), ("haproxy = yes", proxy_v2("192.0.2.7", "127.0.0.1"))):
+            with self.subTest(option=option):
+                path, _ = self.path_listener()
+                d, _ = self.spawn("port = 0", extra='\tlisten { path = "%s" %s }\n' % (path, option), policy=self.REJECT_POLICY)
+                self.assertIsNone(d.proc.poll(), self.text(d.stderr_path))
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    s.connect(path)
+                    c = Connection(("127.0.0.1", 0), "tactest", sock=s, timeout=10.0)
+                    c.tls, c.key = False, b"tactest"  # sock= is for TLS sockets; this one is plain
+                    with self.assertRaises((Closed, ConnectionError)):  # no device for the peer
+                        s.sendall(header)
+                        c.pap("alice", "alicepw")
+                d.wait_log("connection", "CONN-REJECT\t%s\t0\n" % path)
+
+
+ACCEPT_CONFIG = """\
+id = spawnd { listen { port = 4949 } }
+id = tac_plus-ng {
+	log connection {
+		destination = "%s"
+		connection format = "${msgid}${FS}${server.address}${FS}${server.port}"
+	}
+	connection log = connection
+}
+"""
+
+
+@unittest.skipUnless(LINUX, "descriptor passing as spawnd does it on Linux")
+class AcceptMessageWithoutPath(DaemonTestCase):
+    """A worker takes the path of SCM_ACCEPT, and the socket name for a message without a path (an older spawnd,
+    tactrace.pl), also after a message with a path. The test takes the place of spawnd."""
+
+    CONFIG = None
+    SCM_ACCEPT = 6  # mavis/scm.h
+    # struct scm_data_accept: type, tls_versions, aaa_protocol, flags, realm[16], socktype, protocol, and then path[108]
+    WITHOUT_PATH = "iIiI16sii"
+
+    def test_message_without_a_path_after_one_with_a_path(self):
+        tmp = tempfile.mkdtemp(prefix="tactest-accept-", dir="/tmp")  # sun_path has 108 bytes
+        self.addCleanup(shutil.rmtree, tmp)
+        log = os.path.join(tmp, "connection.log")
+        cfg = os.path.join(tmp, "tac.cfg")
+        with open(cfg, "w") as f:
+            f.write(ACCEPT_CONFIG % log)
+        sockets = []
+        for name in ("one", "two"):
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.addCleanup(s.close)
+            s.bind(os.path.join(tmp, name))
+            s.listen()
+            sockets.append(s)
+        ctl, ctl_worker = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+        with open(os.path.join(tmp, "stderr.log"), "wb") as err:
+            proc = subprocess.Popen([binary(), cfg, "tac_plus-ng"], stdin=ctl_worker, stdout=subprocess.DEVNULL, stderr=err,
+                                    env=sanitizer_env(tmp))
+        ctl_worker.close()
+
+        def stop():
+            ctl.close()  # end of file: the worker exits
+            try:
+                proc.wait(10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        self.addCleanup(stop)
+
+        def rejected(listener, message, server):
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+                c.connect(listener.getsockname())
+                accepted, _ = listener.accept()
+                with accepted:
+                    ctl.sendmsg([message], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("i", accepted.fileno()))])
+                c.settimeout(10.0)
+                with contextlib.suppress(ConnectionError):
+                    self.assertEqual(c.recv(1), b"", "the worker did not reject the peer (no device)")
+            line = "CONN-REJECT\t%s\t0\n" % server
+
+            def text():
+                with open(log, errors="replace") as f:
+                    return f.read()
+            wait_for(self, lambda: os.path.exists(log) and line in text(), lambda: "%r not in %r" % (line, text()))
+
+        with_path = struct.pack(self.WITHOUT_PATH + "108s", self.SCM_ACCEPT, 0, 0, 0, b"", socket.SOCK_STREAM, 0, b"/run/tac.sock")
+        rejected(sockets[0], with_path, "/run/tac.sock")
+        without_path = struct.pack(self.WITHOUT_PATH, self.SCM_ACCEPT, 0, 0, 0, b"", socket.SOCK_STREAM, 0)
+        rejected(sockets[1], without_path, sockets[1].getsockname())
+        self.assertIsNone(proc.poll(), "the worker exited")
+        self.assertEqual([n for n in os.listdir(tmp) if n.startswith(("asan", "ubsan"))], [], "sanitizer reports")
+
 
 SCM_DONE, SCM_KEEPALIVE, SCM_DYING, SCM_MAX = 0, 1, 3, 5  # enum scm_token in mavis/scm.h
 
