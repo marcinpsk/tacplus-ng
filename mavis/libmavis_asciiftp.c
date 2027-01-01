@@ -170,7 +170,7 @@ static int mavis_send_in(mavis_ctx * mcx, av_ctx ** ac)
     } else {
 	av_set(*ac, AV_A_DBPASSWORD, field[1]);
 	if (field[7])
-	    av_set(*ac, AV_A_CERTSUBJ, field[7]);
+	    av_set(*ac, AV_A_DBCERTSUBJ, field[7]);
     }
 
     user_id = strtol(field[2], NULL, 10);

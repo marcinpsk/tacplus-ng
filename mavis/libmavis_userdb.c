@@ -101,7 +101,7 @@ static int mavis_parse_in(mavis_ctx * mcx, struct sym *sym)
 		    sym_get(sym);
 		    parse(sym, S_subject);
 		    parse(sym, S_equal);
-		    av_set(u->ac, AV_A_CERTSUBJ, sym->buf);
+		    av_set(u->ac, AV_A_DBCERTSUBJ, sym->buf);
 		    sym_get(sym);
 		    break;
 		case S_root:
