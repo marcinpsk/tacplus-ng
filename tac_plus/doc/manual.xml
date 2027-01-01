@@ -2464,13 +2464,19 @@ user = marc {
     client regex = deny "^async$"
     client regex = "^console$"
 </screen>
-                <para>For addresses, the most specific address range that
-                matches the NAC address decides. For regular expressions, the
-                first one that matches decides. If it is a
+                <para>tac_plus checks the address ranges of a user or group
+                first, and only for a NAC address that is an IP address. If
+                the most specific address range that matches is a
                 <literal>permit</literal> entry, the NAC address is accepted.
-                If it is a <literal>deny</literal> entry, or if no entry
-                matches, the daemon continues with the groups of the user.
-                The NAC address is refused if no group accepts it.</para>
+                Else tac_plus checks the regular expressions in the order
+                you defined them. If the first one that matches is a
+                <literal>permit</literal> entry, the NAC address is accepted.
+                If no entry accepts the NAC address, tac_plus continues with
+                the groups of the user. The NAC address is refused if no
+                group accepts it and at least one of the checked users and
+                groups has entries that apply to the NAC address. Thus a user or group with only address
+                ranges does not restrict a NAC address that is not an IP
+                address.</para>
                 <note>
                   <title>Evaluation Order</title>
                   <para>Please keep in mind that ACLs are checked
