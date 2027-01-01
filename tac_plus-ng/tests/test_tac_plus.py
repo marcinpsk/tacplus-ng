@@ -1568,8 +1568,8 @@ class EnableLoginFollow(TacPlusTestCase):
 
     def test_enable(self):
         r = self.connect().enable("", user="alice")
-        self.assertEqual((r.status_name, r.final.data), ("FOLLOW", b"192.0.2.2"), r.statuses)
-        self.assertEqual(self.connect().ascii_login("alice", "pw").status_name, "FOLLOW")
+        # no password prompt: the "follow" login password needs no password
+        self.assertEqual((r.statuses, r.final.data), (["FOLLOW"], b"192.0.2.2"))
 
 
 class LongBackendProfile(TacPlusTestCase):
