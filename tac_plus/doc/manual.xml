@@ -2375,6 +2375,13 @@ login = clear Ci5c0</screen>
               requests that match the ACL, as with
               <literal>password acl</literal> <emphasis>acl</emphasis>
               <literal>{</literal> ... <literal>}</literal>.</para>
+              <para>After the ACL, write <literal>=</literal> or
+              <literal>{</literal>. A password type after the ACL (for
+              example, <literal>password acl</literal> <emphasis>acl</emphasis>
+              <literal>login =</literal> ...) is a configuration error. To set
+              one password type for an ACL, write it in braces:
+              <literal>password acl</literal> <emphasis>acl</emphasis>
+              <literal>{ login =</literal> ... <literal>}</literal>.</para>
             </listitem>
             <listitem>
               <para><literal>password</literal> [ <literal>acl</literal> [

@@ -3546,5 +3546,26 @@ class PasswordOnAFullSet(TacPlusTestCase):
                 self.assertEqual(r.status_name, "PASS", r.statuses)
 
 
+class PasswordAclKeyword(TacPlusTestCase):
+    """tac_plus: "password acl NAME login = ..." is a parse error; "password login = ..." stays valid."""
+
+    CONFIG = None
+
+    def parse(self, line):
+        body = "\tacl = jump { nac = 192.0.2.0/24 }\n\tuser = u {\n\t\t%s\n\t}\n" % line
+        return parse_only(self.scratch_file("tac_plus.cfg", config.render(config.TAC_PLUS, body=body)), program="tac_plus")
+
+    def test_keyword_after_the_acl(self):
+        for line in ("password acl jump login = clear jumppw", "password acl not jump pap = clear jumppw"):
+            with self.subTest(line=line):
+                code, out = self.parse(line)
+                self.assertEqual(code, 78, out)
+                self.assertIn("Expected '=' or '{', but got", out)
+
+    def test_keyword_without_acl(self):
+        code, out = self.parse("password login = clear pw")
+        self.assertEqual(code, 0, out)
+
+
 if __name__ == "__main__":
     unittest.main()

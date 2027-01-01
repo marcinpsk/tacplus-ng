@@ -1548,6 +1548,8 @@ static void parse_password(struct sym *sym, tac_user * user)
     case S_chap:
     case S_mschap:
     case S_opap:
+	if (a)			// "password login = ..." is "login = ...", which takes no ACL from "password"
+	    parse_error_expect(sym, S_openbra, S_equal, S_unknown);
 	return;
     default:;
     }
