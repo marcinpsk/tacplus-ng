@@ -755,6 +755,22 @@ for _row in BACKENDS:
 del _row, _name
 
 
+class ChapDemoChallenge(unittest.TestCase):
+    """mavis_tacplus-ng-demo-chap.pl answers NAK, not ERROR, to a CHAP request without a valid CHALLENGE: the challenge
+    is client input. do_chap() sends no such request, so the test writes the requests to the script itself."""
+
+    def test_missing_or_invalid_challenge(self):
+        script = os.path.join(SOURCE, "mavis", "perl", "mavis_tacplus-ng-demo-chap.pl")
+        for name, challenge in (("missing", None), ("empty", "01  " + "00" * 16), ("not hex", "01 zz 00")):
+            with self.subTest(challenge=name):
+                request = "0 TACPLUS\n4 demo\n49 CHAP\n" + (f"51 {challenge}\n" if challenge is not None else "") + "=\n"
+                p = subprocess.run([test_ldapmavis.PERL, "-I" + os.path.join(SOURCE, "mavis", "perl"), script],
+                                   input=request.encode(), stdout=subprocess.PIPE, timeout=30, check=True)
+                lines = p.stdout.decode().splitlines()
+                answer = dict(line.split(" ", 1) for line in lines if " " in line)
+                self.assertEqual((answer.get("6"), lines[-1]), ("NAK", "=0"), lines)
+
+
 class RejectAfterAnEarlierNotFound(DaemonTestCase):
     """mavis_tacplus_passwd.pl answers NFD for UNKNOWN; the module after it has "action not-found = reject"."""
 
