@@ -1092,6 +1092,24 @@ class SpawnExecPercent(unittest.TestCase):
                 self.assertIn("File %s doesn't appear to be executable" % path, out)
 
 
+class SpawnExecLongPath(DaemonTestCase):
+    """spawnd "exec" takes a path of more than 1024 bytes; before, ostypef() cut it at 1024 bytes."""
+
+    CONFIG = None
+
+    def test_login(self):
+        top = os.path.join(os.path.dirname(self.scratch_file("empty", "")), "long")
+        directory = os.path.join(top, *["d" * 250] * 5)
+        os.makedirs(directory)
+        self.addCleanup(shutil.rmtree, top)
+        program = os.path.join(directory, "tac_plus-ng")
+        os.symlink(binary(), program)
+        self.assertGreater(len(program), 1024)
+        d = self.start_daemon("\tuser alice { password pap = clear alicepw }\n\truleset { rule { script { permit } } }\n",
+                              spawnd='\tspawn { exec = "%s" }\n' % program.replace("%", "%%"))
+        self.assertTrue(self.connect(d).pap("alice", "alicepw").ok)
+
+
 # runs a program, prints the peak RSS of its children in KB
 PEAK_RSS = "import resource, subprocess, sys; subprocess.run(sys.argv[1:], stdout=subprocess.DEVNULL, " \
            "stderr=subprocess.DEVNULL); print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)"
