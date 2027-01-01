@@ -1386,8 +1386,9 @@ session  required       pam_opendirectory.so</screen>
       </section>
       <section>
         <title>The <emphasis>tacauth_limit</emphasis> module</title>
-        <para>This module implements limitations on the number of failed
-        authentications per IP address. That information is kept on disk and is shared between worker instances.</para>
+        <para>This module limits the number of failed
+        authentications for each combination of the attributes in <literal>hash</literal>. The default is the user, the client IP address and the realm. That information is kept on disk and is shared between worker instances.</para>
+        <para>The module counts only requests of the type <literal>AUTH</literal> (for example ASCII and PAP logins). It does not count CHAP or MS-CHAP requests, and it does not refuse them.</para>
         <para>The module makes its directory, and reads, writes and removes the count files, with the effective user and group IDs of <literal>userid</literal> and <literal>groupid</literal>. If the module cannot change to these IDs at the start, it logs an error and uses no directory. Then the module refuses each request of the type <literal>AUTH</literal> (the requests that it counts, for example ASCII and PAP logins), and such a request does not go to the backend: without its directory, the module cannot apply the limit. Other requests go to the next module. If it cannot change to these IDs for a login, the login fails and the request does not go to the backend. If it cannot change to these IDs after a login, the count does not change. But if the first ID change fails with <literal>EPERM</literal> or <literal>EINVAL</literal> and the real and the effective user ID are not 0, the module does not change the IDs: it uses the directory with the IDs of the daemon, and the process logs this once. This is normally the case for a daemon that does not run as root and has no capability to change IDs, or that runs in a user namespace without these IDs. If the module cannot change back to the earlier IDs, the process ends.</para>
         <section>
           <title>Configuration directives</title>
@@ -1403,9 +1404,8 @@ session  required       pam_opendirectory.so</screen>
                 <emphasis>Count</emphasis>
               </para>
               <para>This limits the number of failed authentication requests
-              per client IP address to <emphasis>Count</emphasis> per
-              <emphasis>Seconds</emphasis> interval. Subsequent requests from
-              the same combination of client IP and user will be rejected. Defaults: <literal>blacklist time = 900</literal>,
+              for each combination of the <literal>hash</literal> attributes to <emphasis>Count</emphasis> per
+              <emphasis>Seconds</emphasis> interval. The module refuses the next requests for the same combination, with the default <literal>hash</literal> the same user, client IP address and realm. Defaults: <literal>blacklist time = 900</literal>,
 	      <literal>blacklist count = 5</literal>.</para>
               <para>The interval starts again at each failed authentication. After the interval, the module does not use the count, and the next failed authentication starts a new count. A successful authentication removes the count.</para>
               <para>If an error prevents the module from reading the failed-login count of a request, the request fails. Examples are a process without a free file descriptor, a count file without read permission, a read error, and a count file whose first line is not <literal>count = </literal> and a decimal number (for example an empty file). The reply contains "try again later". The module writes a message to syslog. It does not send the request to the back-end, and it does not count the refusal as a failed authentication. If the count file is missing, or if it fails the checks of the directory section below, the module sends the request to the back-end. If the back-end answers with a failed authentication and the module then cannot read the count, the module writes a message to syslog and does not change the count file.</para>
@@ -1416,6 +1416,7 @@ session  required       pam_opendirectory.so</screen>
                 <emphasis>MAVIS_Attributes</emphasis>
               </para>
               <para>Specifies the MAVIS attributes used for calculating the backlist file names. Default: <literal>hash = USER,IPADDR,REALM</literal></para>
+              <para>tac_plus-ng sends <literal>IPADDR</literal> (the client address of the request) only if the address is a valid IP address. If the client address is not a valid IP address (for example a MAC address), the request has no <literal>IPADDR</literal>. Then the module counts the failed authentications of such requests for the user and the realm together, for all clients.</para>
             </listitem>
             <listitem>
               <para>
