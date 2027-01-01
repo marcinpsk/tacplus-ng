@@ -3567,5 +3567,39 @@ class PasswordAclKeyword(TacPlusTestCase):
         self.assertEqual(code, 0, out)
 
 
+class ProfilePasswordAclWithList(TacPlusTestCase):
+    """tac_plus: the "password acl" entries of a MAVIS profile apply also when the answer has TACCLIENT or TACMEMBER."""
+
+    CONFIG = Stub.module(childs=(1, 1)) + """
+	user backend = mavis
+	login backend = mavis
+	pap backend = mavis
+	acl = jump { nac = 192.0.2.0/24 }
+	group = g { }
+"""
+    # profile: (expected result from 192.0.2.1, expected result from 198.51.100.1)
+    PROFILES = {
+        "{ password acl jump { login = deny pap = deny } }": ("FAIL", "PASS"),
+        "{ password acl jump = deny }": ("FAIL", "PASS"),
+        "{ password acl jump { login = mavis pap = mavis } password { login = deny pap = deny } }": ("PASS", "FAIL"),
+    }
+    LISTS = {"none": {}, "client": {"client": "0.0.0.0/0"}, "member": {"member": ["g"]}}
+
+    def test_logins(self):
+        users = {}
+        for i, profile in enumerate(self.PROFILES):
+            for name, attributes in self.LISTS.items():
+                users["u%d%s" % (i, name)] = dict(password="pw", profile=profile, **attributes)
+        Stub(self.daemon).set(users=users)
+        for i, (profile, expected) in enumerate(self.PROFILES.items()):
+            for name in self.LISTS:
+                user = "u%d%s" % (i, name)
+                for rem_addr, status in zip(("192.0.2.1", "198.51.100.1"), expected):
+                    for kind in ("pap", "ascii_login"):
+                        with self.subTest(profile=profile, list=name, rem_addr=rem_addr, kind=kind):
+                            r = getattr(self.connect(), kind)(user, "pw", rem_addr=rem_addr)
+                            self.assertEqual(r.status_name, status)
+
+
 if __name__ == "__main__":
     unittest.main()

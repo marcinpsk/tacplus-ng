@@ -3091,7 +3091,7 @@ int parse_user_profile_list(struct sym *sym, tac_user * user, enum token attribu
 	    parse_error(sym, "'%s' is not available here", codestring[attribute].txt);
 	}
     }
-    parse_user_final(user);
+    // no parse_user_final() here: the password sets of the TACPROFILE come after this list
     free(s);
     return 0;
 }
