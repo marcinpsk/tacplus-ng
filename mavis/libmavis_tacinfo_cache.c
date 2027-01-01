@@ -146,7 +146,12 @@ static enum pending_match pending_match(struct pending *p, av_ctx *ac)
 	return PENDING_NONE;
     for (size_t i = 0; i < IDENTITY_COUNT; i++) {
 	char *a = av_get(ac, identity[i]);
-	if ((a || p->identity[i]) && (!a || !p->identity[i] || strcmp(a, p->identity[i])))
+	if (!a && !p->identity[i])
+	    continue;
+	if (!a || !p->identity[i])
+	    return PENDING_OTHER;
+	// a number for tac_plus-ng (mavis_answer_result()), so compare it as tac_plus-ng does
+	if (identity[i] == AV_A_TIMESTAMP ? atoi(a) != atoi(p->identity[i]) : strcmp(a, p->identity[i]))
 	    return PENDING_OTHER;
     }
     return PENDING_SAME;

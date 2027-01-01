@@ -7422,6 +7422,33 @@ class TacinfoCachePasswordChange(DaemonTestCase):
         self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("INFO", "ACK"), ("CHPW", "NAK")])
 
 
+class TacinfoCacheTimestamp(DaemonTestCase):
+    """tacinfo_cache compares TIMESTAMP as a number, as tac_plus-ng does.
+
+    A backend that writes the TIMESTAMP 16777217 as 00016777217 gives an answer that tac_plus-ng takes.
+    tacinfo_cache compared the text: the answer was of another request, so the module did not keep it.
+    """
+
+    CONFIG = None
+    # the TIMESTAMP is the session id as the header has it: this id is the same number in both byte orders
+    SESSION_ID = 0x01000001
+
+    def test_timestamp_with_leading_zeros(self):
+        cache = tempfile.mkdtemp(prefix="tacinfo-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, cache)
+        module = Stub.module(childs=(1, 1),
+                             script='\t\tscript out { if ($$TIMESTAMP == 16777217) { set $$TIMESTAMP = "00016777217" } }')
+        d = self.start_daemon('\tmavis module = tacinfo_cache { directory = "%s" }\n' % cache + module + BACKEND + SHELL_BY_GROUP)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw", "member": ["admins"]}})
+        for _ in range(2):
+            with d.connect() as c:
+                r = c.session(session_id=self.SESSION_ID).author("alice", ["service=shell", "cmd="])
+            self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["priv-lvl=15"]))
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO"], "the module did not keep the answer")
+        self.assertEqual(glob.glob(os.path.join(cache, "*", "*.t")), [], "the answer made the kept answers of the user old")
+
+
 class TacinfoCacheUserTaint(DaemonTestCase):
     """A must-change answer makes all kept answers of the user old, also for answers that come later and other processes.
 
