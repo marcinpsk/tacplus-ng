@@ -966,6 +966,62 @@ id = tactester {
 
 
 @unittest.skipUnless(tactester.binary(), "no tactester; run-tests builds it only with OpenSSL")
+@unittest.skipUnless({"-tls1_3", "-naccept"} <= S_SERVER_OPTIONS, "openssl s_server has no TLS 1.3")
+@unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
+class PskClientAgainstCertificateServer(unittest.TestCase):
+    """A PSK client without "tls ca-file" refuses a server that has a certificate and no PSK.
+
+    tactester set SSL_VERIFY_PEER only for a client without a PSK: the
+    handshake with the unchecked certificate of the server completed, so a
+    test that expects a PSK mismatch to fail could pass against such a server.
+    """
+
+    ADDRESS = "127.0.0.1"
+    TLS_CLIENT = """
+id = tactester {
+	server tacacs.tls {
+		protocol = tacacs.tls
+		destination address = @ADDRESS@
+		destination port = @PORT@
+		tls psk id = psknas
+		tls psk key = hex @PSK_KEY@
+		timeout = 1
+		retry = 0
+	}
+}
+""".replace("@PSK_KEY@", PSK_KEY)
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.crt, self.key = tls.self_signed(self.tmp, "server", "/CN=localhost")
+
+    def assert_refused(self, options, client, server):
+        s_server = SServer(self, self.ADDRESS, options + ["-cert", self.crt, "-key", self.key])
+        lines = run_tactester(self, self.tmp, self.ADDRESS, s_server.port, "-m", "authc", "-u", "alice", "-p", "alicepw",
+                              client=client, server=server, returncode=255)
+        self.assertEqual(lines, ["Connection setup failed"])
+        # tactester refused the certificate of the server: not a failure before its ClientHello
+        out = s_server.output(rb"(CIPHER is |.*alert unknown ca).*\n")
+        self.assertNotIn("CIPHER is", out)
+        self.assertIn("alert unknown ca", out)
+
+    @unittest.skipUnless("-dtls1_2" in S_SERVER_OPTIONS, "openssl s_server has no DTLS 1.2")
+    def test_dtls12(self):
+        self.assert_refused(["-dtls1_2"], DTLS_PSK_CLIENT.replace("timeout = 5", "timeout = 1"), "radius.dtls")
+
+    def test_tls13(self):
+        self.assert_refused(["-tls1_3"], self.TLS_CLIENT, "tacacs.tls")
+
+    @unittest.skipUnless({"-dtls1_3", "-alpn"} <= S_SERVER_OPTIONS and OPENSSL_VERSION >= (4, 1),
+                         "openssl s_server or tactester has no DTLS 1.3 (OpenSSL 4.1)")
+    def test_dtls13(self):
+        client = DTLS_PSK_CLIENT.replace("timeout = 5", "timeout = 1").replace(
+            "\t\tretry = 0\n", "\t\tretry = 0\n\t\ttls alpn = radius/1.1\n")
+        self.assert_refused(["-dtls1_3", "-alpn", "radius/1.1"], client, "radius.dtls")
+
+
+@unittest.skipUnless(tactester.binary(), "no tactester; run-tests builds it only with OpenSSL")
 @unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
 class TacacsTlsPsk(TlsTestCase):
     """tacacs.tls with a PSK against the daemon: the PSK hash of tactester and the suite of the daemon must agree.
