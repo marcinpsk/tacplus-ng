@@ -642,7 +642,7 @@ LimitCORE=0</screen>
             <title>Time units</title>
             <para>Appending <literal>s</literal>, <literal>m</literal>,
             <literal>h</literal> or <literal>d</literal> to any timeout value
-            will scale the value as expected.</para>
+            will scale the value as expected. <literal>cleanup interval</literal> takes no time unit: <literal>m</literal> there is the binary prefix (times 1048576), not minutes.</para>
           </note>
         </section>
         <section>
