@@ -117,6 +117,48 @@ class NoMd5Crypt(DaemonTestCase):
         with open(shadow) as f:
             self.assertEqual(f.read(), old)
 
+    def change_without_md5(self, new, mkpasswd=None):
+        """alice changes her password to new; the daemon, the status, the message and the shadow file after it."""
+        today = int(time.time()) // 86400
+        shadow = self.scratch_file("shadow", "alice:%s:%d:0:99999:7:::\n" % (sha512("oldpw", "$6$old$"), today))
+        extra = '\t\tsetenv MKPASSWD = "%s"\n' % mkpasswd if mkpasswd else ""
+        d = self.start_daemon(POLICY % dict(shadow=shadow, extra=extra, perl=PERL, lib=self.lib, crypt_module="NoMd5",
+                                            script=SCRIPT))
+        with d.connect() as c:
+            r = c.ascii_login("alice", "", data=["oldpw", new, new])
+        with open(shadow) as f:
+            return d, r.status_name, r.server_msg, f.read().split(":")[1]
+
+    @unittest.skipUnless(len(sha512("x", "ab")) == 13, "the crypt() of the C library has no DES")
+    def test_password_change_to_des_longer_than_8_bytes_is_refused(self):
+        """DES (here an MKPASSWDMETHOD of des) reads only the first 8 bytes of the password."""
+        mkpasswd = self.scratch_file("mkpasswd-des", MKPASSWD % (PERL, "ab"), mode=0o755)
+        _, status, msg, field = self.change_without_md5("Newpass7x", mkpasswd)
+        self.assertEqual((status, msg, field[:3]), ("FAIL", "Password must not be longer than 8 bytes.\n", "$6$"))
+        d, status, _, field = self.change_without_md5("Newpass7", mkpasswd)
+        self.assertEqual((status, field), ("PASS", sha512("Newpass7", "ab")))
+
+    @unittest.skipUnless(len(sha512("x" * 9, "abcdefghijklmnop")) == 24, "the crypt() of the C library has no bigcrypt")
+    def test_password_change_to_bigcrypt_longer_than_128_bytes_is_refused(self):
+        """Without MKPASSWD the script makes its own hash; libxcrypt makes bigcrypt for its long DES salt, which reads
+        only the first 128 bytes of the password."""
+        new = "n" * 128 + "x"
+        _, status, msg, field = self.change_without_md5(new)
+        self.assertEqual((status, msg, field[:3]), ("FAIL", "Password must not be longer than 128 bytes.\n", "$6$"))
+        d, status, _, field = self.change_without_md5(new[:-1])
+        self.assertEqual((status, len(field)), ("PASS", 13 + 11 * 15))
+
+    @unittest.skipUnless(len(sha512("x", "ab")) == 13, "the crypt() of the C library has no DES")
+    def test_mkpasswd_that_does_not_start(self):
+        """The exec of MKPASSWD fails (no interpreter): the script uses its own hash, and its child ends."""
+        mkpasswd = self.scratch_file("mkpasswd-broken", "#!/nonexistent/perl\n", mode=0o755)
+        d, status, _, field = self.change_without_md5("Newpas7", mkpasswd)
+        self.assertEqual(status, "PASS")
+        self.assertNotEqual(field[:3], "$6$")
+        for password, expected in (("Newpas7", "PASS"), ("oldpw", "FAIL")):
+            with self.subTest(password=password), d.connect() as c:
+                self.assertEqual(c.pap("alice", password).status_name, expected)
+
 
 # Record calls for empty fields and lock markers. Leave the platform crypt implementation in place.
 OBSERVE_LOCKED_CRYPT = r"""package ObserveLockedCrypt;
