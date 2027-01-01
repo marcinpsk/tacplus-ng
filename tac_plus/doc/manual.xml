@@ -536,7 +536,18 @@ host = router.example.com {
               <emphasis>uid</emphasis>
             </para>
             <para>Run daemon under user id <emphasis>uid</emphasis>. This
-            option is deprecated.</para>
+            option is deprecated. The daemon also removes its supplementary
+            groups. If the daemon does not run as root and the first change
+            (of the groups, the group or the user) fails because it has no permission or because its user namespace
+            does not map the id (<literal>EPERM</literal> or
+            <literal>EINVAL</literal>), it keeps its ids and logs this. If a
+            different change fails, the daemon logs an error and ends before
+            it serves requests. If no process has read the configuration yet,
+            <emphasis role="bold">spawnd</emphasis> also ends (exit code 78).
+            With <literal>userid</literal> and without
+            <literal>groupid</literal>, the daemon also ends if its group is 0.
+            The <emphasis role="bold">spawnd</emphasis> documentation has the
+            details of these rules.</para>
           </listitem>
           <listitem>
             <para>
@@ -544,7 +555,8 @@ host = router.example.com {
               <emphasis>gid</emphasis>
             </para>
             <para>Run daemon under group id <emphasis>gid</emphasis>. This
-            option is deprecated.</para>
+            option is deprecated. For a failed change, the rules of
+            <literal>userid</literal> apply.</para>
           </listitem>
           <listitem>
             <para>

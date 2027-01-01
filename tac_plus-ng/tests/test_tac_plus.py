@@ -30,6 +30,9 @@ from test_mavis import (COND_DEPTH_MAX, DEEP_CONDITIONS, NEST_DEPTH_MAX, REGEXES
                          worker_leaks)
 from test_process import DoneMessagesWaitForSpawnd, RetiringWorkerTests
 from test_mavis_wire import MALFORMED_BACKEND
+import test_exec_ids
+from test_exec_ids import (UNMAPPED, as_user_1, assert_keeps_ids, keep_error, other_id, skip_with_permission, skip_without_user_1,
+                           wait_for_log)
 
 TAC_PLUS = os.access(os.path.join(prefix(), "sbin", "tac_plus"), os.X_OK)
 
@@ -3475,6 +3478,68 @@ class CommandWithLineFeedBackendError(TacPlusTestCase):
         self.assertEqual(stub.count(), before, "the request went to the back-end")
         self.assertEqual(c.author("bob", ["service=shell", "cmd=show", "cmd-arg=version"]).status_name, "ERROR")
         self.assertEqual(stub.count(), before + 1)
+
+
+class WorkerIds(TacPlusTestCase):
+    """tac_plus "userid" and "groupid": a failed change ends the worker before it serves, as a failed change in spawnd.
+
+    The worker logged the failed setgid() or setuid() and served with the ids that it had (for example root).
+    """
+
+    CONFIG = None
+    USER = "\tuser = alice { pap = clear alicepw }\n"
+    assert_spawnd_ends = test_exec_ids.SpawnWorkerIds.assert_spawnd_ends
+
+    def ends(self, ids, error, **kw):
+        """ids in the configuration: the first worker ends, then spawnd (exit code 78), and the worker logs error."""
+        log = Syslog(self)
+        self.POLICY = f"\t{ids}\n" + self.USER
+        self.assert_spawnd_ends(**kw)
+        wait_for_log(self, log, b"Can't set the user and group ids to " + error)
+
+    @needs_syslog
+    def test_failed_change_ends_the_worker(self):
+        """As root in a namespace that maps only the id 0: setgroups() (denied) or setresgid() (an unmapped id) fails."""
+        if syslog_outside(self):
+            return
+        self.ends(f"userid = {UNMAPPED}\n\tgroupid = {UNMAPPED}", b"%d:%d: %s" % (UNMAPPED, UNMAPPED, keep_error()))
+
+    @needs_syslog
+    def test_failed_group_change_ends_the_worker(self):
+        if syslog_outside(self):
+            return
+        self.ends(f"groupid = {UNMAPPED}", b"0:%d: Invalid argument" % UNMAPPED)
+
+    @needs_syslog
+    def test_group_0_ends_the_worker(self):
+        """As 1:0, "userid = 1" without "groupid": the group id 0 would stay, so the worker ends before any call."""
+        skip_without_user_1(self)
+        if syslog_outside(self):
+            return
+        self.ends("userid = 1", b"1:0: Invalid argument", preexec_fn=as_user_1(group=0))
+
+    @needs_syslog
+    def test_unmapped_group_keeps_the_ids(self):
+        """As 1:1 in a namespace that maps no other id, setresgid() fails with EINVAL: as without permission."""
+        skip_without_user_1(self)
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        d = self.start_daemon(f"\tgroupid = {UNMAPPED}\n" + self.USER, preexec_fn=as_user_1())
+        with self.connect(daemon=d) as c:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+        (worker,) = d.workers()
+        assert_keeps_ids(self, worker)
+        wait_for_log(self, log, b"The user and group ids stay 1:1: the change to 0:%d failed (Invalid argument)" % UNMAPPED)
+
+    def test_daemon_without_permission_keeps_its_ids(self):
+        skip_with_permission(self)
+        d = self.start_daemon(f"\tgroupid = {other_id(self, 'gid')}\n" + self.USER)
+        with self.connect(daemon=d) as c:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+        if LINUX:
+            (worker,) = d.workers()
+            assert_keeps_ids(self, worker)
 
 
 if __name__ == "__main__":
