@@ -95,7 +95,7 @@ def library():
     cookie_input = ctypes.POINTER(CookieInput)
     lib.dtls_cookie_make.argtypes = (cookie_input, time_t, ctypes.c_int, ctypes.c_char_p)
     lib.dtls_cookie_check.argtypes = (cookie_input, time_t, ctypes.c_char_p, ctypes.c_size_t)
-    lib.dtls_make_hvr.argtypes = (cookie_input, time_t, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p)
+    lib.dtls_make_hvr.argtypes = (cookie_input, time_t, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_char_p)
     lib.dtls_hello_only.argtypes = (ctypes.c_char_p, ctypes.c_size_t)
     lib.dtls_hello_classify.argtypes = (ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint, COOKIE_VALID, CAN_WAIT, ctypes.c_void_p,
                                         ctypes.POINTER(DtlsHello), ctypes.POINTER(ctypes.c_int))
@@ -182,9 +182,10 @@ class HelloVerifyRequest(CookieInputCase, DtlsCookie, TlsTestCase):
             raise unittest.SkipTest("openssl s_client has no -dtls1_2 or no -bind")
         super().setUpClass()
 
-    def hvr(self, hello, peer, local):
+    def hvr(self, hello, peer, local, seq_zero=0):
         out = ctypes.create_string_buffer(HVR_LEN)
-        self.assertTrue(self.lib.dtls_make_hvr(ctypes.byref(self.cookie_input(peer, local)), AT, hello, len(hello), out))
+        self.assertTrue(self.lib.dtls_make_hvr(ctypes.byref(self.cookie_input(peer, local)), AT, hello, len(hello), seq_zero,
+                                               out))
         return out.raw
 
     def test_bytes_of_the_daemon(self):
@@ -213,8 +214,18 @@ class HelloVerifyRequest(CookieInputCase, DtlsCookie, TlsTestCase):
     def test_short_client_hello(self):
         out = ctypes.create_string_buffer(HVR_LEN)
         args = (ctypes.byref(self.cookie_input(("127.0.0.9", 1), ("127.0.0.1", 2))), AT)
-        self.assertFalse(self.lib.dtls_make_hvr(*args, bytes(24), 24, out))
-        self.assertTrue(self.lib.dtls_make_hvr(*args, bytes(25), 25, out))
+        self.assertFalse(self.lib.dtls_make_hvr(*args, bytes(24), 24, 0, out))
+        self.assertTrue(self.lib.dtls_make_hvr(*args, bytes(25), 25, 0, out))
+
+    def test_record_sequence_zero(self):
+        """The mode of mavisd: record sequence number 0, the rest as the copy mode."""
+        hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], "-dtls1_2")
+        later = hello[:5] + (7).to_bytes(6, "big") + hello[11:]
+        peer, local = ("127.0.0.9", 1), ("127.0.0.1", 2)
+        copy, zero = self.hvr(later, peer, local), self.hvr(later, peer, local, seq_zero=1)
+        self.assertEqual(copy[5:11], (7).to_bytes(6, "big"))
+        self.assertEqual(zero[5:11], bytes(6))
+        self.assertEqual(zero[:5] + zero[11:], copy[:5] + copy[11:])
 
 
 def client_hello(versions=(0xfefc, 0xfefd), cookie=b"", cookie13=False, msg_seq=0, cut=None):

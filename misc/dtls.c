@@ -107,6 +107,27 @@ u_int dtls_default_versions(void)
     return versions;
 }
 
+// The lowest (*min) and the highest (*max) DTLS version of versions (one byte each, as dtls_default_versions()), for
+// SSL_set_min_proto_version() and SSL_set_max_proto_version(). No versions: *min is the newest of the build, *max 0.
+void dtls_version_range(u_int versions, int *min, int *max)
+{
+#ifdef DTLS1_3_VERSION
+    int lowest = DTLS1_3_VERSION & 0xff;
+#else
+    int lowest = DTLS1_2_VERSION & 0xff;
+#endif
+    int highest = 0;
+    for (; versions; versions >>= 8) {
+	int v = versions & 0xff;
+	if (v > lowest)		// a lower number is a newer DTLS version
+	    lowest = v;
+	if (!highest || v < highest)
+	    highest = v;
+    }
+    *min = 0xfe00 | lowest;
+    *max = highest ? 0xfe00 | highest : 0;
+}
+
 #ifndef OPENSSL_IS_BORINGSSL
 #define DTLS_COOKIE_PERIOD 60	// seconds: the cookie key changes, and the key before stays valid for one more period
 
@@ -449,7 +470,9 @@ static void dtls_pending_renumber(const struct dtls_pending_input *in, u_char *d
 #endif
 
 // RFC 6347 4.2.1: the HelloVerifyRequest for the ClientHello data of len bytes, with the cookie of in at the time at.
-int dtls_make_hvr(const struct dtls_cookie_input *in, time_t at, const u_char *data, size_t len, u_char *hvr)
+// seq_zero: record sequence number 0 (a new SSL object answers the next ClientHello with sequence number 1), else the
+// one of the ClientHello.
+int dtls_make_hvr(const struct dtls_cookie_input *in, time_t at, const u_char *data, size_t len, int seq_zero, u_char *hvr)
 {
     u_char cookie[DTLS_COOKIE_LEN];
     if (len < DTLS1_RT_HEADER_LENGTH + DTLS1_HM_HEADER_LENGTH || !dtls_cookie_make(in, at, 0, cookie))
@@ -460,7 +483,7 @@ int dtls_make_hvr(const struct dtls_cookie_input *in, time_t at, const u_char *d
     hvr[0] = SSL3_RT_HANDSHAKE;
     hvr[1] = DTLS1_VERSION >> 8;
     hvr[2] = DTLS1_VERSION & 0xff;
-    memcpy(hvr + 3, data + 3, 8);
+    memcpy(hvr + 3, data + 3, seq_zero ? 2 : 8);
     hvr[12] = DTLS1_HM_HEADER_LENGTH + 3 + DTLS_COOKIE_LEN;
     u_char *m = hvr + DTLS1_RT_HEADER_LENGTH;
     m[0] = DTLS1_MT_HELLO_VERIFY_REQUEST;

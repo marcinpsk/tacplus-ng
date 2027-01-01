@@ -23,6 +23,7 @@
 #endif
 
 u_int dtls_default_versions(void);
+void dtls_version_range(u_int versions, int *min, int *max);
 
 // While closed(arg), the gate sends no more bytes (out) to the peer than came from it (in): a datagram above that is
 // lost, and dropped(arg, len) tells it.
@@ -60,7 +61,7 @@ struct dtls_cookie_input {
 time_t dtls_cookie_now(void);
 int dtls_cookie_make(const struct dtls_cookie_input *in, time_t at, int age, u_char *cookie);
 int dtls_cookie_check(const struct dtls_cookie_input *in, time_t at, const u_char *cookie, size_t len);
-int dtls_make_hvr(const struct dtls_cookie_input *in, time_t at, const u_char *hello, size_t len, u_char *hvr);
+int dtls_make_hvr(const struct dtls_cookie_input *in, time_t at, const u_char *hello, size_t len, int seq_zero, u_char *hvr);
 int dtls_hello_only(const u_char *data, size_t len);
 
 // The decision for the first datagram of a new client (dtls_hello_classify())
