@@ -1078,9 +1078,21 @@ static int mmap_open_and_read(char *url, char **buf, int *buflen)
 	errno = ENOENT;
 	return -1;
     }
+    if (st.st_size > INT_MAX) {
+	close(fn);
+	errno = EFBIG;
+	return -1;
+    }
+    static char empty[] = "";
     *buflen = (int) st.st_size;
-    *buf = (char *) mmap(0, (size_t) (st.st_size), PROT_READ, MAP_SHARED, fn, 0);
+    // mmap() refuses the length 0
+    *buf = st.st_size ? (char *) mmap(0, (size_t) (st.st_size), PROT_READ, MAP_SHARED, fn, 0) : empty;
+    int e = errno;
     close(fn);
+    if (*buf == MAP_FAILED) {
+	errno = e;
+	return -1;
+    }
     return 0;
 }
 
@@ -1101,7 +1113,7 @@ int cfg_close(char *url __attribute__((unused)), char *buf, int buflen)
 	return 0;
     }
 #endif
-    return munmap(buf, (size_t) buflen);
+    return buflen ? munmap(buf, (size_t) buflen) : 0;
 }
 
 static void clear_alias(void);

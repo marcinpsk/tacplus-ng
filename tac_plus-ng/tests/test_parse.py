@@ -1110,6 +1110,39 @@ class SpawnExecLongPath(DaemonTestCase):
         self.assertTrue(self.connect(d).pap("alice", "alicepw").ok)
 
 
+class IncludeFileSize(unittest.TestCase):
+    """An included file that mmap() cannot map, or that is larger than INT_MAX bytes, is an error; an empty one is not."""
+
+    def parse(self, include):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "include.cfg")
+            with open(path, "w") as f:
+                f.write('id = spawnd {\nlisten = { port = 4949 }\n}\nid = tac_plus-ng {\n\tinclude = "%s"\n}\n' % include)
+            return check(path)
+
+    def test_file_that_mmap_refuses(self):
+        """A sysfs attribute is a regular file of 4096 bytes, but mmap() refuses it (ENODEV). The parser read at the
+        address of MAP_FAILED."""
+        path = "/sys/kernel/uevent_seqnum"
+        if not os.path.isfile(path) or os.path.getsize(path) == 0:
+            self.skipTest("no %s with a size" % path)
+        code, out = self.parse(path)
+        self.assertGreaterEqual(code, 0, out)
+        self.assertIn("Couldn't open %s: No such device" % path, out)
+
+    def test_empty_file(self):
+        with tempfile.NamedTemporaryFile() as empty:
+            code, out = self.parse(empty.name)
+        self.assertEqual(code, 0, out)
+
+    def test_file_larger_than_int_max(self):
+        """The size went to an int: a file of 2 GiB had a negative length, and its text was not read."""
+        with tempfile.NamedTemporaryFile() as big:
+            big.truncate(2 ** 31)
+            code, out = self.parse(big.name)
+        self.assertIn("Couldn't open %s: File too large" % big.name, out)
+
+
 # runs a program, prints the peak RSS of its children in KB
 PEAK_RSS = "import resource, subprocess, sys; subprocess.run(sys.argv[1:], stdout=subprocess.DEVNULL, " \
            "stderr=subprocess.DEVNULL); print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)"
