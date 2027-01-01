@@ -288,8 +288,8 @@ static void mavis_lookup_final(tac_session * session, av_ctx * avc)
 		if (strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_INFO) && pp[session->mavis_data->pw_ix])
 		    switch (session->mavis_data->pw_ix) {
 		    case PW_PAP:
-			if (pp[session->mavis_data->pw_ix]->type == S_login)
-			    pp[session->mavis_data->pw_ix]->type = pp[PW_LOGIN]->type;
+			if (pp[session->mavis_data->pw_ix]->type == S_login)	// all "pap = login" entries share one pwdat
+			    pp[session->mavis_data->pw_ix] = pp[PW_LOGIN];
 		    case PW_LOGIN:
 			if (pp[session->mavis_data->pw_ix]->type != S_mavis) {
 			    /* Authenticated via backend, but the profile tells otherwise */

@@ -3601,5 +3601,24 @@ class ProfilePasswordAclWithList(TacPlusTestCase):
                             self.assertEqual(r.status_name, status)
 
 
+class ProfilePapLoginIsPerUser(TacPlusTestCase):
+    """tac_plus: "pap = login" in a MAVIS profile does not change "pap = login" of other users."""
+
+    CONFIG = Stub.module(childs=(1, 1)) + """
+	user backend = mavis
+	pap backend = mavis
+	user = local {
+		login = clear localpw
+		pap = login
+	}
+"""
+
+    def test_other_user_keeps_the_login_password(self):
+        Stub(self.daemon).set(users={"remote": {"password": "pw", "profile": "{ login = permit pap = login }"}})
+        self.assertEqual(self.connect().pap("remote", "pw").status_name, "FAIL")
+        self.assertEqual(self.connect().pap("local", "bogus").status_name, "FAIL")
+        self.assertEqual(self.connect().pap("local", "localpw").status_name, "PASS")
+
+
 if __name__ == "__main__":
     unittest.main()
