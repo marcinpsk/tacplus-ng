@@ -25,7 +25,7 @@ OBJ += conn.o aaa.o main.o config_radius.o
 
 main.o: main.c $(BASE)/misc/version.h
 
-$(OBJ): conn.h
+$(OBJ): conn.h $(BASE)/mavis/mavis.h $(BASE)/mavis/scm.h $(BASE)/misc/net.h
 
 $(PROG)$(EXEC_EXT): $(OBJ)
 	$(CC) $(LDFLAGS) -o $@ $^ $(LIB)

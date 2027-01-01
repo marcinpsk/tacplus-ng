@@ -49,7 +49,7 @@ config.o: $(BASE)/misc/tls_load.h
 
 #mysha1.o: $(BASE)/misc/mysha1.c
 
-$(OBJ): headers.h ../mavis/mavis.h protocol_tacacs.h protocol_radius.h config_radius.h $(BASE)/misc/dtls.h
+$(OBJ): headers.h ../mavis/mavis.h ../mavis/scm.h ../misc/net.h protocol_tacacs.h protocol_radius.h config_radius.h $(BASE)/misc/dtls.h
 
 $(PROG)$(EXEC_EXT): $(OBJ)
 	$(CC) $(LDFLAGS) -o $@ $^ $(LIB)

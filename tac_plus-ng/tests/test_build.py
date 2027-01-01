@@ -326,7 +326,7 @@ class Makefiles(BuildTree):
 class MavisIncludes(BuildTree):
 
     BACKENDS = ("radmavis", "radmavis-mt", "ldapmavis-mt")
-    FILES = ("mavis/Makefile.obj", *(f"mavis/{b}.c" for b in BACKENDS))
+    FILES = ("mavis/Makefile.obj", "mavis/mavis.h", "mavis/scm.h", "misc/net.h", *(f"mavis/{b}.c" for b in BACKENDS))
 
     def test_backends_compile_with_their_include_directories(self):
         """--with-X-include of LDAP, radcli and freeradius-client gets to the compile line of the backend."""
