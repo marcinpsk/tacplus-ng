@@ -144,16 +144,17 @@ static void *run_thread(void *arg)
     int service = PW_AUTHENTICATE_ONLY;
     VALUE_PAIR *send = NULL, *received = NULL;
     rc_avpair_add(rh, &send, PW_SERVICE_TYPE, &service, -1, 0);
-    rc_avpair_add(rh, &send, PW_USER_NAME, av_get(ac, AV_A_USER), -1, 0);
 
     char *tactype = av_get(ac, AV_A_TACTYPE);
     int mfa = 0;
     if (tactype && !strcmp(tactype, AV_V_TACTYPE_MFA))
 	mfa = -1;
     // MFA: the RADIUS server asks the user for the second factor; a refused reply keeps the password of the request
-    rc_avpair_add(rh, &send, PW_USER_PASSWORD, mfa ? "push" : av_get(ac, AV_A_PASSWORD), -1, 0);
-
-    int result = rc_auth(rh, 0, send, &received, buf);
+    // a value that does not fit a RADIUS attribute (user name over 253 bytes) fails the login: no request without it
+    int result = REJECT_RC;
+    if (rc_avpair_add(rh, &send, PW_USER_NAME, av_get(ac, AV_A_USER), -1, 0)
+	&& rc_avpair_add(rh, &send, PW_USER_PASSWORD, mfa ? "push" : av_get(ac, AV_A_PASSWORD), -1, 0))
+	result = rc_auth(rh, 0, send, &received, buf);
 #ifndef WITH_RADCLI
     if (!strcmp(buf, "-"))
 	*buf = 0;

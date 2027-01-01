@@ -420,6 +420,17 @@ class FailedLogin:
         with a.connect() as c:
             self.assertEqual(c.pap("rescue", "rescuepw").status_name, "FAIL")
 
+    def test_user_name_longer_than_an_attribute(self):
+        """A user name that a RADIUS attribute cannot hold (over 253 bytes) is a failed login: the backend sends no
+        Access-Request without the user name, so a server that does not answer it gives no backend error."""
+        r = self.responder()
+        a = self.start_client(r.port)
+        with a.connect(timeout=10.0) as c:
+            self.assertEqual(c.pap("u" * 254, "pw").status_name, "FAIL")
+        with a.connect() as c:
+            self.assertEqual(c.pap("rescue", "rescuepw").status_name, "FAIL")
+        self.assertEqual(r.requests, 0)
+
 
 class NoCoreFiles:
     """The backend with each RADIUS client library."""
