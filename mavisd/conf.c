@@ -19,12 +19,47 @@ struct socket_info {
     gid_t gid;
     int sock;
     mode_t mode;
+    struct av_dtls_conf *dtls;
+    struct sym *sym;
 };
+
+#ifdef AV_DTLS
+// the DTLS cookie takes the local address: a wildcard or multicast address is not possible
+static void dtls_address_check(struct sym *sym, sockaddr_union * su)
+{
+    uint32_t a;
+    switch (su->sa.sa_family) {
+    case AF_INET:
+	a = su->sin.sin_addr.s_addr;
+	break;
+#ifdef AF_INET6
+    case AF_INET6:
+	if (IN6_IS_ADDR_UNSPECIFIED(&su->sin6.sin6_addr) || IN6_IS_ADDR_MULTICAST(&su->sin6.sin6_addr)) {
+	    parse_error(sym, "tls needs a unicast address, not a wildcard or multicast address");
+	    return;
+	}
+	if (!IN6_IS_ADDR_V4MAPPED(&su->sin6.sin6_addr))
+	    return;
+	memcpy(&a, &su->sin6.sin6_addr.s6_addr[12], sizeof(a));
+	break;
+#endif
+    default:
+	parse_error(sym, "tls needs an IP address, not a path");
+	return;
+    }
+    if (a == htonl(INADDR_ANY) || IN_MULTICAST(ntohl(a)))
+	parse_error(sym, "tls needs a unicast address, not a wildcard or multicast address");
+}
+#endif
 
 static int init_rcvr(sockaddr_union * su, void *data)
 {
     int recvbufsize_initial = 262144, recvbufsize_min = 65536, recvbufsize;
     socklen_t recvbufsizelen = (socklen_t) sizeof(recvbufsize);
+#ifdef AV_DTLS
+    if (((struct socket_info *) data)->dtls)
+	dtls_address_check(((struct socket_info *) data)->sym, su);
+#endif
     struct context *c = Xcalloc(1, sizeof(struct context));
     c->io = io;
     c->sock = -1;
@@ -33,6 +68,7 @@ static int init_rcvr(sockaddr_union * su, void *data)
     c->uid = ((struct socket_info *) data)->uid;
     c->gid = ((struct socket_info *) data)->gid;
     c->mode = ((struct socket_info *) data)->mode;
+    c->dtls_conf = ((struct socket_info *) data)->dtls;
     c->sa = *su;
 
     if ((c->sock = su_socket(c->sa.sa.sa_family, SOCK_DGRAM, 0)) < 0) {
@@ -72,6 +108,12 @@ static int init_rcvr(sockaddr_union * su, void *data)
     io_set_cb_e(io, c->sock, (void *) udp_error);
     io_set_cb_h(io, c->sock, (void *) udp_error);
     io_set_i(io, c->sock);
+#ifdef AV_DTLS
+    if (c->dtls_conf) {		// dtls_start() makes the listener
+	c->next_dtls = dtls_contexts;
+	dtls_contexts = c;
+    }
+#endif
 
     return 0;
 }
@@ -146,7 +188,7 @@ static void parse_listen(struct sym *sym)
     char blowfish_key[73];
     ssize_t blowfish_key_len = 0;
     char *address = NULL, *port = NULL;
-    int fn;
+    int fn, blowfish_seen = 0;
 
     si.sock = -1;
 
@@ -186,6 +228,7 @@ static void parse_listen(struct sym *sym)
 	    parse_groupid(sym, &si.uid);
 	    continue;
 	case S_blowfish:
+	    blowfish_seen = 1;
 	    sym_get(sym);
 	    switch (sym->code) {
 	    case S_key:
@@ -218,10 +261,23 @@ static void parse_listen(struct sym *sym)
 	    else
 		si.blowfish = NULL;
 	    continue;
+	case S_tls:
+	    av_dtls_parse(sym, &si.dtls);
+	    continue;
 	default:
-	    parse_error_expect(sym, S_address, S_path, S_port, S_tls, S_userid, S_groupid, S_unknown);
+	    parse_error_expect(sym, S_address, S_blowfish, S_groupid, S_mode, S_path, S_port, S_tls, S_userid, S_unknown);
 	}
     }
+    if (si.dtls && blowfish_seen)
+	parse_error(sym, "tls and blowfish in one listen block");
+#ifdef AV_DTLS
+    if (si.dtls) {
+	if (!address)
+	    parse_error(sym, "tls needs an address");
+	av_dtls_setup(sym, si.dtls, 1);
+	si.sym = sym;
+    }
+#endif
     parse(sym, S_closebra);
     if (su_addrinfo(address ? address : "0.0.0.0", port, SOCK_STREAM, PF_UNSPEC, 0, &si, init_rcvr))
 	logerr("FATAL: \"bind to %s:%s\" failed", address ? address : "(NULL)", port ? port : "(NULL)");

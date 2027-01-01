@@ -34,6 +34,7 @@
 #include "misc/net.h"
 #include "mavis/blowfish.h"
 #include "mavis/mavis.h"
+#include "mavis/av_dtls.h"
 #include "misc/setproctitle.h"
 
 #ifdef __MAIN__
@@ -64,7 +65,15 @@ struct context {
     uid_t uid;
     gid_t gid;
     mode_t mode;
+    struct av_dtls_conf *dtls_conf;	// NULL: no DTLS
+#ifdef AV_DTLS
+    struct av_dtls_listener *dtls;
+    struct context *next_dtls;
+    long long dtls_due;		// microseconds: the time of the listener timer, 0: no timer
+#endif
 };
+
+WHERE struct context *dtls_contexts INITVAL(NULL);
 
 void udp_error(struct context *, int);
 void client_io(struct context *, int);
@@ -72,3 +81,6 @@ struct context *new_context(struct io_context *);
 void setup_signals(void);
 void parse_decls(struct sym *);
 int acl_check(sockaddr_union *);
+#ifdef AV_DTLS
+void dtls_start(void);
+#endif
