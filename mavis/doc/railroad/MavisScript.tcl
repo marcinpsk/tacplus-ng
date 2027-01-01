@@ -3,9 +3,9 @@ set all_graphs {
   mavis/MavisScript
   {line
     'script
-    {optx
-      'in 'out
+    {or
+      'in 'out 'interim
     }
-    '= '{ MavisAction '}
+    {optx '=} '{ MavisAction '}
   }
 }
