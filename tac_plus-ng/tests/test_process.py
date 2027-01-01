@@ -474,6 +474,15 @@ def path_listener_answers(test, path):
         test.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
 
 
+def path_sockets(pid, path):
+    """The socket inodes of the listening Unix sockets of pid on path (/proc/<pid>/net/unix)."""
+    mine = socket_inodes(pid)
+    with open("/proc/%d/net/unix" % pid, "rb") as f:  # a socket name can have any bytes
+        return [fields[6].decode() for fields in (line.split() for line in list(f)[1:])
+                if len(fields) > 7 and fields[7] == os.fsencode(path) and int(fields[3], 16) & 0x10000
+                and fields[6].decode() in mine]
+
+
 @unittest.skipUnless(LINUX, "sockets and workers are found through /proc")
 class ReloadKeepsListeners(DaemonTestCase):
     """SIGHUP re-executes spawnd; its listening sockets must survive that.
@@ -573,12 +582,8 @@ class ReloadKeepsListeners(DaemonTestCase):
         path_listener_answers(self, path)
 
     def path_socket(self, d, path):
-        """The socket inode of the listening Unix socket of spawnd on path (/proc/<pid>/net/unix)."""
-        mine = socket_inodes(d.pid)
-        with open("/proc/%d/net/unix" % d.pid, "rb") as f:  # a socket name can have any bytes
-            found = [fields[6].decode() for fields in (line.split() for line in list(f)[1:])
-                     if len(fields) > 7 and fields[7] == os.fsencode(path) and int(fields[3], 16) & 0x10000
-                     and fields[6].decode() in mine]
+        """The socket inode of the listening Unix socket of spawnd on path."""
+        found = path_sockets(d.pid, path)
         self.assertEqual(len(found), 1, "listening sockets of spawnd on %s: %r" % (path, found))
         return found[0]
 
@@ -2890,8 +2895,15 @@ class ListenerAtTheStart(DaemonTestCase):
         return path, '\tlisten { path = "%s" haproxy = yes %s }\n' % (path, options)
 
     def wait_syslog(self, log, line, count=1):
-        wait_for(self, lambda: sum(line.encode() in m for m in log.messages) >= count,
-                 lambda: "%d x %r not in %r" % (count, line, log.messages))
+        """Wait for count lines; after two more retries (bind retry delay = 1), still count lines."""
+        lines = lambda: sum(line.encode() in m for m in log.messages)  # noqa: E731
+        wait_for(self, lambda: lines() >= count, lambda: "%d x %r not in %r" % (count, line, log.messages))
+        select.select([], [], [], 2.5)
+        self.assertEqual(lines(), count, "%r in %r" % (line, log.messages))
+
+    def wait_path_listening(self, d, path):
+        """The line of the bind comes before listen()."""
+        wait_for(self, lambda: path_sockets(d.pid, path), "spawnd does not listen on " + path)
 
     @needs_syslog
     @unittest.skipUnless(LINUX, "Daemon.workers() reads /proc")
@@ -2901,10 +2913,11 @@ class ListenerAtTheStart(DaemonTestCase):
             return
         log = Syslog(self)
         path, listener = self.long_path_listener("bind retry delay = 1")
-        self.spawn("port = 0", extra=listener)
+        d, _ = self.spawn("port = 0", extra=listener)
         self.wait_syslog(log, "bind to %s failed. Will retry every 1 seconds." % path)
         os.mkdir(os.path.dirname(path))
         self.wait_syslog(log, "bind to [%s]:0 succeeded" % path)
+        self.wait_path_listening(d, path)
         self.answers(path)
         self.assertEqual([m for m in log.messages if b"(null)" in m], [])
 
@@ -2931,7 +2944,7 @@ class ListenerAtTheStart(DaemonTestCase):
         self.wait_syslog(log, failed, 2)
         os.mkdir(os.path.dirname(path))
         self.wait_syslog(log, bound, 2)
-        self.answers(path)
+        self.wait_path_listening(d, path)  # no login: it would fill the user limit and close the listeners again
 
 
 SCM_DONE, SCM_KEEPALIVE, SCM_DYING, SCM_MAX = 0, 1, 3, 5  # enum scm_token in mavis/scm.h
