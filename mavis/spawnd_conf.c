@@ -458,8 +458,12 @@ static void parse_listen(struct sym *sym)
 	parse_error(sym, "a listener with a path takes only 'type = STREAM'");
     if (address && (!*address || !strcasecmp(address, "unix:")))	// an empty sun_path is an abstract socket on Linux
 	parse_error(sym, "a listener address or path must not be empty");
-    if (address && (*address == '/' || !strncasecmp(address, "unix:", 5)))
+    if (address && (*address == '/' || !strncasecmp(address, "unix:", 5))) {
+	char dir[sizeof(ctx->sa.sun.sun_path)], sock[sizeof(ctx->sa.sun.sun_path)];
+	if (spawnd_staging_names(address + (*address == '/' ? 0 : 5), dir, sock))
+	    parse_error(sym, "the path of a listener must end with a file name and have at most %d characters", SPAWND_PATH_MAX);
 	path_listener = 1;
+    }
 #endif
     parse(sym, S_closebra);
     ctx->warn_no_address = !address;

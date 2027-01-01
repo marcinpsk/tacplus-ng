@@ -152,6 +152,13 @@ void spawnd_accepted(struct spawnd_context *, int);
 void spawnd_listener_data(struct spawnd_context *, enum scm_token, struct scm_data_accept *);
 void spawnd_accepted_next(struct spawnd_context *);
 void spawnd_bind_listener(struct spawnd_context *, int);
+#ifdef AF_UNIX
+// spawnd binds a path listener as <directory>/.<name>.spawnd/s: 10 characters more than the path, and the NUL
+#define SPAWND_PATH_MAX ((int) sizeof(((sockaddr_union *) 0)->sun.sun_path) - 11)
+// The staging directory and socket name of path, each in a buffer of sizeof(sun_path) bytes; -1 if path is longer than
+// SPAWND_PATH_MAX or has no file name
+int spawnd_staging_names(const char *, char *, char *);
+#endif
 int spawnd_set_vrf(struct spawnd_context *, int, int);
 void spawnd_exit_if_unbound(void);
 char **spawnd_keep_sockets(void);

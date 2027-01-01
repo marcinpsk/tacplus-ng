@@ -17,9 +17,11 @@
 #include <pwd.h>
 #include <grp.h>
 #include <sys/types.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #ifdef __linux__
 #include <sys/ioctl.h>
+#include <sys/xattr.h>
 #include <linux/sockios.h>
 #endif
 
@@ -580,16 +582,49 @@ static void share_dgram_port(int fd)
 #endif
 }
 
+#ifdef AF_UNIX
+int spawnd_staging_names(const char *path, char *dir, char *sock)
+{
+    const char *name = strrchr(path, '/');
+    name = name ? name + 1 : path;
+    if (!*name || strlen(path) > (size_t) SPAWND_PATH_MAX)
+	return -1;
+    size_t len = sizeof(((sockaddr_union *) 0)->sun.sun_path);
+    snprintf(dir, len, "%.*s.%s.spawnd", (int) (name - path), path, name);
+    snprintf(sock, len, "%s/s", dir);
+    return 0;
+}
+
+// The staging directory dir and the staging name sa (the name that spawnd binds) of the path listener ctx
+static int staging_sa(struct spawnd_context *ctx, char *dir, sockaddr_union *sa)
+{
+    memset(sa, 0, sizeof(*sa));
+    sa->sa.sa_family = AF_UNIX;
+    if (spawnd_staging_names(ctx->sa.sun.sun_path, dir, sa->sun.sun_path))
+	return -1;
+#ifdef WITH_SUN_LEN
+    sa->sun.sun_len = strlen(sa->sun.sun_path) + 1;
+#endif
+    return 0;
+}
+#endif				/* AF_UNIX */
+
 // Take over the inherited socket bound to the address of ctx, if any.
 static void adopt_listener(struct spawnd_context *ctx)
 {
+    sockaddr_union bound = ctx->sa;
+#ifdef AF_UNIX
+    char dir[sizeof(ctx->sa.sun.sun_path)];
+    if (ctx->sa.sa.sa_family == AF_UNIX && staging_sa(ctx, dir, &bound))	// the kernel keeps the staging name
+	return;
+#endif
     for (int i = 0; i < inherited_cur; i++) {
 	int fd = inherited[i], type = -1;
 	sockaddr_union sa = { 0 };
 	socklen_t sa_len = (socklen_t) sizeof(sa), type_len = (socklen_t) sizeof(type);
 	if (fd < 0 || getsockname(fd, &sa.sa, &sa_len)
 	    || getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &type_len)
-	    || type != ctx->socktype || sa.sa.sa_family != ctx->sa.sa.sa_family || !su_equal(&sa, &ctx->sa) || !same_vrf(ctx, fd))
+	    || type != ctx->socktype || sa.sa.sa_family != ctx->sa.sa.sa_family || !su_equal(&sa, &bound) || !same_vrf(ctx, fd))
 	    continue;
 #ifdef SO_PROTOCOL
 	if (sa.sa.sa_family == AF_INET || sa.sa.sa_family == AF_INET6) {
@@ -767,9 +802,158 @@ static void spawnd_listener_error(struct spawnd_context *ctx, int cur __attribut
     spawnd_exit_if_unbound();
 }
 
+#ifdef AF_UNIX
+// Bind, set the ids, check and listen in the staging directory, then rename to the path; a failure does not change the path.
+// 0: cur listens on the path. -1: cur is closed, and a retry is scheduled ("bind retry delay").
+static int bind_path_listener(struct spawnd_context *ctx, int cur)
+{
+    char *path = ctx->sa.sun.sun_path, dir[sizeof(ctx->sa.sun.sun_path)], names[2 * sizeof(ctx->sa.sun.sun_path) + 2];
+    char text[64] = "";		// the failure, if no call gives an error
+    const char *call = "bind", *file = NULL;	// the failed call, and its file for syslog
+    int e = 0, line = 0, made = 0, each = 0;	// made: the staging directory exists; each: log each failure, not the first only
+    sockaddr_union sa;
+    struct stat st;
+
+    if (staging_sa(ctx, dir, &sa)) {	// the parse refuses such a path
+	e = ENAMETOOLONG, line = __LINE__;
+	goto fail;
+    }
+    if (mkdir(dir, 0700)) {
+	if (errno != EEXIST) {
+	    call = "mkdir", file = dir, e = errno, line = __LINE__;
+	    goto fail;
+	}
+	// the staging directory of an earlier bind (after a crash); only the user of spawnd can write to the directory of the path
+	int r = rmdir(dir);	// no lstat() first: rmdir() refuses a symbolic link or another file with ENOTDIR
+	if (r && (errno == ENOTEMPTY || errno == EEXIST)) {	// with the socket of that bind
+	    if (unlink(sa.sun.sun_path) && errno != ENOENT) {
+		call = "unlink", file = sa.sun.sun_path, e = errno, line = __LINE__;
+		goto fail;
+	    }
+	    r = rmdir(dir);
+	}
+	if (r) {
+	    e = errno, line = __LINE__, file = dir;
+	    if (e == ENOTDIR)
+		snprintf(text, sizeof(text), "is not a directory");
+	    else
+		call = "rmdir";
+	    goto fail;
+	}
+	logmsg("removed the staging directory %s of an earlier bind", dir);
+	if (mkdir(dir, 0700)) {
+	    call = "mkdir", file = dir, e = errno, line = __LINE__;
+	    goto fail;
+	}
+    }
+    made = 1;
+
+    mode_t old = umask(~ctx->mode & 0777);	// the mode at bind(): no chmod() later
+    int r = su_bind(cur, &sa);
+    e = errno;
+    umask(old);
+    if (r) {
+	line = __LINE__;
+	goto fail;
+    }
+
+    each = 1;			// as before: a chown or chmod failure after a failed bind gets its line too
+    if ((ctx->uid != (uid_t) -1 || ctx->gid != (gid_t) -1) && lchown(sa.sun.sun_path, ctx->uid, ctx->gid)) {
+	call = "chown", e = errno, line = __LINE__;
+	goto fail;
+    }
+    // the socket has the mode, no ACL and the ids of the listener, or it is not used
+    call = "chmod";
+    if (lstat(sa.sun.sun_path, &st)) {
+	e = errno, line = __LINE__;
+	goto fail;
+    }
+    if (!S_ISSOCK(st.st_mode))
+	snprintf(text, sizeof(text), "not a socket");
+    else if ((st.st_mode & 07777) != ctx->mode)	// a default ACL of the directory removed bits
+	snprintf(text, sizeof(text), "the mode is %04o, not %04o", (u_int) (st.st_mode & 07777), (u_int) ctx->mode);
+#ifdef __linux__
+    else if (lgetxattr(sa.sun.sun_path, "system.posix_acl_access", NULL, 0) > -1)	// named entries of a default ACL
+	snprintf(text, sizeof(text), "the socket has an access ACL");
+    else if (errno != ENODATA && errno != ENOTSUP) {
+	e = errno, line = __LINE__;
+	goto fail;
+    }
+#endif
+    else if (ctx->uid != (uid_t) -1 && st.st_uid != ctx->uid) {	// lchown() returned 0 and changed nothing
+	call = "chown";
+	snprintf(text, sizeof(text), "the user is %u, not %u", (u_int) st.st_uid, (u_int) ctx->uid);
+    } else if (ctx->gid != (gid_t) -1 && st.st_gid != ctx->gid) {
+	call = "chown";
+	snprintf(text, sizeof(text), "the group is %u, not %u", (u_int) st.st_gid, (u_int) ctx->gid);
+    }
+    if (*text) {
+	line = __LINE__;
+	goto fail;
+    }
+
+    call = "listen", each = 0;
+    if (listen(cur, spawnd_data.listeners_inactive ? ctx->overload_backlog : ctx->listen_backlog)) {
+	e = errno, line = __LINE__;
+	goto fail;
+    }
+    // rename() replaces a file on the path in one step, and does not follow a symbolic link there
+    if (rename(sa.sun.sun_path, path)) {
+	e = errno, line = __LINE__;
+	snprintf(names, sizeof(names), "%s, %s", sa.sun.sun_path, path);
+	call = "rename", file = names;
+	goto fail;
+    }
+    if (rmdir(dir))		// the next bind removes it
+	logerr("rmdir(%s) (%s:%d)", dir, __FILE__, __LINE__);
+    return 0;
+
+  fail:
+    errno = e;
+    if (!strcmp(call, "listen")) {
+	logerr("listen (%s:%d)", __FILE__, line);
+	if (bind_errors_to_stderr)
+	    bind_error_to_stderr(ctx, "listen on", e);
+    } else if (each) {
+	if (*text)
+	    logmsg("%s(%s): %s (%s:%d)", call, path, text, __FILE__, line);
+	else
+	    logerr("%s(%s) (%s:%d)", call, path, __FILE__, line);
+	if (bind_errors_to_stderr)
+	    to_stderr("%s of %s failed: %s\n", call, path, *text ? text : strerror(e));
+    } else if (!ctx->logged_retry) {	// as for bind(): the first failure only
+	if (*text)
+	    logmsg("%s %s (%s:%d)", file, text, __FILE__, line);
+	else if (file)
+	    logerr("%s(%s) (%s:%d)", call, file, __FILE__, line);
+	else
+	    logerr("bind (%s:%d)", __FILE__, line);
+	if (bind_errors_to_stderr)
+	    bind_error_to_stderr(ctx, "bind to", e);
+	ctx->logged_retry = 1;
+	if (ctx->retry_delay)
+	    logmsg("bind to %s failed. Will retry every %d seconds.", path, ctx->retry_delay);
+	else
+	    logmsg("bind to %s failed.", path);
+    }
+    close(cur);
+    if (made) {
+	if (unlink(sa.sun.sun_path) && errno != ENOENT)
+	    logerr("unlink(%s) (%s:%d)", sa.sun.sun_path, __FILE__, __LINE__);
+	if (rmdir(dir))
+	    logerr("rmdir(%s) (%s:%d)", dir, __FILE__, __LINE__);
+    }
+    if (ctx->retry_delay)
+	io_sched_add(common_data.io, ctx, (void *) spawnd_bind_listener, (time_t) ctx->retry_delay, (suseconds_t) 0);
+    Debug((DEBUG_NET, "- %s (%s error)\n", __func__, call));
+    return -1;
+}
+#endif				/* AF_UNIX */
+
 void spawnd_bind_listener(struct spawnd_context *ctx, int cur)
 {
     char buf[INET6_ADDRSTRLEN];
+    int listening = 0;		// bind_path_listener() called listen()
 
     DebugIn(DEBUG_NET);
     if (ctx->fn < 0) {
@@ -796,11 +980,6 @@ void spawnd_bind_listener(struct spawnd_context *ctx, int cur)
 	    DebugOut(DEBUG_NET);
 	    return;
 	}
-#ifdef AF_UNIX
-	if (ctx->sa.sa.sa_family == AF_UNIX)
-	    unlink(ctx->sa.sun.sun_path);
-#endif				/* AF_UNIX */
-
 	// a listener that is not in its VRF takes the clients of the default VRF: it is not bound at all
 	int vrf_failed = spawnd_set_vrf(ctx, cur, !ctx->logged_retry);
 #ifdef SOCKOPT_REUSEPORT
@@ -813,23 +992,21 @@ void spawnd_bind_listener(struct spawnd_context *ctx, int cur)
 	}
 #endif
 	ctx->port = su_get_port(&ctx->sa);
+#ifdef AF_UNIX
+	if (ctx->sa.sa.sa_family == AF_UNIX) {
+	    if (bind_path_listener(ctx, cur)) {
+		DebugOut(DEBUG_NET);
+		return;
+	    }
+	    listening = 1;
+	} else
+#endif
 	if (vrf_failed || su_bind(cur, &ctx->sa)) {
 	    if (!ctx->logged_retry && !vrf_failed) {
 		logerr("bind (%s:%d)", __FILE__, __LINE__);
 		if (bind_errors_to_stderr)
 		    bind_error_to_stderr(ctx, "bind to", errno);
 	    }
-#ifdef AF_UNIX
-	    if (ctx->sa.sa.sa_family == AF_UNIX) {
-		if (!ctx->logged_retry) {
-		    ctx->logged_retry = 1;
-		    if (ctx->retry_delay)
-			logmsg("bind to %s failed. Will retry every %d seconds.", ctx->sa.sun.sun_path, ctx->retry_delay);
-		    else
-			logmsg("bind to %s failed.", ctx->sa.sun.sun_path);
-		}
-	    } else
-#endif
 	    if (!ctx->logged_retry) {
 		ctx->logged_retry = 1;
 		if (ctx->retry_delay)
@@ -847,33 +1024,9 @@ void spawnd_bind_listener(struct spawnd_context *ctx, int cur)
 	    return;
 	}
 
-	ctx->fn = cur;
+	ctx->fn = cur;		// a path listener: only after the rename
 	if (ctx->socktype == SOCK_DGRAM)
 	    share_dgram_port(cur);
-
-#ifdef AF_UNIX
-	if (ctx->sa.sa.sa_family == AF_UNIX) {
-	    const char *call = NULL;
-	    // chmod() first: after lchown() to another user, it needs CAP_FOWNER
-	    if (ctx->mode && chmod(ctx->sa.sun.sun_path, ctx->mode))
-		call = "chmod";
-	    else if ((ctx->uid != (uid_t) -1 || ctx->gid != (gid_t) -1) && lchown(ctx->sa.sun.sun_path, ctx->uid, ctx->gid))
-		call = "chown";
-	    if (call) {		// as for a failed bind: a socket with other ids or another mode is not used
-		int e = errno;
-		logerr("%s(%s) (%s:%d)", call, ctx->sa.sun.sun_path, __FILE__, __LINE__);
-		if (bind_errors_to_stderr)
-		    to_stderr("%s of %s failed: %s\n", call, ctx->sa.sun.sun_path, strerror(e));
-		close(cur);
-		ctx->fn = -1;
-		unlink(ctx->sa.sun.sun_path);
-		if (ctx->retry_delay)
-		    io_sched_add(common_data.io, ctx, (void *) spawnd_bind_listener, (time_t) ctx->retry_delay, (suseconds_t) 0);
-		Debug((DEBUG_NET, "- %s (%s error)\n", __func__, call));
-		return;
-	    }
-	}
-#endif				/* AF_UNIX */
     }
 
     int inherited = ctx->inherited;
@@ -881,7 +1034,8 @@ void spawnd_bind_listener(struct spawnd_context *ctx, int cur)
     ctx->logged_retry = 0;	// a later failed bind gets its lines again
 
     // at the limit of users (a retry or a listener error), as spawnd_accepted() does
-    if (ctx->socktype != SOCK_DGRAM && listen(ctx->fn, spawnd_data.listeners_inactive ? ctx->overload_backlog : ctx->listen_backlog)) {
+    if (ctx->socktype != SOCK_DGRAM && !listening
+	&& listen(ctx->fn, spawnd_data.listeners_inactive ? ctx->overload_backlog : ctx->listen_backlog)) {
 	logerr("listen (%s:%d)", __FILE__, __LINE__);
 	if (bind_errors_to_stderr)	// another socket can bind the port with SO_REUSEADDR too, and listen first
 	    bind_error_to_stderr(ctx, "listen on", errno);
