@@ -48,6 +48,9 @@ set all_graphs {
                   }
                 }
                 {line
+                  TlsStatement
+                }
+                {line
                   'script
                   {or
                     'in 'out

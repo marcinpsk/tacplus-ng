@@ -1344,6 +1344,9 @@ session  required       pam_opendirectory.so</screen>
                     <emphasis>KeyFile</emphasis>
                   </para>
                 </listitem>
+                <listitem>
+                  <para><literal>tls</literal> ... (DTLS, see below)</para>
+                </listitem>
               </itemizedlist>
               <para>These set remote connection endpoint and blowfish key.
               This directive may be used multiple times. Communication will be
@@ -1359,6 +1362,112 @@ session  required       pam_opendirectory.so</screen>
               This works on Linux, which supports an abstract namespace which
               is independent of the file system, but may or may not be an option on other
               operating systems.</para>
+              <para>A <literal>tls</literal> statement in a server block selects DTLS for this server. The module
+              and <emphasis role="bold">mavisd</emphasis> then use DTLS 1.2 or DTLS 1.3, with a pre-shared key (PSK)
+              or with certificates. DTLS needs a build with OpenSSL 3.2 or later. DTLS 1.3 needs OpenSSL 4.1 or
+              later. A server block with <literal>tls</literal> must have <literal>address</literal>, and it cannot
+              have <literal>path</literal> or <literal>blowfish</literal>. If the address or the port does not
+              resolve when the module reads its configuration, the configuration is not valid. If one server block
+              of a module has
+              <literal>tls</literal>, all server blocks of the module must have it. The statements are:</para>
+              <itemizedlist>
+                <listitem>
+                  <para><literal>tls psk id =</literal> <emphasis>String</emphasis></para>
+                  <para>The PSK identity, 1 to 128 characters. A server block has one identity.</para>
+                </listitem>
+                <listitem>
+                  <para><literal>tls psk key =</literal> [ <literal>hex</literal> ]
+                  <emphasis>HexString</emphasis></para>
+                  <para>The PSK of the identity, in hex, 16 to 512 bytes.</para>
+                </listitem>
+                <listitem>
+                  <para><literal>tls psk keyfile =</literal> <emphasis>File</emphasis></para>
+                  <para>A file with the PSK in hex, on one line. Use it instead of <literal>tls psk
+                  key</literal>.</para>
+                </listitem>
+                <listitem>
+                  <para><literal>tls cert-file =</literal> <emphasis>File</emphasis></para>
+                  <para>The certificate of the module (PEM).</para>
+                </listitem>
+                <listitem>
+                  <para><literal>tls key-file =</literal> <emphasis>File</emphasis></para>
+                  <para>The private key of the certificate (PEM). Default: the <literal>tls
+                  cert-file</literal>.</para>
+                </listitem>
+                <listitem>
+                  <para><literal>tls cert-chain =</literal> <emphasis>File</emphasis></para>
+                  <para>The intermediate CA certificates that the module sends with its certificate (PEM).</para>
+                </listitem>
+                <listitem>
+                  <para><literal>tls ca-file =</literal> <emphasis>File</emphasis></para>
+                  <para>The CA certificates that the module uses to check the certificate of
+                  <emphasis role="bold">mavisd</emphasis> (PEM).</para>
+                </listitem>
+                <listitem>
+                  <para><literal>tls passphrase =</literal> <emphasis>String</emphasis></para>
+                  <para>The passphrase of an encrypted private key.</para>
+                </listitem>
+                <listitem>
+                  <para><literal>tls crl-dir =</literal> <emphasis>Directory</emphasis></para>
+                  <para>The revocation directory. It has one empty file <literal>AKI/serial</literal> for each
+                  revoked certificate: the key identifier of the issuer and the serial number, in lower-case hex.
+                  <literal>mavis_tacplus-ng_crl.pl --update</literal> makes this tree. The module refuses a
+                  certificate of <emphasis role="bold">mavisd</emphasis>, or a CA certificate of its chain, that
+                  has such a file. If the module cannot do the check (an error other than a missing file), it
+                  refuses the certificate and logs the path and the error.</para>
+                </listitem>
+                <listitem>
+                  <para><literal>tls peer name =</literal> <emphasis>String</emphasis></para>
+                  <para>The name that the certificate of <emphasis role="bold">mavisd</emphasis> must have.
+                  Default: the text of <literal>address</literal>. An IP address must be in an IP address subject
+                  alternative name.</para>
+                </listitem>
+                <listitem>
+                  <para><literal>tls version =</literal> <emphasis>Version</emphasis> [ <literal>,</literal>
+                  <emphasis>Version</emphasis> ]</para>
+                  <para>The DTLS versions, <literal>DTLSv1.2</literal> or <literal>DTLSv1.3</literal>. Default:
+                  DTLS 1.2 and, in a build with DTLS 1.3, DTLS 1.3.</para>
+                </listitem>
+              </itemizedlist>
+              <para>Use <literal>tls psk id</literal> with <literal>tls psk key</literal> or <literal>tls psk
+              keyfile</literal>, or use <literal>tls cert-file</literal> with <literal>tls ca-file</literal>. A
+              server block cannot have PSK statements and certificate statements together. With a PSK, the module
+              refuses a handshake in which <emphasis role="bold">mavisd</emphasis> sends a certificate. With DTLS
+              1.2, a wrong PSK gives no alert: the handshake stops at the <literal>timeout</literal>, and the log
+              line tells you to examine the PSK on both sides. With DTLS 1.3, a wrong PSK gives an alert. The module
+              and <emphasis role="bold">mavisd</emphasis> refuse a peer certificate chain of more than 16384
+              bytes.</para>
+              <para>Set the same <literal>tls version</literal> on both sides, or on neither. If only one side has
+              <literal>DTLSv1.3</literal>, the handshake can fail. If the module has only <literal>DTLSv1.3</literal>
+              and <emphasis role="bold">mavisd</emphasis> has DTLS 1.2 only, the handshake fails. The module then
+              logs a warning if <emphasis role="bold">mavisd</emphasis> answers with DTLS 1.2; else the handshake
+              stops at the <literal>timeout</literal>. A <emphasis role="bold">mavisd</emphasis> with both versions
+              can also answer with DTLS 1.2 while its table of waiting handshakes is full. Without <literal>tls
+              version</literal>, the two sides use the newest version that both have. Thus the version can change
+              after an OpenSSL upgrade of one side, for example from DTLS 1.2 to DTLS 1.3.</para>
+              <para>The module starts a DTLS handshake with a server at the first request to it, and uses the
+              association for the requests that follow. At the next request after 60 seconds without a record from
+              the server, or 3600 seconds after the handshake, the module makes a new association. The module
+              keeps an earlier association while a request has its last copy on it, so that the answer to this
+              copy can still come. The handshake
+              is part of the <literal>timeout</literal> of a request. The module starts at most one handshake with
+              a server in each <literal>timeout</literal> period. Until it can start a handshake, it continues to
+              use the old association.</para>
+              <para>If <emphasis role="bold">mavisd</emphasis> restarts, the module finds out when a request gets
+              no answer in <literal>timeout</literal> seconds. The next try of the request then makes a new
+              association. Thus, with <literal>tries = 1</literal>, the first request after a restart of
+              <emphasis role="bold">mavisd</emphasis> gets no answer. Use <literal>tries = 3</literal> or more
+              with DTLS: with 2 tries, a request that the module sends during a restart can also get no answer.
+              If the backend of <emphasis role="bold">mavisd</emphasis> needs more time than
+              <literal>timeout</literal>, the module logs one "DTLS handshake failed" line in each
+              <literal>timeout</literal> period.</para>
+              <para>A request and an answer are each at most 65533 bytes of text.
+              DTLS sends a message in chunks of 1024 bytes, each in one record, so no datagram is larger than 1232
+              bytes. The statistics line of the module has one more line for each DTLS server:
+              <literal>STAT remote: DTLS [address]:port: handshakes= ok= failed= retired= active= retiring=</literal>.
+              <literal>active</literal> is <literal>none</literal>, <literal>handshake</literal> or the DTLS version
+              of the association. <literal>retiring</literal> is the number of earlier associations that wait for
+              the answers to their requests.</para>
             </listitem>
             <listitem>
               <para>
@@ -1390,6 +1499,17 @@ session  required       pam_opendirectory.so</screen>
             </imageobject>
             <caption>
               <para>Railroad diagram: RemoteConf</para>
+            </caption>
+          </mediaobject>
+          <mediaobject>
+            <imageobject>
+              <imagedata fileref="railroad/mavis/TlsStatement.eps" format="EPS" scale="80"/>
+            </imageobject>
+            <imageobject>
+              <imagedata fileref="railroad/mavis/TlsStatement.gif" format="GIF"/>
+            </imageobject>
+            <caption>
+              <para>Railroad diagram: TlsStatement</para>
             </caption>
           </mediaobject>
         </section>
