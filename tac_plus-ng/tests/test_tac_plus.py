@@ -3477,5 +3477,51 @@ class CommandWithLineFeedBackendError(TacPlusTestCase):
         self.assertEqual(stub.count(), before + 1)
 
 
+class PasswordWithAcl(TacPlusTestCase):
+    """tac_plus: "password acl NAME = ..." applies only to requests that match the ACL, as "password acl NAME { ... }" does."""
+
+    CONFIG = """
+	acl = jump { nac = 192.0.2.0/24 }
+	user = braces {
+		password acl jump {
+			login = clear jumppw
+			pap = clear jumppw
+		}
+		password {
+			login = clear otherpw
+			pap = clear otherpw
+		}
+	}
+	user = equal {
+		password acl jump = clear jumppw
+		password = clear otherpw
+	}
+	user = negated {
+		password acl not jump = clear otherpw
+		password = clear jumppw
+	}
+	user = only {
+		password acl jump = clear jumppw
+	}
+"""
+
+    def passwords(self, user, rem_addr):
+        """The passwords that PAP and ASCII login accept from rem_addr."""
+        c = self.connect()
+        return {kind: [pw for pw in ("jumppw", "otherpw") if login(c, user, pw, rem_addr=rem_addr).ok]
+                for kind, login in (("pap", type(c).pap), ("login", type(c).ascii_login))}
+
+    def test_matching_source(self):
+        for user in ("braces", "equal", "negated", "only"):
+            with self.subTest(user=user):
+                self.assertEqual(self.passwords(user, "192.0.2.1"), {"pap": ["jumppw"], "login": ["jumppw"]})
+
+    def test_other_source(self):
+        for user in ("braces", "equal", "negated"):
+            with self.subTest(user=user):
+                self.assertEqual(self.passwords(user, "198.51.100.1"), {"pap": ["otherpw"], "login": ["otherpw"]})
+        self.assertEqual(self.passwords("only", "198.51.100.1"), {"pap": [], "login": []})
+
+
 if __name__ == "__main__":
     unittest.main()
