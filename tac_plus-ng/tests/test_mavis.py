@@ -85,7 +85,7 @@ MOUNT_VIEWS = "TACTEST_MOUNT_VIEWS"
 
 def cache_entries(cache):
     """The answer files of tacinfo_cache in cache, without its taint files (".t")."""
-    return [f for f in glob.glob(os.path.join(cache, "*", "*")) if not f.endswith(".t") and os.path.isfile(f)]
+    return [f for f in glob.glob(os.path.join(glob.escape(cache), "*", "*")) if not f.endswith(".t") and os.path.isfile(f)]
 
 
 PERMIT = """
@@ -760,7 +760,7 @@ class TacinfoCacheUserTimeout(DaemonTestCase):
         stub = Stub(d)
         stub.set(users={"alice": {"password": "pw", "member": ["admins"]}})
         self.assertEqual(self.author(d), ("PASS_ADD", ["priv-lvl=15"]))
-        (path,) = glob.glob(os.path.join(cache, "*", "*"))
+        (path,) = glob.glob(os.path.join(glob.escape(cache), "*", "*"))
         then = time.time() - age
         os.utime(path, (then, then))
         stub.set(**(scenario or {"users": {}}))
@@ -7426,7 +7426,7 @@ class TacinfoCacheUserTaint(DaemonTestCase):
 
     @staticmethod
     def taint_file(cache):
-        (path,) = glob.glob(os.path.join(cache, "*", "*.t"))
+        (path,) = glob.glob(os.path.join(glob.escape(cache), "*", "*.t"))
         return path
 
     def test_older_answer_in_one_process(self):
@@ -7553,7 +7553,7 @@ class TacinfoCacheUserTaint(DaemonTestCase):
         self.assertEqual(self.snapshot(cache), files, "no cache write")
         with open(taint, "rb") as f:
             self.assertEqual(f.read(), generation)
-        self.assertEqual(glob.glob(taint + "-*"), [], "a temporary file stays")
+        self.assertEqual(glob.glob(glob.escape(taint) + "-*"), [], "a temporary file stays")
         os.unlink(hook.path(fault))
         for _ in range(2):
             self.assertEqual(self.author(d, "10.2.2.2"), ("PASS_ADD", ["priv-lvl=1"]))
@@ -7615,7 +7615,7 @@ class TacinfoCacheUserTaint(DaemonTestCase):
         while not any(pattern.search(m) for m in log.messages) and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertTrue(any(pattern.search(m) for m in log.messages), (pattern, log.messages))
-        self.assertEqual(glob.glob(os.path.join(cache, "*", "*.t*")), [], "a taint file or a temporary file")
+        self.assertEqual(glob.glob(os.path.join(glob.escape(cache), "*", "*.t*")), [], "a taint file or a temporary file")
 
     @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
     def test_failed_taint_write_stays_in_its_process(self):
@@ -7712,7 +7712,7 @@ class TacinfoCacheUserTaint(DaemonTestCase):
         self.assertEqual(cache_entries(cache), [kept])
         with d.connect(listener="lab") as c:
             self.assertEqual(c.pap("alice", "pw").status_name, "FAIL")
-        self.assertTrue(glob.glob(os.path.join(lab_cache, "*", "*.t")))
+        self.assertTrue(glob.glob(os.path.join(glob.escape(lab_cache), "*", "*.t")))
         stub.set(users=self.NEW)
         self.assertEqual(self.shell(d), ["priv-lvl=1"], "the old answer after the taint file write in lab")
         self.failed(hook, "fail-rename-taint", cache, generation)
@@ -7748,12 +7748,12 @@ class TacinfoCacheUserTaint(DaemonTestCase):
         hook.arm("fail-rename-taint")
         hook.arm("fail-unlink-cache-tmp")
         self.must_change(d, stub)
-        left = glob.glob(os.path.join(cache, "*", "*.t-*"))
+        left = glob.glob(os.path.join(glob.escape(cache), "*", "*.t-*"))
         self.assertEqual(len(left), 1, left)
         # the module of lab writes the taint file that the module of the default realm could not write
         stub.set(users=self.NEW)
         self.assertEqual(self.shell(d, "lab"), ["priv-lvl=1"])
-        self.assertEqual(glob.glob(os.path.join(cache, "*", "*.t-*")), left)
+        self.assertEqual(glob.glob(os.path.join(glob.escape(cache), "*", "*.t-*")), left)
 
     def in_mount_namespace(self):
         """Outside the namespace: run the test again in a user and mount namespace, and give True."""
@@ -7797,12 +7797,12 @@ class TacinfoCacheUserTaint(DaemonTestCase):
             with open(hook.path(fault), "w") as f:
                 f.write(cache)
         self.must_change(d, stub)
-        left = glob.glob(os.path.join(cache, "*", "*.t-*"))
+        left = glob.glob(os.path.join(glob.escape(cache), "*", "*.t-*"))
         self.assertEqual(len(left), 1, left)
         self.must_change(d, stub, listener="lab")
-        self.assertEqual(len(glob.glob(os.path.join(other, "*.t"))), 1, "the lab realm did not write its taint file")
+        self.assertEqual(len(glob.glob(os.path.join(glob.escape(other), "*.t"))), 1, "the lab realm did not write its taint file")
         self.must_change(d, stub)
-        self.assertEqual(glob.glob(os.path.join(cache, "*", "*.t-*")), left)
+        self.assertEqual(glob.glob(os.path.join(glob.escape(cache), "*", "*.t-*")), left)
 
     @unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build, mount namespace")
     def test_taint_subdirectory_with_two_names(self):
@@ -7831,13 +7831,13 @@ class TacinfoCacheUserTaint(DaemonTestCase):
             with open(hook.path(fault), "w") as f:
                 f.write(cache)
         self.must_change(d, stub)
-        (left,) = glob.glob(os.path.join(subdir, "*.t-*"))
+        (left,) = glob.glob(os.path.join(glob.escape(subdir), "*.t-*"))
         stub.set(users={user: {"password": "pw", "member": ["admins"], "mustchange": True}})
         with d.connect(listener="lab") as c:
             self.assertEqual(c.pap(user, "pw").status_name, "FAIL")
         self.assertFalse(os.path.exists(left), "the lab realm did not remove the temporary file")
         self.must_change(d, stub)
-        self.assertEqual(len(glob.glob(os.path.join(subdir, "*.t-*"))), 1)
+        self.assertEqual(len(glob.glob(os.path.join(glob.escape(subdir), "*.t-*"))), 1)
 
     def test_answer_after_the_mark_is_kept(self):
         """A request that starts after the removal gets its answer kept."""
@@ -8002,7 +8002,7 @@ class TacauthLimitInterimSkip(DaemonTestCase):
         with open(other) as f:
             self.assertEqual(f.read(), "other file\n")
         self.assertEqual([(e["user"], e["result"]) for e in stub.requests()], [("bob", "NAK")])
-        self.assertTrue(glob.glob(os.path.join(directory, "*", "*")), "no file in the directory")
+        self.assertTrue(glob.glob(os.path.join(glob.escape(directory), "*", "*")), "no file in the directory")
 
     def test_pending_failure_is_counted_after_a_refusal(self):
         """The answer for carol arrives after the refusal of bob; only the refusal is not counted."""
@@ -8212,7 +8212,7 @@ class TacauthLimitLongFile(DaemonTestCase):
         return d, stub, directory
 
     def count_file(self, directory):
-        files = glob.glob(os.path.join(directory, "*", "*"))
+        files = glob.glob(os.path.join(glob.escape(directory), "*", "*"))
         self.assertEqual(len(files), 1, files)
         with open(files[0]) as f:
             return f.read()

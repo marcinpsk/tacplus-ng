@@ -536,7 +536,7 @@ class MabInTheTacinfoCache(CallCheckCase):
         d, stub, cache = self.start(options="endpoint cache timeout = 30")
         r = mab(self.radius(SECRET, daemon=d))
         self.assertEqual(r.code_name, "Access-Accept", r)
-        (path,) = glob.glob(os.path.join(cache, "*", "*"))
+        (path,) = glob.glob(os.path.join(glob.escape(cache), "*", "*"))
         for age, requests in ((20, 1), (40, 2)):
             with self.subTest(age=age):
                 t = time.time() - age
