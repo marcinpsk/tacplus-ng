@@ -2142,6 +2142,58 @@ class EqualOnIpv6Address(DaemonTestCase):
 
 
 @needs_loopback_net
+class NasIpv6Address(DaemonTestCase):
+    """NAS-IPv6-Address (RFC 3162 2.1) is a 16-byte IPv6 address of the device; another length is not used."""
+
+    NAS_IPV6_ADDRESS = 95
+    CONFIG = """
+	include = "%s"
+	device radius-nas {
+		address = 127.0.0.6
+		key = tactest
+		radius.key = %s
+	}
+	device other {
+		address = 2001:db8::50
+	}
+	user alice {
+		password login = clear alicepw
+		password pap = login
+	}
+	log nas {
+		destination = "$tmp/nas.log"
+		radius.access format = "RAD $${device.address} $${user}"
+	}
+	radius.access log = nas
+	profile admin {
+		script {
+			if (device.name == other) set radius[Reply-Message] = "other"
+			if (device.name == radius-nas) set radius[Reply-Message] = "radius-nas"
+			permit
+		}
+	}
+	ruleset {
+		rule { script { profile = admin permit } }
+	}
+""" % (DICTIONARY, SECRET)
+    UDP = True
+
+    def messages(self, address):
+        r = self.radius(SECRET, source=NAS).access_request("alice", "alicepw", attributes=[(self.NAS_IPV6_ADDRESS, address)],
+                                                           message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        return r.get(radius.REPLY_MESSAGE)
+
+    def test_ipv6_address_selects_the_device(self):
+        self.assertEqual(self.messages(bytes.fromhex("20010db8000000000000000000000050")), [b"other"])
+        self.wait_log("nas", "RAD 2001:db8::50 alice\n")
+
+    def test_four_bytes_are_not_an_address(self):
+        self.assertEqual(self.messages(bytes([192, 0, 2, 50])), [b"radius-nas"])
+        self.wait_log("nas", "RAD 127.0.0.6 alice\n")
+
+
+@needs_loopback_net
 class StringWithNul(DaemonTestCase):
     """A RADIUS text value ends at its first NUL, as a TACACS+ value and User-Name do: "abc\\0suffix" is "abc"."""
 
