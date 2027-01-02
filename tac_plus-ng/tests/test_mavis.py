@@ -7365,6 +7365,90 @@ class TacinfoCacheMustChange(DaemonTestCase):
         self.assertEqual([e["type"] for e in stub.requests()], ["INFO"])
 
 
+class TacinfoCachePasswordChange(DaemonTestCase):
+    """A password change (CHPW) that the backend accepts makes the kept answers of the user old.
+
+    tacinfo_cache gave CHPW to the backend and did not look at the answer. An INFO answer with a
+    password in its profile stayed in the cache file: the old password still logged in from the cache
+    file, here in a realm with "login backend = mavis prefetch".
+    """
+
+    CONFIG = None
+    OLD = {"password": "old", "profile": "{ password login = clear old }"}
+    NEW = {"password": "new", "profile": "{ password login = clear new }"}
+
+    def start(self):
+        """The first login in "dev" keeps the INFO answer with the old password."""
+        cache = tempfile.mkdtemp(prefix="tacinfo-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, cache)
+        backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
+        d = self.start_daemon('\tmavis module = tacinfo_cache { directory = "%s" }\n' % cache + Stub.module(childs=(1, 1))
+                              + backend + PERMIT + "\trealm dev { login backend = mavis prefetch }\n", listen={"dev": "realm = dev"})
+        stub = Stub(d)
+        stub.set(users={"alice": self.OLD})
+        with d.connect(listener="dev") as c:
+            self.assertEqual(c.ascii_login("alice", "old").status_name, "PASS")
+        return d, stub
+
+    @staticmethod
+    def change(d, stub, old):
+        """The password change dialog in the default realm: it sends CHPW. The CHPW answer has no profile."""
+        stub.set(users={"alice": {"password": "old", "new_password": "new"}})
+        with d.connect() as c:
+            return c.ascii_login("alice", "", data=[old, "new", "new"]).status_name
+
+    @staticmethod
+    def logins(d):
+        """A login in "dev" with the old password, then with the new one."""
+        statuses = []
+        for password in ("old", "new"):
+            with d.connect(listener="dev") as c:
+                statuses.append(c.ascii_login("alice", password).status_name)
+        return statuses
+
+    def test_change_makes_the_kept_answer_old(self):
+        d, stub = self.start()
+        self.assertEqual(self.change(d, stub, "old"), "PASS")
+        stub.set(users={"alice": self.NEW})
+        self.assertEqual(self.logins(d), ["FAIL", "PASS"], "the old password logged in from the cache file")
+        self.assertEqual([(e["type"], e["realm"]) for e in stub.requests()],
+                         [("INFO", "dev"), ("CHPW", "default"), ("INFO", "dev")])
+
+    def test_failed_change_keeps_the_answer(self):
+        """The backend refuses the change: the password stays, and the logins use the kept answer."""
+        d, stub = self.start()
+        self.assertEqual(self.change(d, stub, "wrong"), "FAIL")
+        self.assertEqual(self.logins(d), ["PASS", "FAIL"])
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("INFO", "ACK"), ("CHPW", "NAK")])
+
+
+class TacinfoCacheTimestamp(DaemonTestCase):
+    """tacinfo_cache compares TIMESTAMP as a number, as tac_plus-ng does.
+
+    A backend that writes the TIMESTAMP 16777217 as 00016777217 gives an answer that tac_plus-ng takes.
+    tacinfo_cache compared the text: the answer was of another request, so the module did not keep it.
+    """
+
+    CONFIG = None
+    # the TIMESTAMP is the session id as the header has it: this id is the same number in both byte orders
+    SESSION_ID = 0x01000001
+
+    def test_timestamp_with_leading_zeros(self):
+        cache = tempfile.mkdtemp(prefix="tacinfo-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, cache)
+        module = Stub.module(childs=(1, 1),
+                             script='\t\tscript out { if ($$TIMESTAMP == 16777217) { set $$TIMESTAMP = "00016777217" } }')
+        d = self.start_daemon('\tmavis module = tacinfo_cache { directory = "%s" }\n' % cache + module + BACKEND + SHELL_BY_GROUP)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw", "member": ["admins"]}})
+        for _ in range(2):
+            with d.connect() as c:
+                r = c.session(session_id=self.SESSION_ID).author("alice", ["service=shell", "cmd="])
+            self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["priv-lvl=15"]))
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO"], "the module did not keep the answer")
+        self.assertEqual(glob.glob(os.path.join(cache, "*", "*.t")), [], "the answer made the kept answers of the user old")
+
+
 class TacinfoCacheUserTaint(DaemonTestCase):
     """A must-change answer makes all kept answers of the user old, also for answers that come later and other processes.
 
@@ -8636,9 +8720,12 @@ class TacauthLimitConcurrent(DaemonTestCase):
         """A count file whose first line is not "count = N" is a count that the module cannot read.
 
         The module took such a file as count 0: the login went to the backend without the limit.
+        sscanf("count = %u") also read a count after a line feed, without spaces, with a minus sign, above 2^32 - 1,
+        with text after it, and without a line feed.
         """
         d, stub = self.start("one", hook=False)
-        cases = {"alice": b"", "bob": b"user = bob\n"}
+        cases = {"alice": b"", "bob": b"user = bob\n", "carol": b"count = \n1\n", "dave": b"count=1\n", "erin": b"count = -1\n",
+                 "frank": b"count = 4294967296\n", "grace": b"count = 1x\n", "heidi": b"count = 1"}
         stub.set(users={user: {"password": "pw"} for user in cases})
         for user, content in cases.items():
             with self.subTest(content=content):
