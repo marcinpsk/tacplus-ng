@@ -219,6 +219,8 @@ struct av_ctx {
     char *arr[AV_A_ARRAYSIZE];
     void *app_cb;
     void *app_ctx;
+    char *saved_response;	// USER_RESPONSE that a hand-off to the next module took away; not an attribute
+    char *saved_result;		// RESULT at that hand-off
 };
 
 typedef struct mavis_ctx mavis_ctx;
@@ -324,6 +326,12 @@ av_ctx *av_new(void *, void *);
 void av_setcb(av_ctx *, void *, void *);
 void av_free(av_ctx *);
 void av_free_private(av_ctx *);
+// USER_RESPONSE at a hand-off to the next module: hide it, then give it back if that module gives the request on unchanged
+void av_response_hide(av_ctx *);
+void av_response_resolve(av_ctx *, int);
+void av_response_drop(av_ctx *);
+// an answer in a new context takes over what belongs to its request: callback, context, hidden USER_RESPONSE
+void av_inherit(av_ctx *, av_ctx *);
 char *av_get(av_ctx *, int);
 void av_set(av_ctx *, int, char *);
 void av_setf(av_ctx *, int, char *, ...)

@@ -2873,6 +2873,8 @@ static enum token mavis_script_eval_r(mavis_ctx *mcx, av_ctx *ac, struct mavis_a
 	break;
     case S_unset:
 	av_unset(ac, m->a.a);
+	if (m->a.a == AV_A_USER_RESPONSE)
+	    av_response_drop(ac);
 	mavis_script_eval_debug(mcx, m);
 	if (common_data.debug & DEBUG_ACL_FLAG)
 	    fprintf(stderr, "%s/line %u: [%s] %s\n", mcx->identity_source_name, m->line, codestring[m->code].txt, av_char[m->a.a].name);

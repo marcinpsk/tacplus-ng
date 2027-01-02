@@ -723,6 +723,18 @@ expire FTP = 0</screen>
         The list check above applies to each answer. Thus, in an answer that is not <literal>ACK</literal>, a
         backend sends only <literal>RESULT</literal> and, if necessary, <literal>USER_RESPONSE</literal>. It does
         not send groups or a profile from a lookup that did not complete.</para>
+        <para>When a module gives a request to the next module, libmavis keeps the <literal>USER_RESPONSE</literal>
+        of the request back. Thus the next module, its <literal>script in</literal> and a <literal>path in</literal>
+        file of the <emphasis>tee</emphasis> module do not see that message, and a backend cannot give it back in
+        its answer. If the next module gives the request on with the same <literal>RESULT</literal> and without a
+        message of its own (for example the <emphasis>null</emphasis> module, or a backend that answers
+        <literal>NFD</literal> without a message), the message comes back. An answer of the next module (for
+        example <literal>ACK</literal>, or <literal>NAK</literal> without a message) replaces it. The NFD answer
+        of a module that answers later (<literal>external</literal>, <literal>external-mt</literal>) with
+        <literal>action not-found = reject</literal> is also such an answer: it gives <literal>NAK</literal> without
+        the earlier message.
+        <literal>unset $USER_RESPONSE</literal> in a script also removes a message that libmavis keeps
+        back.</para>
         <para>The <emphasis>external</emphasis>, <emphasis>external-mt</emphasis> and <emphasis>remote</emphasis>
         modules check each answer. An answer is malformed if it:</para>
         <itemizedlist>

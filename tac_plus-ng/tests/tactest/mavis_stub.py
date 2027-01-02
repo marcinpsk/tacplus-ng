@@ -56,12 +56,13 @@ State, all keys optional:
   realm_users   {realm: user table as in "users"}. Select the table by AV_A_REALM.
                 Use "users" if the realm has no table.
   hosts         {address: the host profile (AV_A_TACPROFILE) as it is}
-  result        {key: "ACK" | "NAK" | "NOTFOUND" | "ERROR" | "ACK_DOWN" | "DOWN"}; the first of
+  result        {key: "ACK" | "NAK" | "NOTFOUND" | "ERROR" | "ACK_DOWN" | "DOWN" | "NOTFOUND_FINAL"}; the first of
                 "<user>:<TYPE>", "<user>", "<TYPE>", "*" decides, TYPE
                 being the MAVIS request type (AUTH, INFO, CHPW, ...);
                 ACK_DOWN answers ACK and gives the request to the next
                 module (MAVIS_DOWN); DOWN gives the request to the next
-                module with the result it had, as radmavis does for INFO
+                module with the result it had, as radmavis does for INFO;
+                NOTFOUND_FINAL answers NFD with MAVIS_FINAL, as a remote module does
   dacls         {name: profile (AV_A_TACPROFILE)}: a DACL request for name
                 is ACK with that profile
   message       the user response (AV_A_USER_RESPONSE) of every answer
@@ -100,7 +101,8 @@ Every request becomes one JSON line in the journal, written before the
 answer with a single write() to a file opened with O_APPEND (all
 children share it): pid, n (number of the request in this child), type,
 user, realm, result, caller_cap (null when absent), in_result (the result
-that the request had from an earlier module, or null), in_member (the
+that the request had from an earlier module, or null), in_user_response
+(the same for USER_RESPONSE), in_member (the
 TACMEMBER that it had, or null), custom (the values of CUSTOM_0 to
 CUSTOM_3, each null when absent), certdata (the certificate data,
 AV_A_CERTDATA, or null). Never the password.
@@ -112,7 +114,7 @@ import os
 import sys
 import time
 
-RESULTS = ("ACK", "NAK", "NOTFOUND", "ERROR", "ACK_DOWN", "DOWN")
+RESULTS = ("ACK", "NAK", "NOTFOUND", "ERROR", "ACK_DOWN", "DOWN", "NOTFOUND_FINAL")
 RELEASE_TIMEOUT = 60
 
 HERE = os.path.abspath(__file__)
@@ -228,6 +230,7 @@ def serve(libdir):
         "NOTFOUND": (M.MAVIS_DOWN, M.AV_V_RESULT_NOTFOUND),
         "ACK_DOWN": (M.MAVIS_DOWN, M.AV_V_RESULT_OK),
         "DOWN": (M.MAVIS_DOWN, None),
+        "NOTFOUND_FINAL": (M.MAVIS_FINAL, M.AV_V_RESULT_NOTFOUND),
     }
     n = 0
     while True:
@@ -261,6 +264,7 @@ def serve(libdir):
         dying = state.get("exit") == n
         entry = {"pid": os.getpid(), "n": n, "type": tactype, "user": user, "realm": realm, "result": "exit" if dying else result,
                  "caller_cap": av.get(M.AV_A_CALLER_CAP), "in_result": av.get(M.AV_A_RESULT),
+                 "in_user_response": av.get(M.AV_A_USER_RESPONSE),
                  "in_member": av.get(M.AV_A_TACMEMBER),
                  "custom": [av.get(a) for a in (M.AV_A_CUSTOM_0, M.AV_A_CUSTOM_1, M.AV_A_CUSTOM_2, M.AV_A_CUSTOM_3)],
                  "certdata": av.get(M.AV_A_CERTDATA)}

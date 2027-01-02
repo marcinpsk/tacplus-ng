@@ -634,6 +634,7 @@ static void read_from_child(struct context *ctx, int cur)
 			result = MAVIS_FINAL;
 		    }
 
+		    av_inherit(ans, ctx->ac);
 		    av_free(ctx->ac);
 		    ctx->ac = ans;
 		    ctx->in_use = 0;

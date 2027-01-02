@@ -187,6 +187,8 @@ int mavis_send(mavis_ctx *mcx, av_ctx **ac)
     if (mcx) {
 	if (!mavis_sanitycheck(mcx, *ac)) {
 	    av_addserial(*ac);
+	    if (!(*ac)->arr[AV_A_CURRENT_MODULE])	// a new request: nothing of an earlier one stays
+		av_response_drop(*ac);
 	    if (!strcmp((*ac)->arr[AV_A_TYPE], AV_V_TYPE_LOGSTATS))
 		av_set(*ac, AV_A_RESULT, AV_V_RESULT_OK);
 
@@ -725,8 +727,51 @@ void av_free(av_ctx *ac)
 {
     if (ac) {
 	av_clear(ac);
+	av_response_drop(ac);
 	free(ac);
     }
+}
+
+void av_response_drop(av_ctx *ac)
+{
+    Xfree(&ac->saved_response);
+    Xfree(&ac->saved_result);
+}
+
+void av_response_hide(av_ctx *ac)
+{
+    if (!ac->arr[AV_A_USER_RESPONSE])
+	return;
+    av_response_drop(ac);
+    ac->saved_response = ac->arr[AV_A_USER_RESPONSE];
+    ac->arr[AV_A_USER_RESPONSE] = NULL;
+    if (ac->arr[AV_A_RESULT])
+	ac->saved_result = Xstrdup(ac->arr[AV_A_RESULT]);
+}
+
+// result: what the module that got the request did with it
+void av_response_resolve(av_ctx *ac, int result)
+{
+    if (result == MAVIS_DEFERRED || !ac || !ac->saved_response)
+	return;
+    char *r = ac->arr[AV_A_RESULT];
+    // a final NFD goes to the next module ("action not-found = continue") or ends the chain: as MAVIS_DOWN
+    if ((result == MAVIS_DOWN || (result == MAVIS_FINAL && r && !strcmp(r, AV_V_RESULT_NOTFOUND))) && !ac->arr[AV_A_USER_RESPONSE] && (r ? ac->saved_result && !strcmp(r, ac->saved_result) : !ac->saved_result)) {
+	ac->arr[AV_A_USER_RESPONSE] = ac->saved_response;
+	ac->saved_response = NULL;
+    }
+    av_response_drop(ac);
+}
+
+void av_inherit(av_ctx *answer, av_ctx *request)
+{
+    answer->app_cb = request->app_cb;
+    answer->app_ctx = request->app_ctx;
+    av_response_drop(answer);
+    answer->saved_response = request->saved_response;
+    answer->saved_result = request->saved_result;
+    request->saved_response = NULL;
+    request->saved_result = NULL;
 }
 
 void av_free_private(av_ctx *ac)

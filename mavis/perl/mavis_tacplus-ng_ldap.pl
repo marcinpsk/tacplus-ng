@@ -254,7 +254,7 @@ use Net::LDAP qw(LDAP_INVALID_CREDENTIALS LDAP_CONSTRAINT_VIOLATION LDAP_SIZELIM
 use Net::LDAP::Constant qw(LDAP_EXTENSION_PASSWORD_MODIFY LDAP_CAP_ACTIVE_DIRECTORY);
 use Net::LDAP::Extension::SetPassword;
 use Net::LDAP::Extra qw(AD);
-use Net::LDAP::Util qw(escape_filter_value);
+use Net::LDAP::Util qw(escape_filter_value ldap_error_desc);
 use IO::Socket::SSL;
 use Time::Local 'timegm';
 use Time::HiRes qw(gettimeofday tv_interval);
@@ -271,6 +271,23 @@ my $ldap = undef;
 my $user_ldap = undef;
 
 my @V;
+
+my %ad_error_codes = (
+	"525" => "Invalid credentials.", # "User not found.", actually
+	"52e" => "Invalid credentials.",
+	"530" => "Not permitted to logon at this time.",
+	"531" => "Not permitted to logon at this workstation.",
+	"532" => "Password expired.",
+	"533" => "Account disabled.",
+	"701" => "Account expired.",
+	"773" => "User must reset password.",
+	"775" => "User account locked.",
+);
+
+# the message of a refused user bind before a password change; one line number, as an unknown user gets it too
+sub chpw_bind_refused($) {
+	return $_[0] . " (" . __LINE__ . ")";
+}
 
 # an error of a group search or of the bind before them: the answer has no groups, also not the GIDS of the posixGroup
 # lookup, and no list (a value that a reader refuses must not change it to FAIL), as in ldapmavis-mt
@@ -854,17 +871,6 @@ retry_once:
 			my $code = $mesg->code;
 			my $userresponse = undef;
 			if ($code == LDAP_INVALID_CREDENTIALS && $LDAP_SERVER_TYPE eq 'microsoft') {
-				my %ad_error_codes = (
-					"525" => "Invalid credentials.", # "User not found.", actually
-					"52e" => "Invalid credentials.",
-					"530" => "Not permitted to logon at this time.",
-					"531" => "Not permitted to logon at this workstation.",
-					"532" => "Password expired.",
-					"533" => "Account disabled.",
-					"701" => "Account expired.",
-					"773" => "User must reset password.",
-					"775" => "User account locked.",
-				);
 				my $m = $mesg->error;
 				$m =~ s/.*DSID-.*, data ([0-9A-Fa-f]+),.*/$1/;
 				if($caller_cap_chpw && ($m eq "532" || $m eq "773")) {
@@ -914,7 +920,7 @@ retry_once:
 				$mesg =  $user_ldap->bind($authdn, password => $V[AV_A_PASSWORD]);
 				debug_timer_stop;
 				if ($mesg->code) {
-					$V[AV_A_USER_RESPONSE] = $mesg->error . " (" . __LINE__ . ")";
+					$V[AV_A_USER_RESPONSE] = chpw_bind_refused($mesg->error);
 					goto fail if ($mesg->code == LDAP_INVALID_CREDENTIALS || $mesg->code == LDAP_CONSTRAINT_VIOLATION);
 					goto fatal;
 				}
@@ -943,6 +949,18 @@ retry_once:
 		$result = MAVIS_FINAL;
 		goto bye;
 	} else {
+		# an unknown user gets the message of a known user with a wrong password (LDAP result 49, AD data 52e)
+		my $wrong_password;
+		if ($flag_authorize_only) {
+			# AUTH and CHPW go to the next module
+		} elsif ($tactype eq AV_V_TACTYPE_AUTH) {
+			$wrong_password = $LDAP_SERVER_TYPE eq 'microsoft' ? $ad_error_codes{"52e"} : ldap_error_desc(LDAP_INVALID_CREDENTIALS);
+		} elsif ($tactype eq AV_V_TACTYPE_CHPW) {
+			# a generic server without the password modify extension refuses the change before the user bind
+			$wrong_password = $LDAP_SERVER_TYPE ne 'microsoft' && !$has_extension_password_modify ? "Password change is unsupported."
+				: chpw_bind_refused(ldap_error_desc(LDAP_INVALID_CREDENTIALS));
+		}
+		$V[AV_A_USER_RESPONSE] = $wrong_password if defined $wrong_password;
 		goto down;
 	}
 

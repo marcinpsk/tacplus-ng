@@ -454,8 +454,7 @@ static void read_from_child(struct context *ctx, int cur)
 	av_set(ac_in, AV_A_RESULT, AV_V_RESULT_ERROR);
 	q_tmp.serial = av_get(ac_in, AV_A_SERIAL);
     }
-    ac_in->app_ctx = q->ac->app_ctx;
-    ac_in->app_cb = q->ac->app_cb;
+    av_inherit(ac_in, q->ac);
     av_free(q->ac);
     q->ac = ac_in;
     q->serial = q_tmp.serial;
