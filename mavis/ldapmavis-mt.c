@@ -1413,16 +1413,20 @@ static void *run_thread(void *arg)
     if (rc != LDAP_SUCCESS)
 	fprintf(stderr, "%d: %s\n", __LINE__, ldap_err2string(rc));
 
-    if (rc == LDAP_SUCCESS && ldap_count_entries(ldap, res) != 1) {
+    int entries = rc == LDAP_SUCCESS ? ldap_count_entries(ldap, res) : -1;
+    if (entries == 0) {
+	// an unknown user goes to the next module (NFD), with the message of a wrong password (LDAP result 49, AD 52e)
 	ldap_msgfree(res);
 	char *tactype = av_get(ac, AV_A_TACTYPE);
 	if (!strcmp(tactype, AV_V_TACTYPE_AUTH) || !strcmp(tactype, AV_V_TACTYPE_CHPW)) {
-	    // the message of a wrong password (LDAP result 49, AD data 52e): an unknown user gets the same answer
 	    char *out = NULL;
 	    av_set(ac, AV_A_USER_RESPONSE, translate_ldap_error(ldap_err2string(LDAP_INVALID_CREDENTIALS),
 								(capabilities & CAP_AD) ? ", data 52e," : NULL, &out));
 	    free(out);
 	}
+	av_set(ac, AV_A_RESULT, AV_V_RESULT_NOTFOUND);
+    } else if (rc == LDAP_SUCCESS && entries != 1) {
+	ldap_msgfree(res);
 	av_set(ac, AV_A_RESULT, AV_V_RESULT_FAIL);
 	result = MAVIS_FINAL;
     } else if (rc == LDAP_SUCCESS) {

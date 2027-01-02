@@ -88,6 +88,11 @@ def cache_entries(cache):
     return [f for f in glob.glob(os.path.join(cache, "*", "*")) if not f.endswith(".t") and os.path.isfile(f)]
 
 
+def ban_text(message):
+    """The ban message of tacauth_limit without the remaining seconds and the id of the count file."""
+    return re.sub(r"another \d+ seconds\) \[id: [^]]*\]", "another N seconds) [id: ID]", message)
+
+
 PERMIT = """
 	ruleset {
 		rule { script { permit } }
@@ -8157,6 +8162,23 @@ class TacauthLimitScope(DaemonTestCase):
         self.assertEqual([(e["type"], e["result"]) for e in stub.requests() if e["type"] != "INFO"],
                          [(tactype, "NAK") for tactype, _ in logins] * 2
                          + [("AUTH", "ACK"), ("AUTH", "NAK"), ("CHAP", "ACK")])
+
+    def test_unknown_user_is_counted(self):
+        """An NFD answer (no module knows the user) is a failed login: the same ban as after a wrong password."""
+        d, stub = self.limited()
+        stub.set(users={"bob": {"password": "pw"}})
+        bans = []
+        for user in ("bob", "mallory"):
+            with d.connect() as c:
+                self.assertEqual(c.pap(user, "wrong").status_name, "FAIL", user)
+            with d.connect() as c:
+                r = c.pap(user, "pw")
+            self.assertEqual(r.status_name, "FAIL", user)
+            bans.append(ban_text(r.server_msg))
+        self.assertIn("banned", bans[0])
+        self.assertEqual(bans[1], bans[0])
+        self.assertEqual([(e["user"], e["result"]) for e in stub.requests("AUTH")],
+                         [("bob", "NAK"), ("mallory", "NOTFOUND")])
 
     def test_the_address_separates_counters_only_if_it_is_an_ip_address(self):
         d, stub = self.limited()

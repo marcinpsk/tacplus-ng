@@ -231,8 +231,12 @@ static int mavis_recv_out(mavis_ctx * mcx, av_ctx ** ac)
     char *u = av_get(*ac, AV_A_USER);
     char *i = av_get(*ac, AV_A_IPADDR);
     char *r = av_result(*ac);
+    char *tactype = av_get(*ac, AV_A_TACTYPE);
+    // an unknown user (NFD) of a password check counts as a wrong password; INFO lookups do not count
+    int failed = !strcmp(r, AV_V_RESULT_FAIL)
+	|| (!strcmp(r, AV_V_RESULT_NOTFOUND) && tactype && !strcmp(tactype, AV_V_TACTYPE_AUTH));
     if (t && i && u) {
-	if (!strcmp(r, AV_V_RESULT_FAIL)
+	if (failed
 	    && (!strcmp(t, AV_V_TYPE_TACPLUS)
 		|| !strcmp(t, AV_V_TYPE_FTP)))
 	    cache_add_addr(mcx->cache_blacklist, "", i);

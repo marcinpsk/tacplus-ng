@@ -289,6 +289,13 @@ sub chpw_bind_refused($) {
 	return $_[0] . " (" . __LINE__ . ")";
 }
 
+# AD: the text of a refused user bind before a password change, from the data code; an unknown user gets data 52e
+sub ad_bind_refused($) {
+	my $mesg = shift;
+	return $ad_error_codes{$1} if $mesg->error =~ /DSID-.*, data ([0-9A-Fa-f]+),/ && exists $ad_error_codes{$1};
+	return ldap_error_desc($mesg->code);
+}
+
 # an error of a group search or of the bind before them: the answer has no groups, also not the GIDS of the posixGroup
 # lookup, and no list (a value that a reader refuses must not change it to FAIL), as in ldapmavis-mt
 sub group_search_error() {
@@ -904,7 +911,9 @@ retry_once:
 				# the old password: a bind, or the AD error of a correct password that must change (532, 773)
 				$mesg = $user_ldap->bind($authdn, password => $V[AV_A_PASSWORD]);
 				if ($mesg->code && !($mesg->code == LDAP_INVALID_CREDENTIALS && $mesg->error =~ /DSID-.*, data (532|773)[, ]/)) {
-					$V[AV_A_USER_RESPONSE] = $mesg->error . " (" . __LINE__ . ")";
+					# the client gets a fixed text, as an unknown user; the text of the server goes to the log
+					print STDERR "chpw bind for ", $authdn, ": ", $mesg->error, " (" , __LINE__ , ")", "\n";
+					$V[AV_A_USER_RESPONSE] = ad_bind_refused($mesg);
 					goto fail if ($mesg->code == LDAP_INVALID_CREDENTIALS || $mesg->code == LDAP_CONSTRAINT_VIOLATION);
 					goto fatal;
 				}
@@ -957,7 +966,8 @@ retry_once:
 			$wrong_password = $LDAP_SERVER_TYPE eq 'microsoft' ? $ad_error_codes{"52e"} : ldap_error_desc(LDAP_INVALID_CREDENTIALS);
 		} elsif ($tactype eq AV_V_TACTYPE_CHPW) {
 			# a generic server without the password modify extension refuses the change before the user bind
-			$wrong_password = $LDAP_SERVER_TYPE ne 'microsoft' && !$has_extension_password_modify ? "Password change is unsupported."
+			$wrong_password = $LDAP_SERVER_TYPE eq 'microsoft' ? $ad_error_codes{"52e"}
+				: !$has_extension_password_modify ? "Password change is unsupported."
 				: chpw_bind_refused(ldap_error_desc(LDAP_INVALID_CREDENTIALS));
 		}
 		$V[AV_A_USER_RESPONSE] = $wrong_password if defined $wrong_password;

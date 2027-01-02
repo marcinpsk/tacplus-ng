@@ -282,7 +282,7 @@ NONE = frozenset()
 
 BACKENDS = (
     Backend("ldapmavis-mt", ldap_module("external-mt", lambda case: f'"{test_ldapmavis.LDAPMAVIS}" "ldapmavis-mt"'),
-            AUTH_CHPW, INFO, user="carol", password="carolpw", gives_on={"AUTH": "NAK"}, unknown_nak=True,
+            AUTH_CHPW, INFO, user="carol", password="carolpw", gives_on={"AUTH": "NAK"},
             problem=ldap_problem((lambda: os.path.exists(test_ldapmavis.LDAPMAVIS), "the build has no ldapmavis-mt"))),
     Backend("mavis_tacplus-ng_ldap.pl", perl_module(test_ldapmavis.LDAP_PERL),
             AUTH_CHPW, INFO, user="carol", password="carolpw", problem=ldap_problem(PERL_LDAP)),

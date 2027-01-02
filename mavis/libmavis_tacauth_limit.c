@@ -382,7 +382,8 @@ static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
 	return MAVIS_DOWN;
     }
 
-    if (strcmp(t, AV_V_RESULT_FAIL))
+    // an unknown user (NFD) counts as a wrong password: both get the same ban
+    if (strcmp(t, AV_V_RESULT_FAIL) && strcmp(t, AV_V_RESULT_NOTFOUND))
 	return MAVIS_DOWN;
 
     // the values and the buffer before the switch: av_get() can write debug output, Xcalloc() can log
