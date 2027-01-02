@@ -230,9 +230,7 @@ static int mavis_recv_out(mavis_ctx * mcx, av_ctx ** ac)
     char *t = av_get(*ac, AV_A_TYPE);
     char *u = av_get(*ac, AV_A_USER);
     char *i = av_get(*ac, AV_A_IPADDR);
-    char *r = av_get(*ac, AV_A_RESULT);
-    if (!r)
-	r = AV_V_RESULT_FAIL;
+    char *r = av_result(*ac);
     if (t && i && u) {
 	if (!strcmp(r, AV_V_RESULT_FAIL)
 	    && (!strcmp(t, AV_V_TYPE_TACPLUS)

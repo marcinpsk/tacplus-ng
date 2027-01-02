@@ -98,7 +98,7 @@ static int Mavis_parse(mavis_ctx * mcx, struct sym *sym, char *id)
 #if defined(HAVE_mavis_send_in) || defined(HAVE_mavis_recv_out) || defined(HAVE_mavis_recv_in)
 static int fixup_result(mavis_ctx * mcx, av_ctx ** ac, int result)
 {
-    if (*ac && (result == MAVIS_FINAL || result == MAVIS_FINAL_DEFERRED)) {
+    if (*ac && result == MAVIS_FINAL) {
 	char *avres = av_get(*ac, AV_A_RESULT);
 	if (mcx->down && avres && mcx->action_error == S_continue && !strcmp(avres, AV_V_RESULT_ERROR)) {
 	    av_unset(*ac, AV_A_USER_RESPONSE);
@@ -115,6 +115,15 @@ static int fixup_result(mavis_ctx * mcx, av_ctx ** ac, int result)
 	}
     }
     return result;
+}
+#endif
+
+#if defined(HAVE_mavis_send_in) || defined(HAVE_mavis_recv_in)
+// the answer of this module, at once or later: USER_RESPONSE and the actions, once per answer
+static int own_answer(mavis_ctx * mcx, av_ctx ** ac, int result)
+{
+    av_response_resolve(*ac, result);
+    return fixup_result(mcx, ac, result);
 }
 #endif
 
@@ -184,33 +193,30 @@ static int Mavis_send(mavis_ctx * mcx, av_ctx ** ac)
 		return MAVIS_FINAL;
 	    }
 	    result = mavis_send_in(mcx, ac);
-	    av_response_resolve(*ac, result);
-	    result = fixup_result(mcx, ac, result);
+	    result = own_answer(mcx, ac, result);
 	}
 #endif
 	av_response_resolve(*ac, result);	// a module without mavis_send_in(), or "skip"
     }
-    if (current_module && !passing) {
+#ifdef HAVE_mavis_recv_in
+    if (current_module && !passing) {	// the later answer of this module
 	result = mcx->last_result;
 	av_unset(*ac, AV_A_CURRENT_MODULE);
-	av_response_resolve(*ac, result);
-#if defined(HAVE_mavis_send_in) || defined(HAVE_mavis_recv_out) || defined(HAVE_mavis_recv_in)
-	if (result == MAVIS_DOWN)	// the answer of an external module: "action not-found = reject" as in send_in
-	    result = fixup_result(mcx, ac, result);
-#endif
+	result = own_answer(mcx, ac, result);
     }
+#endif
 
     if (result == MAVIS_DOWN && mcx->down && *ac)
 	result = passing ? mcx->down->send(mcx->down, ac) : send_down(mcx, ac);
 
-#ifdef HAVE_mavis_recv_out
     if (result == MAVIS_FINAL && script_verdict != S_skip) {
 	if (mcx->script_interim)
 	    script_verdict = mavis_script_eval(mcx, *ac, mcx->script_interim);
+#ifdef HAVE_mavis_recv_out
 	switch (script_verdict) {
 	case S_skip:
 	    break;
-	case S_return:		// as in Mavis_recv(): no mavis_recv_out(), but "script out" runs
+	case S_return:		// no mavis_recv_out(), but "script out" runs
 	    if (!av_answer_refused(*ac))
 		break;
 	    /* FALLTHROUGH: a refused answer goes through mavis_recv_out() as without "script interim" (a limit module counts it) */
@@ -218,8 +224,8 @@ static int Mavis_send(mavis_ctx * mcx, av_ctx ** ac)
 	    result = mavis_recv_out(mcx, ac);
 	    result = fixup_result(mcx, ac, result);
 	}
-    }
 #endif
+    }
 #ifdef HAVE_mavis_send_out
     mavis_send_out(mcx);	// also after "skip" in "script interim", which keeps the answer away from mavis_recv_out()
 #endif
@@ -258,46 +264,14 @@ static int Mavis_recv(mavis_ctx * mcx, av_ctx ** ac, void *app_ctx)
 {
     DebugIn(DEBUG_MAVIS);
 
+    // the module with the answer sends it through the chain (Mavis_send()): this only finds that module
     int result = MAVIS_DOWN;
 #ifdef HAVE_mavis_recv_in
     result = mavis_recv_in(mcx, ac, app_ctx);
-    // mavis_send_answer() refused the answer: it goes to the application, the modules below do not get it
-    if (result != MAVIS_FINAL_DEFERRED || mavis_av_valid(*ac))
-	result = fixup_result(mcx, ac, result);
 #endif
-    if (result == MAVIS_DOWN && mcx->down && *ac)
-	result = send_down(mcx, ac);
-
-    if (result == MAVIS_DOWN && mcx->down)
-	result = mcx->down->recv(mcx->down, ac, app_ctx);
-
-    if (result == MAVIS_FINAL && mcx->script_interim) {
-	switch (mavis_script_eval(mcx, *ac, mcx->script_interim)) {
-	case S_skip:
-	    goto bye;
-	case S_return:
-	    if (!av_answer_refused(*ac))
-		goto bye2;
-	    /* FALLTHROUGH: as in Mavis_send() */
-	default:;
-	}
-    }
-#ifdef HAVE_mavis_recv_out
-    if (result == MAVIS_FINAL) {
-	result = mavis_recv_out(mcx, ac);
-	result = fixup_result(mcx, ac, result);
-	if (result == MAVIS_DOWN && mcx->down && *ac)
-	    result = mcx->down->send(mcx->down, ac);
-    }
-#endif
-
     if (result == MAVIS_DOWN)
-	result = MAVIS_FINAL;
-  bye2:
-    if (mcx->script_out && result == MAVIS_FINAL)
-	mavis_script_eval(mcx, *ac, mcx->script_out);
+	result = mcx->down ? mcx->down->recv(mcx->down, ac, app_ctx) : MAVIS_DOWN;
 
-  bye:
     Debug((DEBUG_MAVIS, "- " MAVIS_name ":%s = %d\n", __func__, result));
     return result;
 }

@@ -359,9 +359,7 @@ static int mavis_recv_out(mavis_ctx *mcx, av_ctx **ac)
     mcx->hashfile[0] = mcx->hashfile[3];
     mcx->hashfile[1] = mcx->hashfile[4];
 
-    t = av_get(*ac, AV_A_RESULT);
-    if (!t)
-	return MAVIS_DOWN;
+    t = av_result(*ac);
 
     if (!strcmp(t, AV_V_RESULT_OK)) {
 	struct mavis_ids ids;
