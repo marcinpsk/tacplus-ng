@@ -2321,12 +2321,14 @@ class FailedReadiness(DaemonTestCase):
         self.assertEqual(d.stop(remove=False), [])
         self.assertFalse(daemon.alive(child, start), "a child of spawnd outlived stop() after a failed start()")
 
+    @unittest.skipUnless(LINUX, "Daemon.descendants() and alive() read /proc")
     def test_error_of_a_readiness_check(self):
         """A readiness check raises."""
         def listening():
             raise daemon.DaemonError("probe: the readiness check fails")
         self._start_with_detached_child(listening, "probe: the readiness check fails")
 
+    @unittest.skipUnless(LINUX, "Daemon.descendants() and alive() read /proc")
     def test_readiness_timeout(self):
         """spawnd does not get ready within READY_TIMEOUT."""
         with mock.patch.object(daemon, "READY_TIMEOUT", 1.0):
