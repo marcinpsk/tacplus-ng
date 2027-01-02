@@ -242,6 +242,9 @@ class Makefiles(BuildTree):
 
     FILES = ("GNUmakefile", "Makefile.doc", "mavis/Makefile.obj", "spawnd/extra/etc_init.d_spawnd",
              "tac_plus-ng/extra/GNUmakefile")
+    # tac_plus-ng/extra/GNUmakefile installs them
+    EXTRA = ("de.pro-bono-publico.tac_plus-ng.plist", "tac_plus-ng.cfg-ads", "tac_plus-ng.service",
+             "tac_plus-ng.sysusers", "tacspooflog.pl")
 
     def make(self, top, *args, cwd=None, env=None):
         return subprocess.run([MAKE, "-r", "BASE=" + top, *args], cwd=cwd or top, capture_output=True, text=True,
@@ -261,6 +264,19 @@ class Makefiles(BuildTree):
                 p = self.make(top, cwd=extra)
                 self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
                 self.assertFalse(os.path.exists(os.path.join(extra, "etc_init.d_tac_plus-ng")))
+
+    def test_sysusers_file_is_installed_next_to_the_unit(self):
+        top = self.tree()
+        dest = os.path.join(top, "root") + self.configure(top, "tac_plus-ng")["LIBARCHDIR_DEST"] + "/mavis/extra"
+        extra = os.path.join(top, "tac_plus-ng", "extra")
+        for name in self.EXTRA:
+            shutil.copy2(os.path.join(SOURCE, "tac_plus-ng", "extra", name), extra)
+        p = self.make(top, "INSTALLROOT=" + os.path.join(top, "root"), "install", cwd=extra)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertTrue(os.path.exists(os.path.join(dest, "tac_plus-ng.service")), p.stdout + p.stderr)
+        with open(os.path.join(dest, "tac_plus-ng.sysusers")) as f, \
+                open(os.path.join(SOURCE, "tac_plus-ng", "extra", "tac_plus-ng.sysusers")) as g:
+            self.assertEqual(f.read(), g.read())
 
     def test_failed_link_update_keeps_the_library(self):
         """make install_lib: a failed update of the libmavis links must not remove the library it installed."""

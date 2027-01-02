@@ -1,5 +1,11 @@
 Run "make" to create demo certificates for (D)TLS testing.
 
+The workers of the sample configurations run as the user tacacs, and
+openssl makes the keys with mode 0600. Let the workers read the server key:
+
+  chgrp tacacs server.key
+  chmod 0640 server.key
+
 Sample server configuration: ../tac_plus-ng-tls.cfg 
 
 IOS-XE configuration hints:

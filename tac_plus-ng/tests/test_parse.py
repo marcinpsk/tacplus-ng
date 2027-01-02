@@ -51,7 +51,7 @@ import sys
 import tempfile
 import unittest
 
-from tactest import DaemonTestCase, config, features, tls
+from tactest import DaemonTestCase, config, features, sample, tls
 from tactest.daemon import binary, end_marked, marked_env, parse_only, run_marked, sanitizer_env, sanitizers
 
 TESTS = os.path.dirname(os.path.abspath(__file__))
@@ -179,25 +179,61 @@ def sanitizer_findings(out):
     return [line for line in out.splitlines() if any(t in line for t in SANITIZER_TEXT)]
 
 
+def samples_with_own_ids(test):
+    """A copy of sample/ and extra/ where the spawn sections name the ids of the test user, not the worker user:
+    -P then needs no such user on the host (test_worker_user.py parses the samples as they are)."""
+    tmp = tempfile.mkdtemp(prefix="tactest-samples-")
+    test.addCleanup(shutil.rmtree, tmp)
+    root = os.path.join(tmp, "tac_plus-ng")
+    names = set(samples())
+    # the samples as new files, all else as links: samples name files relative to $CONFDIR, e.g. ../../mavis/perl
+    for top, target, real in ((TOP, tmp, {"tac_plus-ng"}), (COMPONENT, root, {"sample", "extra"})):
+        os.makedirs(target, exist_ok=True)
+        for entry in set(os.listdir(top)) - real:
+            os.symlink(os.path.join(top, entry), os.path.join(target, entry))
+    for d in ("sample", "extra"):
+        for dirpath, _, files in os.walk(os.path.join(COMPONENT, d)):
+            os.makedirs(os.path.join(root, os.path.relpath(dirpath, COMPONENT)), exist_ok=True)
+            for entry in files:
+                name = os.path.relpath(os.path.join(dirpath, entry), COMPONENT)
+                if name not in names:
+                    os.symlink(os.path.join(dirpath, entry), os.path.join(root, name))
+    ids = {"userid": os.getuid(), "groupid": os.getgid()}
+    worker_ids = re.compile(r"\b(userid|groupid) = %s\b" % re.escape(sample.worker_user()))
+    for name in names:
+        with open(os.path.join(COMPONENT, name)) as f:
+            text = f.read()
+        with open(os.path.join(root, name), "x") as f:
+            f.write(worker_ids.sub(lambda m: "%s = %d" % (m.group(1), ids[m.group(1)]), text))
+    return root
+
+
+def check_samples(test, root):
+    """Each sample under root (a copy of tac_plus-ng, or tac_plus-ng) parses, except SAMPLE_EXCLUDED."""
+    for name in samples():
+        if name in NEEDS_OPENSSL and "openssl" not in features():
+            continue
+        if name in SAMPLE_EXCLUDED:
+            continue
+        with test.subTest(sample=name):
+            code, out = check(os.path.join(root, name))
+            test.assertEqual(code, 0, out)
+            test.assertEqual(sanitizer_findings(out), [], out)
+
+
 class Samples(unittest.TestCase):
     def test_samples_parse(self):
-        for name in samples():
-            if name in NEEDS_OPENSSL and "openssl" not in features():
-                continue
-            if name in SAMPLE_EXCLUDED:
-                continue
-            with self.subTest(sample=name):
-                code, out = check(os.path.join(COMPONENT, name))
-                self.assertEqual(code, 0, out)
-                self.assertEqual(sanitizer_findings(out), [], out)
+        check_samples(self, samples_with_own_ids(self))
 
     def test_excluded_samples_still_fail(self):
         """Each excluded sample fails for its stated reason: an exit code, not a crash, and its message."""
+        root = samples_with_own_ids(self)
         for name, (reason, expected) in sorted(SAMPLE_EXCLUDED.items()):
             with self.subTest(sample=name):
-                path = os.path.join(COMPONENT, name)
+                path = os.path.join(root, name)
                 self.assertTrue(os.path.exists(path), "%s is gone: drop it from SAMPLE_EXCLUDED" % name)
                 code, out = check(path)
+                out = out.replace(root, COMPONENT)      # the messages of SAMPLE_EXCLUDED name the files of the tree
                 if name in DEMOCA_SAMPLES and democa_present():
                     # The documented "make -C tac_plus-ng/sample/democa" makes
                     # these parse; they are only excluded until it is run.

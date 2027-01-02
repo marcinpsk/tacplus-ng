@@ -75,6 +75,16 @@ I'll silently ignore this requirement for now:</p>
 cp /usr/local/lib/mavis/extra/tac_plus-ng.cfg-ads /usr/local/etc/tac_plus-ng.cfg
 </pre></li>
 <li>
+<p>The sample configuration runs the workers as the system user and group <tt>tacacs</tt>.
+Make them, and let the workers read the configuration file. The file <tt>tac_plus-ng.sysusers</tt>
+is in the same directory as the sample. The tac_plus-ng manual gives the commands for a system without systemd.</p>
+<pre class="screen">
+install -D -m 0644 /usr/local/lib/mavis/extra/tac_plus-ng.sysusers /etc/sysusers.d/tac_plus-ng.conf
+systemd-sysusers
+chgrp tacacs /usr/local/etc/tac_plus-ng.cfg
+chmod 0640 /usr/local/etc/tac_plus-ng.cfg
+</pre></li>
+<li>
 <p>Edit <tt>/usr/local/etc/tac_plus-ng.cfg</tt> with your favorite
 editor. As a minimum, you'll have to modify the <tt>setenv</tt>
 variables starting with <tt>LDAP_</tt> to match your local

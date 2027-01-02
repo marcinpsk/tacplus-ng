@@ -2433,7 +2433,7 @@ class NamespaceCollection(unittest.TestCase):
     def test_excluding_all_inner_cases_leaves_no_namespace_runner(self):
         proc = self.collect("test_pammavis.py",
                             "not ascii and not pap and not LegacyRequests and not LockedAccount and not Credentials"
-                            " and not PasswordCopies")
+                            " and not PasswordCopies and not PamInMavisd")
         self.assertEqual(proc.returncode, 5, proc.stdout + proc.stderr)
         self.assertNotIn("::Namespace::", proc.stdout)
 
