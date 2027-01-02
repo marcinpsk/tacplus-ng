@@ -63,7 +63,10 @@ static int pam_conv(int num_msg, PAM_CONV_ARG2_TYPE ** msg, struct pam_response 
 	    break;
 	default:
 	    while (--count > -1)
-		free(reply[count].resp);
+		if (reply[count].resp) {
+		    memwipe(reply[count].resp, strlen(reply[count].resp));
+		    free(reply[count].resp);
+		}
 	    free(reply);
 	    return PAM_CONV_ERR;	/* won't happen */
 	}
@@ -114,6 +117,31 @@ static int check_auth(char *user, char *pass, int chpass, const char **pamerr, s
     pam_end(ph, res);
 
     return res;
+}
+
+// a line of stdin with its LF, at *line (*size bytes); a longer line moves to a larger buffer, and the old one is erased
+static ssize_t read_line(char **line, size_t *size)
+{
+    size_t len = 0;
+    while (1) {
+	if (len + 2 > *size) {
+	    size_t n = *size ? 2 * *size : 256;
+	    char *l = Xcalloc(1, n);
+	    if (*line) {
+		memcpy(l, *line, len);
+		memwipe(*line, *size);
+		free(*line);
+	    }
+	    *line = l, *size = n;
+	}
+	// a read per byte: no buffer keeps a copy of the request
+	if (Read(0, *line + len, 1) < 1)
+	    break;
+	if ((*line)[len++] == '\n')
+	    break;
+    }
+    (*line)[len] = 0;
+    return (ssize_t) len;
 }
 
 // the size of GIDS with the NUL; the manual names it
@@ -243,15 +271,23 @@ int main(int argc, char **argv)
     char *line = NULL;
     size_t size = 0;
     ssize_t len;
-    while ((len = getline(&line, &size, stdin)) > 0) {
+    while ((len = read_line(&line, &size)) > 0) {
 	if (!strcmp(line, "=\n")) {
 	    // the answer replaces the request: it has the pairs of the request that the answer keeps
 	    int result = answer(ac);
-	    size_t n = av_array_to_char_len(ac);
+	    // the answer has the password: write() keeps no copy in a stdio buffer (the first printf() also on its stack)
+	    size_t n = av_array_to_char_len(ac) + 16;
 	    char *out = Xcalloc(1, n);
 	    int l = av_array_to_char(ac, out, n, NULL);
-	    printf("%s=%d\n", l > 0 ? out : "", result);
-	    fflush(stdout);
+	    size_t m = l > 0 ? (size_t) l : 0;
+	    m += (size_t) snprintf(out + m, n - m, "=%d\n", result);
+	    for (size_t off = 0; off < m;) {
+		ssize_t w = Write(1, out + off, m - off);
+		if (w < 1)
+		    break;
+		off += (size_t) w;
+	    }
+	    memwipe(out, n);
 	    free(out);
 	    av_free(ac);
 	    ac = av_new(NULL, NULL);
@@ -264,6 +300,7 @@ int main(int argc, char **argv)
 		exit(-1);
 	    }
 	    av_char_to_array(ac, line, NULL);
+	    memwipe(line, (size_t) len);
 	}
     }
 

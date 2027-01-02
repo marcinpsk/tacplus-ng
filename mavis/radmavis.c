@@ -6,6 +6,7 @@
 
 #include "misc/sysconf.h"
 #include "mavis.h"
+#include "misc/memops.h"
 #include <stdlib.h>
 #include <string.h>
 #ifdef DEBUG
@@ -66,6 +67,15 @@ static void usage(void)
 #endif
 	    "\n");
     exit(-1);
+}
+
+// free a list of attributes; the User-Password value is erased first
+static void avpair_free_wiped(VALUE_PAIR *vp)
+{
+    for (VALUE_PAIR *p = vp; p; p = p->next)
+	if (p->attribute == PW_USER_PASSWORD)
+	    memwipe(p->strvalue, sizeof(p->strvalue));
+    rc_avpair_free(vp);
 }
 
 static void set_rc(rc_handle *rh, char *a, char *v)
@@ -189,6 +199,11 @@ int main(int argc, char **argv)
 	return ERROR_RC;
     }
 
+    // stdin without a buffer (a read per byte) keeps no copy of a request; the stdout buffer is erased after each answer
+    size_t out_size = 8192;
+    char *out = Xcalloc(1, out_size);
+    setvbuf(stdin, NULL, _IONBF, 0);
+    setvbuf(stdout, out, _IOFBF, out_size);
     while (fgets(buf, sizeof(buf), stdin)) {
 	int mavis_attr;
 	char mavis_val[4096];
@@ -314,8 +329,11 @@ int main(int argc, char **argv)
 
 	  next:
 	    fflush(stdout);
+	    memwipe(out, out_size);
+	    memwipe(buf, sizeof(buf));
+	    memwipe(mavis_val, sizeof(mavis_val));
 
-	    rc_avpair_free(send);
+	    avpair_free_wiped(send);
 	    rc_avpair_free(received);
 	    send = NULL, received = NULL;
 	    if (user) {
@@ -323,6 +341,7 @@ int main(int argc, char **argv)
 		user = NULL;
 	    }
 	    if (pass) {
+		memwipe(pass, strlen(pass));
 		free(pass);
 		pass = NULL;
 	    }

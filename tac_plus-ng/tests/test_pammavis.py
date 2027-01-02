@@ -631,6 +631,98 @@ class GroupListIncomplete(DaemonTestCase):
             self.assertEqual(c.pap("rescue", "rescuepw").status_name, "FAIL")
 
 
+# a PAM module that asks for the password and sends an error message in one call of the conversation function
+PAM_CONV_ERROR = r"""
+#include <stddef.h>
+#include <security/pam_modules.h>
+
+PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **argv)
+{
+    const struct pam_conv *conv = NULL;
+    const struct pam_message prompt = { PAM_PROMPT_ECHO_OFF, "Password: " }, error = { PAM_ERROR_MSG, "error" };
+    const struct pam_message *msgs[] = { &prompt, &error };
+    struct pam_response *resp = NULL;
+    (void) flags, (void) argc, (void) argv;
+    if (pam_get_item(pamh, PAM_CONV, (const void **) &conv) != PAM_SUCCESS || !conv)
+        return PAM_AUTH_ERR;
+    // a conversation without the error makes the login pass, and the test fails
+    return conv->conv(2, msgs, &resp, conv->appdata_ptr) == PAM_CONV_ERR && !resp ? PAM_AUTH_ERR : PAM_SUCCESS;
+}
+
+PAM_EXTERN int pam_sm_setcred(pam_handle_t *pamh, int flags, int argc, const char **argv)
+{
+    (void) pamh, (void) flags, (void) argc, (void) argv;
+    return PAM_SUCCESS;
+}
+"""
+
+
+class PasswordCopies(DaemonTestCase):
+    """After the answer, pammavis-mt and pammavis keep no copy of the old or the new password."""
+
+    namespace_runner = Namespace
+
+    CONFIG = None
+    POLICY = """
+	mavis module = {module} {{
+		exec = "{exe}" "{name}" "-s" "{service}"
+	}}
+	user backend = mavis
+	login backend = mavis chpass
+	pap backend = mavis
+	ruleset {{
+		rule {{ script {{ permit }} }}
+	}}
+"""
+
+    def test_password_copies(self):
+        from test_backend_password_copies import NEW_PASSWORD, PASSWORD, WRONG_PASSWORD, assert_no_backend_copies
+        for module, exe in (("external-mt", PAMMAVIS), ("external", PAMMAVIS), ("external", PAMMAVIS_LEGACY)):
+            name = os.path.basename(exe)
+            if not os.path.exists(exe):
+                continue
+            with self.subTest(name, module=module):
+                # the PAM conversation gives PAM the password, which PAM refuses
+                d = self.start_daemon(self.POLICY.format(module=module, exe=exe, name=name, service=SERVICE_CHECK))
+                for password in (PASSWORD, WRONG_PASSWORD):
+                    with d.connect() as c:
+                        self.assertEqual(c.pap("root", password).status_name, "FAIL")
+                # a line of 256 bytes or more moves to a larger buffer; the copy of a 300-byte value has another size
+                # than the old buffer, so it does not take it; the scan looks for a part in the middle of the old buffer
+                long_password = "".join(f"{i:03d}" for i in range(100))
+                with d.connect() as c:
+                    self.assertEqual(c.ascii_login("root", long_password).statuses[-1], "FAIL")
+                assert_no_backend_copies(self, d, name, (PASSWORD, WRONG_PASSWORD, long_password[100:116]))
+                # PAM reports the password as expired: the password change dialog
+                if os.path.exists(CHANGED):
+                    os.unlink(CHANGED)
+                d = self.start_daemon(self.POLICY.format(module=module, exe=exe, name=name, service=SERVICE))
+                with d.connect() as c:
+                    r = c.ascii_login("root", PASSWORD, data=[NEW_PASSWORD, NEW_PASSWORD])
+                self.assertEqual(r.statuses, ["GETPASS", "GETDATA", "GETDATA", "PASS"], r)
+                assert_no_backend_copies(self, d, name)
+
+    def test_conversation_error(self):
+        """The conversation function erases the password of its answer when a later message of the call fails."""
+        from test_backend_password_copies import PASSWORD, assert_no_backend_copies
+        tmp = tempfile.mkdtemp(prefix="tactest-conv-")
+        self.addCleanup(shutil.rmtree, tmp)
+        module = compile_library(self, tmp, "pam_tactest_conv.so", PAM_CONV_ERROR, "-lpam")
+        service = os.path.join(PAM_DIR, "tactest-conv")
+        with open(service, "w") as f:
+            f.write(f"auth required {module}\naccount required pam_permit.so\n")
+        self.addCleanup(os.unlink, service)
+        for module, exe in (("external-mt", PAMMAVIS), ("external", PAMMAVIS_LEGACY)):
+            name = os.path.basename(exe)
+            if not os.path.exists(exe):
+                continue
+            with self.subTest(name, module=module):
+                d = self.start_daemon(self.POLICY.format(module=module, exe=exe, name=name, service="tactest-conv"))
+                with d.connect() as c:
+                    self.assertEqual(c.pap("root", PASSWORD).status_name, "FAIL")
+                assert_no_backend_copies(self, d, name, (PASSWORD,))
+
+
 @unittest.skipUnless(os.path.exists(PAMMAVIS_LEGACY), "the build has no pammavis")
 class LegacyRequests(unittest.TestCase):
     """pammavis with the legacy protocol, with a PAM service that accepts everything."""
@@ -1618,7 +1710,8 @@ class PasswdLookupError(DaemonTestCase):
 
 def load_tests(loader, tests, pattern):
     """The PAM tests only in the namespace; outside it, the test that runs the selected ones there."""
-    classes = [ExpiredPassword, LockedAccount, GroupListIncomplete, LegacyRequests, Credentials, PasswdLookupError]
+    classes = [ExpiredPassword, LockedAccount, GroupListIncomplete, PasswordCopies, LegacyRequests, Credentials,
+               PasswdLookupError]
     if os.environ.get(PAMNS):
         return unittest.TestSuite(loader.loadTestsFromTestCase(cls) for cls in classes)
     test = Namespace("test_pam_tests_in_a_mount_namespace")

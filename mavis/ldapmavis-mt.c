@@ -1063,7 +1063,8 @@ static void av_write(av_ctx *ac, uint32_t result)
 	    av_set(ac, AV_A_PASSWORD_ONESHOT, "1");
     }
     size_t len = av_array_to_char_len(ac);
-    char *buf = Xcalloc(1, len + sizeof(struct mavis_ext_hdr_v1));
+    size_t size = len + sizeof(struct mavis_ext_hdr_v1);
+    char *buf = Xcalloc(1, size);
     if (is_mt == TRISTATE_YES) {
 	len = av_array_to_char(ac, buf + sizeof(struct mavis_ext_hdr_v1), len, NULL);
 
@@ -1081,6 +1082,8 @@ static void av_write(av_ctx *ac, uint32_t result)
 	len += snprintf(buf + len, sizeof(struct mavis_ext_hdr_v1), "=%u\n", result);
 	UNUSED_RESULT(Write(1, buf, len));
     }
+    // the answer has the attributes of the request, the passwords too
+    memwipe(buf, size);
     free(buf);
     av_free(ac);
 }
@@ -1375,6 +1378,7 @@ static int ad_unicode_pwd(const char *pw, char **out, size_t *out_len)
     memcpy(quoted + 1, pw, len);
     quoted[len + 1] = '"';
     int res = utf8_to_utf16le(quoted, n, out, out_len);
+    memwipe(quoted, n);
     free(quoted);
     return res;
 }
@@ -1698,10 +1702,14 @@ static void *run_thread(void *arg)
 		    av_set(ac, AV_A_RESULT, AV_V_RESULT_FAIL);
 		    av_set(ac, AV_A_USER_RESPONSE, "The password is not valid UTF-8.");
 		}
-		if (oldpw16)
+		if (oldpw16) {
+		    memwipe(oldpw16, oldpw16_len);
 		    free(oldpw16);
-		if (newpw16)
+		}
+		if (newpw16) {
+		    memwipe(newpw16, newpw16_len);
 		    free(newpw16);
+		}
 	    } else if (capabilities & CAP_PWMODIFY) {
 		BerElement *ber = ber_alloc_t(LBER_USE_DER);
 		ber_printf(ber, "{tststsN}",
@@ -1711,6 +1719,12 @@ static void *run_thread(void *arg)
 		struct berval bv = { 0, NULL };
 		ber_flatten2(ber, &bv, 0);
 		int rc = ldap_extended_operation_s(ldap, LDAP_EXOP_MODIFY_PASSWD, &bv, NULL, NULL, NULL, NULL);
+		// bv is the buffer of ber (ber_flatten2() without a copy); liblber leaves bytes of the new password behind bv_len
+		if (bv.bv_val) {
+		    ber_len_t total = bv.bv_len;
+		    ber_get_option(ber, LBER_OPT_BER_TOTAL_BYTES, &total);
+		    memwipe(bv.bv_val, total);
+		}
 		ber_free(ber, 1);
 
 		if (rc == LDAP_SUCCESS) {
@@ -1962,6 +1976,7 @@ int main(int argc, char **argv __attribute__((unused)))
 	    }
 	    ac = av_new(NULL, NULL);
 	    av_char_to_array(ac, b, NULL);
+	    memwipe(b, len);
 	    free(b);
 	} else {
 	    if (is_mt == TRISTATE_YES) {
@@ -1996,8 +2011,11 @@ int main(int argc, char **argv __attribute__((unused)))
 			ac = av_new(NULL, NULL);
 			av_char_to_array(ac, buf, NULL);
 			end += 3;
-			memmove(buf, end, off - (end - buf) + 1);
-			off -= end - buf;
+			size_t used = (size_t) (end - buf);
+			memmove(buf, end, off - used + 1);
+			// the request stays behind the moved rest
+			memwipe(buf + off - used + 1, used);
+			off -= used;
 			break;
 		    }
 		}
