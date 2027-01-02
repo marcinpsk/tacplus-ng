@@ -2916,6 +2916,16 @@ class KeyFallbackWithoutMessageAuthenticator(DaemonTestCase):
         c.send_raw(req.encode(SECOND_SECRET))
         self.check_replies(c, {1: req})
 
+    def test_reply_dump_names_the_key_of_the_user_password(self):
+        """The dump of the reply named the first key of the connection, not the key that signs the reply."""
+        d = self.start_daemon("\tdebug = PACKET USERINPUT\n" + self.CONFIG, udp=True, debug=32)
+        c = self.radius(SECOND_SECRET, daemon=d, source=NAS, tcp=True)
+        req = self.unsigned_request(1)
+        c.send_raw(req.encode(SECOND_SECRET))
+        self.check_replies(c, {1: req})
+        with open(d.stderr_path, errors="replace") as f:
+            self.assertEqual(re.findall(r"key used: (.*)", f.read()), [SECRET, SECOND_SECRET])
+
     @unittest.skipUnless("ares" in features(), "the reverse lookup needs a build with c-ares")
     def test_signed_request_while_the_unsigned_request_waits(self):
         """Both requests wait for a DNS server that does not answer; the signed one fixes the key of the connection."""

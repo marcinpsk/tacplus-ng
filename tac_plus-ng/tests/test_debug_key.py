@@ -1,6 +1,7 @@
 """Packet debug shows the shared key only with the USERINPUT debug flag, as it shows the user input."""
 
 import os
+import re
 import unittest
 
 from tactest import SOURCE, DaemonTestCase, config
@@ -18,20 +19,20 @@ class DebugKey:
     CONFIG = None
 
     def debug_output(self, debug):
+        """The key lines of the request and of the reply dump, and the whole debug output."""
         d = self.start_daemon("\tdebug = %s\n" % debug + self.BODY, key=KEY, udp=self.UDP, debug=DEBUG_PACKET)
         self.request(d)
         with open(d.stderr_path, errors="replace") as f:
-            return f.read()
+            out = f.read()
+        return re.findall(r"key used: .*", out), out
 
     def test_packet_hides_the_key(self):
-        out = self.debug_output("PACKET")
-        self.assertIn("key used: <hidden>", out)
+        lines, out = self.debug_output("PACKET")
+        self.assertEqual(lines, ["key used: <hidden>"] * 2)
         self.assertNotIn(self.SECRET, out)
 
     def test_userinput_shows_the_key(self):
-        out = self.debug_output("PACKET USERINPUT")
-        self.assertIn("key used: " + self.SECRET, out)
-        self.assertNotIn("key used: <hidden>", out)
+        self.assertEqual(self.debug_output("PACKET USERINPUT")[0], ["key used: " + self.SECRET] * 2)
 
 
 class TacacsDebugKey(DebugKey, DaemonTestCase):

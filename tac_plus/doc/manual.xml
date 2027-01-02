@@ -4753,7 +4753,7 @@ mavis module = external {
         <para>or using a numeric value will <emphasis>not</emphasis> work, it needs to be enabled explicitly, e.g.:</para>
         <screen xml:space="preserve">debug = ALL USERINPUT</screen>
         <para>Be prepared to see plain text user passwords if you enable this option.</para>
-        <para>The <literal>PACKET</literal> debug output shows the key of each packet (the key) only with <literal>USERINPUT</literal>. Without <literal>USERINPUT</literal>, the line is <literal>key used: &lt;hidden&gt;</literal>. For a packet without a key, the line is <literal>key used: &lt;NULL&gt;</literal>.</para>
+        <para>In the <literal>PACKET</literal> debug output, the line <literal>key used:</literal> shows the key only with <literal>USERINPUT</literal>. Without <literal>USERINPUT</literal>, the line is <literal>key used: &lt;hidden&gt;</literal>. For a packet without a key, the line is <literal>key used: &lt;NULL&gt;</literal>.</para>
       </tip>
     </section>
   </section>

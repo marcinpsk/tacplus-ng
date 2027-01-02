@@ -211,12 +211,13 @@ char *summarise_outgoing_packet_type(tac_pak_hdr *hdr)
 #define DEBPACK session, LOG_DEBUG, DEBUG_PACKET_FLAG
 #define DEBHEX session, LOG_DEBUG, DEBUG_HEX_FLAG
 
-// the shared key only with USERINPUT, as the user input
+// the shared key only with USERINPUT, as the user input; a RADIUS reply uses the key of its request
 static char *key_used(tac_session *session)
 {
-    if (!session->ctx->key)
+    struct tac_key *key = (session->radius_data && session->radius_data->key) ? session->radius_data->key : session->ctx->key;
+    if (!key)
 	return "<NULL>";
-    return (session->debug & DEBUG_USERINPUT_FLAG) ? session->ctx->key->key : "<hidden>";
+    return (session->debug & DEBUG_USERINPUT_FLAG) ? key->key : "<hidden>";
 }
 
 static void dump_header(tac_session *session, tac_pak_hdr *hdr, int bogus)
