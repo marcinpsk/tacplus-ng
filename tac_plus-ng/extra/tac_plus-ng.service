@@ -2,6 +2,8 @@
 # $Id: tac_plus-ng.service,v 1.1 2011/07/22 17:04:03 marc Exp $
 #
 # To enable the service:
+#   sudo install -D -m 0644 tac_plus-ng.sysusers /etc/sysusers.d/tac_plus-ng.conf
+#   sudo systemd-sysusers
 #   sudo cp tac_plus-ng.service /etc/systemd/system/
 #   sudo systemctl enable tac_plus-ng.service
 #   sudo systemctl start tac_plus-ng.service
@@ -32,10 +34,6 @@ CapabilityBoundingSet=CAP_DAC_OVERRIDE
 CapabilityBoundingSet=CAP_CHOWN
 # Audit records of PAM:
 CapabilityBoundingSet=CAP_AUDIT_WRITE
-# To start the daemon without root, set these and remove userid and groupid (see the same manual section):
-#User=tacacs
-#Group=tacacs
-#AmbientCapabilities=CAP_NET_BIND_SERVICE
 # More limits, to adapt to the site (same manual section):
 #NoNewPrivileges=yes
 #ProtectSystem=strict

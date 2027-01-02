@@ -93,9 +93,10 @@ __all__ = ["GROUP_DB", "LINUX", "LOOPBACK_NET", "PARSE_ERROR_FIRST_LINE", "SOURC
            "binary", "blocked_wchan", "concurrently", "config", "cpu_bound", "cpu_bound_connection", "cpu_seconds",
            "detect", "dns", "elf_imports", "epoll_missing", "features", "ipv6_available", "local_address", "mavis_stub",
            "needs_epoll", "needs_loopback_net", "needs_syslog", "needs_tcp_diag", "needs_udp_diag", "needs_unix_diag",
-           "needs_wchan", "prefix", "radius", "run_in_namespace", "run_in_pid_namespace", "run_with_group_db", "sample",
-           "sanitizers", "skip_without_namespace", "stop_in_epoll_wait", "syslog_outside", "system_user", "tacacs",
-           "tls", "udp_diag_missing", "wchan", "wchan_missing"]
+           "needs_wchan", "prefix", "radius", "run_in_namespace", "run_in_pid_namespace", "run_with_group_db",
+           "run_with_user_db", "run_with_worker_user", "sample", "sanitizers", "skip_without_namespace",
+           "stop_in_epoll_wait", "syslog_outside", "system_user", "tacacs", "tls", "udp_diag_missing", "wchan",
+           "wchan_missing", "WORKER_ID", "WORKER_USER_DB"]
 
 # top of the source tree: the samples, the RADIUS dictionary
 SOURCE = daemon.TOP
@@ -285,16 +286,17 @@ def skip_without_namespace(test, unshare=UNSHARE):
 def run_in_namespace(test, name, env, mount, pass_fds=(), unshare=UNSHARE, hide=()):
     """Run the test name ("module.Class" or "module.Class.test") in the namespaces of unshare, with env set.
 
-    mount: (source, target) of a bind mount in the namespace, or None. hide: directories that an empty tmpfs covers in
-    the namespace. The run must have one test, and that test must pass: a skip fails. test skips where no such
-    namespace can be made.
+    mount: (source, target) of a bind mount in the namespace, a list of such pairs, or None. hide: directories that an
+    empty tmpfs covers in the namespace. The run must have one test, and that test must pass: a skip fails. test skips
+    where no such namespace can be made.
     """
     skip_without_namespace(test, unshare)
     if name.startswith("__main__."):
         # "python test_x.py": the namespace imports the module by its name
         name = os.path.splitext(os.path.basename(sys.modules["__main__"].__file__))[0] + name[len("__main__"):]
     command = [sys.executable, "-m", "unittest", "-v", name]
-    steps = ["mount --bind %s %s" % tuple(map(shlex.quote, mount))] if mount else []
+    mounts = [mount] if isinstance(mount, tuple) else mount or []
+    steps = ["mount --bind %s %s" % tuple(map(shlex.quote, m)) for m in mounts]
     steps += ["mount -t tmpfs -o mode=0755 tactest %s" % shlex.quote(path) for path in hide]
     if steps:
         command = ["sh", "-c", " && ".join(steps) + ' && exec "$@"', "sh"] + command
@@ -320,15 +322,53 @@ def run_with_group_db(test, lines, name):
 
     That class skips unless GROUP_DB is set. test skips where no such namespace can be made.
     """
-    skip_without_namespace(test)
-    tmp = tempfile.mkdtemp(prefix="tactest-group-")
+    with open("/etc/group") as f:
+        run_with_user_db(test, name, {GROUP_DB: "1"}, group=f.read() + lines)
+
+
+def run_with_user_db(test, name, env, unshare=UNSHARE, **files):
+    """Run the test name in the namespaces of unshare with env set, where files gives the text of files in /etc (keys
+    such as "passwd" and "group"). test skips where no such namespace can be made."""
+    skip_without_namespace(test, unshare)
+    tmp = tempfile.mkdtemp(prefix="tactest-userdb-")
     test.addCleanup(shutil.rmtree, tmp)
-    db = os.path.join(tmp, "group")
-    with open("/etc/group") as f, open(db, "w") as g:
-        g.write(f.read() + lines)
-    # glibc asks nscd first, and nscd answers from the /etc/group of the host
+    mounts = []
+    for db, text in sorted(files.items()):
+        with open(os.path.join(tmp, db), "w") as f:
+            f.write(text)
+        mounts.append((os.path.join(tmp, db), "/etc/" + db))
+    # glibc asks nscd first, and nscd answers from the files of the host
     nscd = sorted({os.path.realpath(path) for path in NSCD_DIRS if os.path.isdir(path)})
-    run_in_namespace(test, name, {GROUP_DB: "1"}, (db, "/etc/group"), hide=nscd)
+    run_in_namespace(test, name, env, mounts, unshare=unshare, hide=nscd)
+
+
+# set in the namespace of run_with_worker_user()
+WORKER_USER_DB = "TACTEST_WORKER_USER_DB"
+# the user id and the group id of the worker user there
+WORKER_ID = 54322
+
+
+def run_with_worker_user(test, present=True, unshare=UNSHARE):
+    """Outside the namespace: run test again in a user and mount namespace (unshare) where the user and the group
+    sample.worker_user() exist with the ids WORKER_ID (present) or do not exist, and give True."""
+    if os.environ.get(WORKER_USER_DB):
+        return False
+    user = sample.worker_user()
+    files = {}
+    for db, line in (("passwd", f"{user}:x:{WORKER_ID}:{WORKER_ID}::/:/bin/false\n"),
+                     ("group", f"{user}:x:{WORKER_ID}:\n")):
+        with open("/etc/" + db) as f:
+            lines = [entry.rstrip("\n") + "\n" for entry in f.read().splitlines(True) if entry.split(":", 1)[0] != user]
+        if present:
+            lines.append(line)
+        files[db] = "".join(lines)
+    if os.path.exists("/etc/nsswitch.conf"):
+        # users and groups only from these files: no other source (sssd, LDAP) can give the user
+        with open("/etc/nsswitch.conf") as f:
+            kept = [line for line in f.read().splitlines(True) if not re.match(r"\s*(passwd|group)\s*:", line)]
+        files["nsswitch.conf"] = "".join(line.rstrip("\n") + "\n" for line in kept) + "passwd: files\ngroup: files\n"
+    run_with_user_db(test, test.id(), {WORKER_USER_DB: "1"}, unshare=unshare, **files)
+    return True
 
 
 def system_user():

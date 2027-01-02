@@ -5,7 +5,8 @@ id = spawnd {
 	# Replace the listen line below with a line such as this one. Do the same for each other listener:
 	# listen = { address = 192.0.2.10 port = 49 aaa.protocol = tacacs.tcp }
 	listen = { port = 49 aaa.protocol = tacacs.tcp }
-	spawn = { instances min = 1 instances max = 1 }
+	# Workers without root: see "Running with fewer privileges" in the tac_plus-ng manual.
+	spawn = { instances min = 1 instances max = 1 userid = tacacs groupid = tacacs }
 	background = no
 }
 
@@ -14,6 +15,7 @@ id = tac_plus-ng {
 		# Sample Perl code to create a single SHADOWFILE line:
 		# perl -e 'print "demo:".crypt("demopass", qw($1$) . "demosalt" . qw($)) . ":0:0:99999:7:::\n"
 		#
+		# The workers read and change this file, and write a copy with the suffix .bak: give the file and its directory to the worker user.
 		setenv SHADOWFILE = "/whereever/shadow"
 		exec = /usr/local/lib/mavis/mavis_tacplus_shadow.pl
 	}

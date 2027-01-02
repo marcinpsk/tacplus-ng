@@ -26,8 +26,11 @@ $(E)/tac_plus-ng.cfg-ads: tac_plus-ng.cfg-ads | $(E)
 $(E)/tac_plus-ng.service: tac_plus-ng.service | $(E)
 	$(INSTALL) -m 0644 $^ $@
 
+$(E)/tac_plus-ng.sysusers: tac_plus-ng.sysusers | $(E)
+	$(INSTALL) -m 0644 $^ $@
+
 $(INSTALLROOT)$(SBINDIR_DEST)/tacspooflog.pl: tacspooflog.pl | $(INSTALLROOT)$(SBINDIR_DEST)
 	$(INSTALL) -m 0755 $^ $@
 
-install: $(E) $(E)/$(S) $(E)/de.pro-bono-publico.tac_plus-ng.plist $(E)/etc_init.d_tac_plus-ng $(E)/tac_plus-ng.cfg-ads $(E)/tac_plus-ng.service $(INSTALLROOT)$(SBINDIR_DEST)/tacspooflog.pl
+install: $(E) $(E)/$(S) $(E)/de.pro-bono-publico.tac_plus-ng.plist $(E)/etc_init.d_tac_plus-ng $(E)/tac_plus-ng.cfg-ads $(E)/tac_plus-ng.service $(E)/tac_plus-ng.sysusers $(INSTALLROOT)$(SBINDIR_DEST)/tacspooflog.pl
 

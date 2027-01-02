@@ -23,16 +23,18 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
-from tactest import LINUX, DaemonTestCase, prefix
-from tactest.daemon import sanitizer_env
+from tactest import LINUX, DaemonTestCase, needs_udp_diag, prefix, sample
+from tactest.daemon import free_udp_port, sanitizer_env, udp_sockets
 
 PAMNS = "TACTEST_PAMNS"
 REQUIRE = "TACTEST_REQUIRE_PAM"
 UNSHARE = ["unshare", "--user", "--mount", "--map-root-user"]
 PAMMAVIS = os.path.join(prefix(), "sbin", "pammavis-mt")
 PAMMAVIS_LEGACY = os.path.join(prefix(), "sbin", "pammavis")
+MAVISD = os.path.join(prefix(), "sbin", "mavisd")
 SERVICE = "tactest"
 # accepts every password and account; a password change makes the flag file CHANGED_OK
 SERVICE_OK = "tactest-ok"
@@ -1708,10 +1710,83 @@ class PasswdLookupError(DaemonTestCase):
             self.assertEqual(c.pap("rescue", "rescuepw").status_name, "PASS")
 
 
+@unittest.skipUnless(os.path.exists(MAVISD), "the build has no mavisd")
+@needs_udp_diag
+class PamInMavisd(DaemonTestCase):
+    """pammavis in mavisd, and workers with the remote module: the manual gives this for workers without root."""
+
+    namespace_runner = Namespace
+    CONFIG = None
+    # the manual's examples for pammavis in mavisd, with the port, the key and the paths of the test
+    MAVISD = sample.manual_screen("tac_plus-ng", "id = mavisd {")
+    WORKERS = sample.manual_screen("tac_plus-ng", "mavis module = remote {")
+    EXAMPLE = ("port = 5555", "blowfish key = example-key")
+
+    @staticmethod
+    def edit(text, edits):
+        for old, new in edits:
+            if text.count(old) != 1:
+                raise ValueError("%r occurs %d times in the example of the manual, not once" % (old, text.count(old)))
+            text = text.replace(old, new)
+        return text
+
+    def setUp(self):
+        if not os.environ.get(PAMNS):
+            self.skipTest("only in the namespace with the PAM service of the test")  # not the PAM services of the host
+        super().setUp()
+
+    def policy(self, port):
+        """The workers' example without its "id = tac_plus-ng {" frame, for start_daemon()."""
+        body = self.edit(self.WORKERS, zip(self.EXAMPLE, ("port = %d" % port, "blowfish key = tactest-key")))
+        body = body.strip()[len("id = tac_plus-ng {"):-1]
+        return body + "\truleset {\n\t\trule { script { permit } }\n\t}\n"
+
+    def start_mavisd(self, service):
+        """mavisd with pammavis for service on 127.0.0.1; its UDP port."""
+        work = tempfile.mkdtemp(prefix="tactest-mavisd-")
+        self.addCleanup(shutil.rmtree, work, True)
+        port = free_udp_port("127.0.0.1")
+        cfg = os.path.join(work, "mavisd.cfg")
+        text = self.edit(self.MAVISD, list(zip(self.EXAMPLE, ("port = %d" % port, "blowfish key = tactest-key"))) + [
+            ("background = yes", 'background = no\n    mavis path = "%s"' % os.path.join(prefix(), "lib", "mavis")),
+            ("exec = /usr/local/sbin/pammavis pammavis -s ssh",
+             'exec = "%s" "pammavis" "-s" "%s"' % (PAMMAVIS_LEGACY, service))])
+        with open(cfg, "w") as f:
+            f.write(text.replace("$$", "$"))
+        p = subprocess.Popen([MAVISD, cfg], env=sanitizer_env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT)
+        self.addCleanup(p.stdout.close)
+        self.addCleanup(p.wait)
+        self.addCleanup(lambda: p.poll() is None and p.kill())
+        deadline = time.monotonic() + 10
+        while not udp_sockets("127.0.0.1", port):
+            self.assertIsNone(p.poll(), p.stdout.read().decode(errors="replace") if p.poll() is not None else "")
+            self.assertLess(time.monotonic(), deadline, "mavisd did not bind its port")
+            time.sleep(0.02)
+        return port
+
+    def test_pap(self):
+        port = self.start_mavisd(SERVICE_CHECK)
+        d = self.start_daemon(self.policy(port))
+        for password, status in ((RIGHT, "PASS"), ("wrong", "FAIL")):
+            with d.connect() as c:
+                self.assertEqual(c.pap("root", password).status_name, status, password)
+
+    def test_password_change(self):
+        if os.path.exists(CHANGED):
+            os.unlink(CHANGED)
+        port = self.start_mavisd(SERVICE)
+        d = self.start_daemon(self.policy(port))
+        with d.connect() as c:
+            r = c.ascii_login("root", "old", data=["new", "new"])
+        self.assertEqual(r.statuses, ["GETPASS", "GETDATA", "GETDATA", "PASS"], r)
+        self.assertTrue(os.path.exists(CHANGED), "PAM did not change the password")
+
+
 def load_tests(loader, tests, pattern):
     """The PAM tests only in the namespace; outside it, the test that runs the selected ones there."""
     classes = [ExpiredPassword, LockedAccount, GroupListIncomplete, PasswordCopies, LegacyRequests, Credentials,
-               PasswdLookupError]
+               PasswdLookupError, PamInMavisd]
     if os.environ.get(PAMNS):
         return unittest.TestSuite(loader.loadTestsFromTestCase(cls) for cls in classes)
     test = Namespace("test_pam_tests_in_a_mount_namespace")

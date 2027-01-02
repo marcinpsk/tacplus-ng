@@ -1200,7 +1200,7 @@ class Daemon:
     def __init__(self, body="", name="daemon", key=config.KEY, address="127.0.0.1",
                  spawnd="", top="", template=config.BASE, suppressions=SUPPRESSIONS, udp=False, udp_options="", listen=None,
                  program="tac_plus-ng", debug=None, inherit=None, pass_fds=(), env=None, preexec_fn=None,
-                 coredump=True, stdin=subprocess.DEVNULL, unterminated=(), first_worker=True):
+                 coredump=True, stdin=subprocess.DEVNULL, unterminated=(), first_worker=True, owner=None):
         """program: the daemon in sbin, tac_plus-ng or tac_plus (with template=config.TAC_PLUS).
 
         udp: also listen for RADIUS on a UDP port (udp_port) of the same address.
@@ -1228,6 +1228,9 @@ class Daemon:
         unterminated: the names of the logs whose format writes no line feed at the end of a record (log_offset()).
 
         first_worker: start() waits for the first worker; False for "instances min = 0", where spawnd starts none.
+
+        owner: (uid, gid) of the scratch directory and the configuration, for workers with another user (a test that
+        runs as root).
         """
         self.body, self.key, self.address = body, key, address
         self.unterminated = frozenset(unterminated)
@@ -1249,6 +1252,9 @@ class Daemon:
         self.first_worker = first_worker
         self.generation = 0
         self.tmp = scratch_dir(name)
+        self.owner = owner
+        if owner:
+            os.chown(self.tmp, *owner)
         self.cfg = os.path.join(self.tmp, program + ".cfg")
         self.stderr_path = os.path.join(self.tmp, "stderr.log")
         self.proc = None
@@ -1275,6 +1281,8 @@ class Daemon:
         tmp = self.cfg + ".new"
         with open(tmp, "w") as f:
             f.write(self.config_text())
+        if self.owner:
+            os.chown(tmp, *self.owner)
         os.replace(tmp, self.cfg)
 
     @property

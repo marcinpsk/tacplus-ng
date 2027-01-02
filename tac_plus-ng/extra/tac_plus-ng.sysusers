@@ -1,0 +1,5 @@
+# systemd-sysusers configuration: the user and the group of the tac_plus-ng workers
+# ("userid" and "groupid" in the spawn section of the samples). To make them:
+#   sudo install -D -m 0644 tac_plus-ng.sysusers /etc/sysusers.d/tac_plus-ng.conf
+#   sudo systemd-sysusers
+u tacacs - "tac_plus-ng workers"

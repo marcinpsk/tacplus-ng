@@ -7,6 +7,9 @@ id = spawnd {
 	spawn = {
 		instances min = 1
 		instances max = 10
+		# Workers without root: see "Running with fewer privileges" in the tac_plus-ng manual.
+		userid = tacacs
+		groupid = tacacs
 	}
 	background = yes
 }
@@ -22,7 +25,7 @@ id = tac_plus-ng {
 
 
 	# This file holds the LDAP bind password (LDAP_PASSWD): give it the owner
-	# root, the group of the daemon and mode 0640.
+	# root, the group of the workers (tacacs) and mode 0640.
 	mavis module = external {
 		# ldaps:// or ldap:// (with StartTLS). The back-end checks the server
 		# certificate: use a name that the certificate holds.
