@@ -174,6 +174,7 @@ struct io_context {
     rb_tree_t *events_by_data;
     rb_tree_t *events_by_time;
     rb_node_t *exec_next;	/* the next timer of io_sched_exec() */
+    unsigned int exec_pass;	/* the count of io_sched_exec() calls */
     void *io_invalid_i;
     void *io_invalid_o;
     void *io_invalid_h;
@@ -227,6 +228,7 @@ struct io_sched {
     struct timeval time_when;	/* when next event is triggered */
     struct timeval time_real;	/* when next event should be triggered */
     struct io_event *event;	/* event pointer */
+    unsigned int pass;		/* exec_pass of the last io_sched_add() or io_sched_app() */
 };
 
 static void (*mech_io_set_i)(struct io_context *, int);
@@ -1664,6 +1666,7 @@ void io_sched_add(struct io_context *io, void *data, void *proc, time_t tv_sec, 
 	RB_insert(io->events_by_data, isc);
     }
     isc->event = ioe;
+    isc->pass = io->exec_pass;
     isc->time_when.tv_sec = io_now.tv_sec + ioe->time_wait.tv_sec;
     isc->time_when.tv_usec = io_now.tv_usec + ioe->time_wait.tv_usec;
     if (isc->time_when.tv_usec > 1000000)
@@ -1698,6 +1701,7 @@ void io_sched_app(struct io_context *io, void *data, void *proc, time_t tv_sec, 
 	isc = Xcalloc(1, sizeof(struct io_sched));
 	isc->data = data;
 	isc->event = ioe;
+	isc->pass = io->exec_pass;
 	isc->time_when.tv_sec = io_now.tv_sec + ioe->time_wait.tv_sec;
 	isc->time_when.tv_usec = io_now.tv_usec + ioe->time_wait.tv_usec;
 	if (isc->time_when.tv_usec > 1000000)
@@ -1881,12 +1885,15 @@ int io_sched_exec(struct io_context *io)
     Debug((DEBUG_PROC, "io_sched_exec (%p)\n", io));
 
     io_reschedule(io);
+    io->exec_pass++;
 
     for (rb_node_t * rbn = RB_first(io->events_by_time);
 	 rbn && (ios = RB_payload(rbn, struct io_sched *)) && (ios->time_when.tv_sec < io_now.tv_sec
 							       || (ios->time_when.tv_sec == io_now.tv_sec && ios->time_when.tv_usec <= io_now.tv_usec));
 	 rbn = io->exec_next) {
 	io->exec_next = RB_next(rbn);
+	if (ios->pass == io->exec_pass)	// a callback of this pass added it: the next pass runs it, after a poll
+	    continue;
 	Debug((DEBUG_PROC, " executing ...\n"));
 	if (ios->event->proc)
 	    ((void (*)(void *, int)) (ios->event->proc)) (ios->data, -1);
@@ -1902,7 +1909,7 @@ int io_sched_exec(struct io_context *io)
 	if (ios) {
 	    time_t sec = ios->time_when.tv_sec - io_now.tv_sec;
 	    // a callback can add a due timer that this pass does not reach: a negative timeout would wait without end
-	    if (sec < 0)
+	    if (sec < 0 || (!sec && ios->time_when.tv_usec <= io_now.tv_usec))
 		poll_timeout = 0;
 	    else if (sec > INT_MAX)	// keeps the multiplication in range of long long
 		poll_timeout = INT_MAX;
