@@ -2,7 +2,7 @@ MAVIS - Modular Attribute-Value Interchange System
 
 Marc Huber
 
-   $Id: dee609abdc5be16d7c9edd56708658379b279c0a $
+   $Id: 616542abad038eeb538b630da11fd88104bfac64 $
      __________________________________________________________
 
    Table of Contents
@@ -744,6 +744,19 @@ expire FTP = 0
    of processing concurrent authentications. Backends for
    radmavis-mt are pammavis-mt (PAM), radmavis-mt (RADIUS) and
    ldapmavis-mt (LDAP).
+
+   ldapmavis-mt loads libldap and the MAVIS library into one
+   process. Thus libldap must use the same TLS library as the one
+   that you give with --with-ssl-lib. On some systems, the
+   packaged libldap links a different TLS library (for example, on
+   OpenBSD the package uses LibreSSL). On such a system, build
+   OpenLDAP against the same OpenSSL, and give its directories to
+   configure with --with-ldap-include and --with-ldap-lib.
+   configure has no option for the directory of liblber: it looks
+   for liblber with pkg-config first. Thus also add the
+   lib/pkgconfig directory of that OpenLDAP build to
+   PKG_CONFIG_PATH. If libldap uses a different TLS library,
+   ldapmavis-mt can stop at the start.
 
    Using external-mt primarily makes sense for blocking backends,
    in particular if the latter would wait for interaction on a
