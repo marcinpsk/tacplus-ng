@@ -5842,7 +5842,7 @@ class LdapPython(ExternalAsk, LdapPasswordStateTests, SameServerPasswordChangeTe
     STARTTLS = {"LDAP_SKIP_STARTTLS": None}
     exe = None
     SCOPES = ("SUBTREE", "LEVEL", "BASE")
-    LITERAL_STAR_USER = "PASS"
+    LITERAL_STAR_USER = "FAIL"      # Mavis.valid() refuses a user name with "*" before the search
 
     def module(self, url, extra):
         command = f'"{self.exe}" "python3"' if self.exe else f'"{PYTHON}" "python3" "{LDAP_PYTHON}"'

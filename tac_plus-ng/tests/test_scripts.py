@@ -13,7 +13,7 @@ import pathlib
 import struct
 import unittest
 
-from tactest import SOURCE, DaemonTestCase, Stub, features, needs_loopback_net, radius, sample, tacacs, tls
+from tactest import SOURCE, DaemonTestCase, Stub, config, features, needs_loopback_net, radius, sample, tacacs, tls
 from tactest.daemon import parse_only
 
 DICTIONARY = os.path.join(SOURCE, "tac_plus-ng", "sample", "radius-dict.cfg")
@@ -837,6 +837,54 @@ class Attributes(DaemonTestCase):
 
     def test_unknown_mandatory_pair_of_the_device_fails(self):
         self.assertEqual(self.shell("foo=bar"), ("FAIL", []))
+
+
+class DeviceNameVariable(DaemonTestCase):
+    """${device.name} is the name of the device declaration, as ${device} and ${host} (table of log variables in the docs)."""
+
+    CONFIG = USER + """
+	profile shell {
+		script {
+			if (service == shell) {
+				set tactest-device-name = "$${device.name}"
+				set tactest-device = "$${device}"
+				set tactest-host = "$${host}"
+				set tactest-server-name = "$${server.name}"
+				permit
+			}
+		}
+	}
+	ruleset {
+		rule { script { profile = shell permit } }
+	}
+"""
+
+    @unittest.skipIf(os.uname().nodename == "localhost", "the server host name is the name of the device")
+    def test_device_name_is_the_device_and_not_the_server(self):
+        r = self.connect().author("alice", ["service=shell", "cmd="])
+        self.assertTrue(r.ok, r)
+        values = dict(a.split("=", 1) for a in r.args if a.startswith("tactest-"))
+        self.assertEqual(values, {"tactest-device-name": "localhost", "tactest-device": "localhost",
+                                  "tactest-host": "localhost", "tactest-server-name": os.uname().nodename})
+
+
+
+class DeviceNameOfARejectedConnection(DaemonTestCase):
+    """A connection from an address of no device is rejected ("host unknown"); its connection log line has no device."""
+
+    TEMPLATE = config.BASE.replace("address = 127.0.0.0/8", "address = 127.0.0.1/32")
+    CONFIG = USER + """
+	log connection {
+		destination = "$tmp/connection.log"
+		connection format = "$${msgid} [$${device.name}] [$${device}] [$${host}]"
+	}
+	connection log = connection
+"""
+
+    @needs_loopback_net
+    def test_unknown_device(self):
+        self.assertRejected(source="127.0.0.77", request=tacacs.Packet.authen_start(user="alice"))
+        self.wait_log("connection", "CONN-REJECT [] [] []\n")
 
 
 class DocAclExample(DaemonTestCase):

@@ -19,7 +19,8 @@ import sys
 import tempfile
 import unittest
 
-from tactest import SOURCE, prefix
+import test_ldapmavis
+from tactest import SOURCE, DaemonTestCase, prefix
 
 LIB = os.path.join(prefix(), "lib", "mavis")
 PERL = shutil.which("perl") or "/usr/bin/perl"
@@ -169,6 +170,17 @@ class PythonUserCheck(unittest.TestCase):
         self.assertEqual((av.get("6"), result), ("NFD", "16"), (av, err))
         self.assertNotIn("32", av, "a user response for the next module")
 
+    def test_dacl_name_with_a_refused_character(self):
+        """mavis_tacplus_demo_database.py: a DACL or HOST request carries an ACL or device name, which valid() does not
+        check for refused characters; a request without a name still fails."""
+        demo = os.path.join(SOURCE, "mavis", "python", "mavis_tacplus_demo_database.py")
+        for request, expected in ((b"4 ops(lab)\n49 DACL\n", "6 ACK"), (b"49 DACL\n", "6 NAK"), (b"49 HOST\n", "6 NAK")):
+            with self.subTest(request=request):
+                p = subprocess.run([sys.executable, demo], input=b"0 TACPLUS\n" + request + b"=\n", capture_output=True,
+                                   timeout=30, check=False)
+                lines = p.stdout.decode("utf-8", "replace").splitlines()
+                self.assertEqual((expected in lines, lines[-1:]), (True, ["=0"]), (lines, p.stderr))
+
     def test_missing_user_name(self):
         """Mavis.valid() answers FAIL to a request without a user name."""
         p = subprocess.run([sys.executable, os.path.join(LIB, "mavis_tacplus_demo.py")],
@@ -185,6 +197,48 @@ class PythonUserCheck(unittest.TestCase):
                            check=False, env=dict(os.environ, USERNAME="demo", PASSWORD="demo"))
         lines = p.stdout.split(b"\n")
         self.assertEqual((b"4 x\xff\xfe" in lines, lines[-2:]), (True, [b"=16", b""]), p)
+
+
+# a refused character at the start, inside and at the end of the name (Mavis.valid() in mk_Mavis.pl)
+PYTHON_REFUSED_NAMES = ("*lice", "al*ce", "alic*", "al(ce", "alice)", "al,ce", "al|ce", "al&ce", "al=ce")
+
+
+@unittest.skipUnless(os.path.isfile(os.path.join(LIB, "mavis.py")), "the installation has no Python back-ends")
+class PythonUserCheckLogin(DaemonTestCase):
+    """A login through tac_plus-ng and mavis_tacplus_demo.py whose demo user has a refused character: FAIL.
+
+    "mavis user filter" lets each name through, so the check of the back-end decides.
+    """
+
+    CONFIG = None
+
+    def login(self, user, name):
+        d = self.start_daemon(f"""
+	mavis module = external {{
+		setenv USERNAME = "{user}"
+		setenv PASSWORD = "pw"
+		exec = "{test_ldapmavis.PYTHON}" "python3" "{os.path.join(LIB, "mavis_tacplus_demo.py")}"
+	}}
+	acl any-user {{ permit }}
+	mavis user filter = any-user
+	user backend = mavis
+	login backend = mavis
+	pap backend = mavis
+	ruleset {{
+		rule {{ script {{ permit }} }}
+	}}
+""", name=name)
+        with d.connect() as c:
+            return c.pap(user, "pw").status_name
+
+    def test_refused_character_anywhere_in_the_name(self):
+        # the demo user is the refused name, so without the check the demo would answer ACK
+        for i, user in enumerate(PYTHON_REFUSED_NAMES):
+            with self.subTest(user=user):
+                self.assertEqual(self.login(user, "refused%d" % i), "FAIL")
+
+    def test_plain_name_logs_in(self):
+        self.assertEqual(self.login("alice", "plain"), "PASS")
 
 
 if __name__ == "__main__":
