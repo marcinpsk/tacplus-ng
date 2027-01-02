@@ -30,9 +30,9 @@ set all_graphs {
           {line
             'script
             {or
-              'in 'out
+              'in 'out 'interim
             }
-            '= '{ MavisAction '}
+            {optx '=} '{ MavisAction '}
           }
           {line
             'action

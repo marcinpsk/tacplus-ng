@@ -221,7 +221,7 @@
 }</screen>
       <para><emphasis role="bold">spawnd</emphasis> then changes the user and the group of each worker, and removes the supplementary groups. If a change fails, the worker logs an error and ends before it starts. If this occurs before a worker has read the configuration, <emphasis role="bold">spawnd</emphasis> also ends. If <emphasis role="bold">spawnd</emphasis> does not run as root, and the first change fails because it has no permission or because its user namespace does not map the id (<literal>EPERM</literal> or <literal>EINVAL</literal>), the workers start with the user, the group and the supplementary groups of <emphasis role="bold">spawnd</emphasis>. The <emphasis role="bold">spawnd</emphasis> documentation has the details. A worker reads the configuration file, writes the log files and starts the MAVIS back-ends as that user. Thus that user must be able to read the configuration file, the files that it includes, the TLS files of the realms (<literal>tls cert-file</literal>, <literal>tls key-file</literal>, <literal>tls cert-chain</literal> and <literal>tls ca-file</literal>) and the files of the <literal>eap</literal> blocks (<literal>cert-file</literal>, <literal>key-file</literal> and <literal>ca-file</literal>). If that user cannot read them, the realm has no certificate TLS and an EAP-TLS worker ends. A <literal>-P</literal> check as root does not find this error. With <literal>tls crl-dir</literal>, that user must be able to search the directory and its subdirectories. That user must also be able to write to the log directories. The configuration file holds keys and passwords: give it the owner root, the group of the workers and mode 0640. The master process also reads the file. Without <literal>CAP_DAC_OVERRIDE</literal> (see the systemd example below), it cannot read a file that only the user of the workers can read. After a start, make sure that the workers run with that user and group and without supplementary groups (for example with <literal>ps -o user,group,supgrp</literal>).</para>
       <para>Some functions need more privileges in the worker: <literal>source spoofing</literal> of syslog packets needs root privileges or <literal>CAP_NET_RAW</literal>, and a PAM back-end that checks local passwords can need root privileges.</para>
-      <para>Bind each listener to the address of the management network (<literal>address</literal> in <literal>listen</literal>), and set <literal>aaa.protocol</literal> for each listener (see "RADIUS"). Without <literal>address</literal>, a listener takes connections on all addresses of the host.</para>
+      <para>Bind each listener to the address of the management network (<literal>address</literal> in <literal>listen</literal>), and set <literal>aaa.protocol</literal> for each listener (see "RADIUS"). Without <literal>address</literal>, a listener binds the wildcard address <literal>::</literal> (<literal>0.0.0.0</literal> on a host without IPv6). The listener then takes requests on all IPv6 addresses of the host. It also takes requests on all IPv4 addresses, unless the system sets <literal>IPV6_V6ONLY</literal> by default. Examples are Linux with <literal>net.ipv6.bindv6only = 1</literal>, and OpenBSD.</para>
       <para>The systemd units in <literal>tac_plus-ng/extra/</literal> and <literal>tac_plus/extra/</literal> start the daemon as root, but limit its capabilities with <literal>CapabilityBoundingSet=</literal>. The master process, the workers and the programs that they start can have only these capabilities. A worker with <literal>userid</literal> has none of them: the kernel clears the capabilities when the worker changes its user ID. Thus a function of a worker that needs a capability (for example <literal>source spoofing</literal>) needs a worker that runs as root.</para>
       <itemizedlist>
         <listitem>
@@ -643,7 +643,7 @@ LimitCORE=0</screen>
             <title>Time units</title>
             <para>Appending <literal>s</literal>, <literal>m</literal>,
             <literal>h</literal> or <literal>d</literal> to any timeout value
-            will scale the value as expected.</para>
+            will scale the value as expected. <literal>cleanup interval</literal> takes no time unit: <literal>m</literal> there is the binary prefix (times 1048576), not minutes.</para>
           </note>
         </section>
         <section>
@@ -3344,10 +3344,10 @@ user ... {
               <literal>reject banner =</literal>
               <emphasis>string</emphasis>
             </para>
-            <para>The <literal>reject banner</literal> gets displayed in
-                place of the welcome message if a connection was rejected by
-                an <literal>access</literal> ACL defined at device, user or
-                group level.</para>
+            <para>The daemon sends the <literal>reject banner</literal> as
+                the message of a reply that rejects a user that it knows.
+                Examples are a wrong password (not for CHAP and MS-CHAP), and a device <literal>script</literal>
+                or a realm <literal>ruleset</literal> that denies the user. The last reply of a failed ASCII login dialog has the <literal>PASSWORD_INCORRECT</literal> (or <literal>RESPONSE_INCORRECT</literal>) message and the <literal>failed authentication banner</literal> instead. This does not apply to an ASCII login with the password in the START packet (<literal>bug compatibility</literal> bit 0): it gets the <literal>reject banner</literal>.</para>
             <para>These configurations will be accepted at realm level, too.</para>
           </listitem>
           <listitem>
@@ -3537,7 +3537,7 @@ A <literal>motd banner</literal> set by a script (see "Access Control Lists") ta
               <row>
                 <entry>9</entry>
                 <entry>512</entry>
-                <entry>Ignore the request authenticator when calcuculating a RADIUS Accounting-Response Message-Authenticator.</entry>
+                <entry>Ignore the request authenticator when calculating a RADIUS Accounting-Response Message-Authenticator. An Accounting-Response to a Status-Server request keeps the Request Authenticator (RFC 5997).</entry>
               </row>
             </tbody>
           </tgroup>

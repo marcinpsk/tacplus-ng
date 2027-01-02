@@ -1838,7 +1838,7 @@ id = ftpd {
       using the <literal>script</literal> keyword.</para>
       <para>Generic syntax for the scripting feature is:</para>
       <para><literal>script</literal> ( <literal>in</literal> |
-	      <literal>out</literal> | <literal>interim</literal>) <literal>= {</literal>
+	      <literal>out</literal> | <literal>interim</literal>) [ <literal>=</literal> ] <literal>{</literal>
       <emphasis>action</emphasis>+ <literal>}</literal></para>
       <para>Valid <emphasis>action</emphasis>s are:</para>
       <itemizedlist>
