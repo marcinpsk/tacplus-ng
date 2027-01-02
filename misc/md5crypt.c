@@ -160,3 +160,12 @@ char *md5crypt(const char *pw, const char *salt)
 
     return passwd;
 }
+
+// a field that is empty, shorter than a DES hash (13 characters) or locked ("!", "*") never matches, without a call of fn
+int crypt_field_matches(char *(*fn)(const char *, const char *), const char *password, const char *field)
+{
+    if (strlen(field) < 13 || *field == '!' || *field == '*')
+	return 0;
+    char *c = fn(password, field);	// NULL: a field that crypt(3) does not know
+    return c && !strcmp(field, c);
+}

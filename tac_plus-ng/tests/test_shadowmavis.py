@@ -118,11 +118,11 @@ class NoMd5Crypt(DaemonTestCase):
             self.assertEqual(f.read(), old)
 
 
-# Record calls for empty fields and lock markers. Leave the platform crypt implementation in place.
+# Record calls for fields without "$" (empty, short, locked). Leave the platform crypt implementation in place.
 OBSERVE_LOCKED_CRYPT = r"""package ObserveLockedCrypt;
 BEGIN {
     *CORE::GLOBAL::crypt = sub ($$) {
-        if ($_[1] eq '' || $_[1] =~ /^[!*]/) {
+        if ($_[1] !~ /^\$/) {
             open(my $log, '>>', $ENV{LOCKED_CRYPT_LOG}) or die $!;
             print $log "locked field\n";
             close($log) or die $!;
@@ -150,7 +150,7 @@ class ShadowLockedFields(DaemonTestCase):
         return daemon, shadow, crypt_log
 
     def test_empty_and_locked_fields_do_not_call_crypt(self):
-        fields = {"empty": "", "bang": "!", "asterisk": "*"}
+        fields = {"empty": "", "bang": "!", "asterisk": "*", "short": "abcdefghijkl"}
         today = int(time.time()) // 86400
         lines = "".join(f"{user}:{field}:{today}:0:99999:7:::\n" for user, field in fields.items())
         daemon, _, crypt_log = self.start_shadow(lines)

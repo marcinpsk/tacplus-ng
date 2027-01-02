@@ -26,6 +26,7 @@
 #include "groups.h"
 #include "ids.h"
 #include "misc/memops.h"
+#include "misc/md5crypt.h"
 #include "debug.h"
 #include "log.h"
 #include "read_lines.h"
@@ -286,8 +287,7 @@ static int mavis_send_in(mavis_ctx * mcx, av_ctx ** ac)
 	if (!spw)
 	    return MAVIS_DOWN;
 
-	char *c = mcx->crypt(p, spw->sp_pwdp);	// NULL: a field that crypt(3) does not know
-	if (!c || strcmp(spw->sp_pwdp, c)) {
+	if (!crypt_field_matches(mcx->crypt, p, spw->sp_pwdp)) {
 	    av_set(*ac, AV_A_COMMENT, "password mismatch");
 	    av_unset(*ac, AV_A_DBPASSWORD);
 	} else
@@ -316,8 +316,7 @@ static int mavis_send_in(mavis_ctx * mcx, av_ctx ** ac)
 	if (!pw)
 	    return MAVIS_DOWN;
 #undef crypt			/* may be set by openssl include stuff */
-	char *c = mcx->crypt(p, pw->pw_passwd);	// NULL: a field that crypt(3) does not know
-	if (!c || strcmp(pw->pw_passwd, c)) {
+	if (!crypt_field_matches(mcx->crypt, p, pw->pw_passwd)) {
 	    av_set(*ac, AV_A_COMMENT, "password mismatch");
 	    av_unset(*ac, AV_A_DBPASSWORD);
 	} else

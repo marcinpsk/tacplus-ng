@@ -4644,6 +4644,7 @@ password login = clear Ci5c0</screen>
           <para>For the argument after <literal>crypt</literal> you may
               use whatever hashes your <emphasis>crypt(3)</emphasis>
               implementation supports.</para>
+          <para>A <literal>crypt</literal> hash that is empty, that has less than 13 characters, or that starts with <literal>!</literal> or <literal>*</literal> matches no password. The daemon does not give it to <emphasis>crypt(3)</emphasis>.</para>
           <para>If the <literal>mavis</literal> keyword is used instead,
               the password will be looked up via the <emphasis role="bold">MAVIS</emphasis> back-end. It will not be cached.
               This functionality may be useful if you want to authenticate at
@@ -5237,7 +5238,7 @@ login backend = mavis</screen>
       <screen xml:space="preserve">user mary {
     password chap = clear "chap password"
     password pap  = clear "inbound pap password"
-    password login = crypt XQj4892fjk
+    password login = crypt aFtFBT4e5muQE
 }</screen>
       <para>If</para>
       <screen xml:space="preserve">user backend = mavis</screen>
@@ -5927,7 +5928,7 @@ id = tac_plus {
         passwords for authentication. It also gives CHAP, MS-CHAP and MFA
         requests to the next MAVIS module and keeps the result of an earlier
         module.</para>
-      <para>For <literal>mavis_tacplus_passwd.pl</literal> and <literal>mavis_tacplus_opie.pl</literal>, no
+      <para>For <literal>mavis_tacplus_passwd.pl</literal>, <literal>mavis_tacplus_opie.pl</literal> and <literal>mavis_tacplus_shadow.pl</literal>, no
         password matches a password field that is empty, shorter than 13 characters, or starts with
         <literal>!</literal> or <literal>*</literal>. <literal>mavis_tacplus_opie.pl</literal> then checks
         only the OPIE one-time password.</para>

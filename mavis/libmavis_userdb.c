@@ -187,8 +187,7 @@ static int mavis_send_in(mavis_ctx * mcx, av_ctx ** ac)
 	if (!strcmp(u->passwd, md5crypt(p, u->passwd)))
 	    av_set(*ac, AV_A_DBPASSWORD, p);
     } else {
-	char *c = crypt(p, u->passwd);	// NULL: a hash that crypt(3) does not know
-	if (c && !strcmp(u->passwd, c))
+	if (crypt_field_matches(crypt, p, u->passwd))
 	    av_set(*ac, AV_A_DBPASSWORD, p);
     }
 

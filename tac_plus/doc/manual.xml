@@ -2328,6 +2328,7 @@ host = ... {
 login = clear Ci5c0</screen>
               <para>For <literal>crypt</literal>, DES- or MD5-hashed passwords
               may be used.</para>
+              <para>A <literal>crypt</literal> hash that is empty, that has less than 13 characters, or that starts with <literal>!</literal> or <literal>*</literal> matches no password. The daemon does not give it to <emphasis>crypt(3)</emphasis>.</para>
               <para>If the <literal>mavis</literal> keyword is used instead,
               the password will be looked up via the <emphasis role="bold">MAVIS</emphasis> backend. It will not be cached.
               This functionality may be useful if you want to authenticate at
@@ -3290,7 +3291,7 @@ login backend = mavis</screen>
     arap = clear "arap password"
     chap = clear "chap password"
     pap  = clear "inbound pap password"
-    login = crypt XQj4892fjk
+    login = crypt aFtFBT4e5muQE
 }</screen>
           <para>If</para>
           <screen xml:space="preserve">user backend = mavis</screen>

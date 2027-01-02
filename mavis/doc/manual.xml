@@ -1548,6 +1548,7 @@ mavis module = external {
         under the user id of root if access to the shadow password file is
         required.</para>
         <para>A build with shadow password support reads the shadow password file when no <literal>passwd file</literal> is set. The module reads the shadow password file with the effective user ID root. If the module cannot change to root, it answers <literal>ERR</literal> and sends the request to the next module. But if the first ID change fails with <literal>EPERM</literal> or <literal>EINVAL</literal> and the real and the effective user ID are not 0, the module does not change the IDs: it reads the shadow password file with the IDs of the daemon, and the process logs this once. This is normally the case for a daemon that does not run as root and has no capability to change IDs, or that runs in a user namespace without these IDs. If the module cannot change back to the earlier IDs, the process ends.</para>
+        <para>A password field that is empty, that has less than 13 characters, or that starts with <literal>!</literal> or <literal>*</literal> matches no password. The module does not give it to <emphasis>crypt(3)</emphasis>.</para>
         <para>A line of a password, <literal>ftpusers</literal>,
         <literal>shells</literal> or <literal>sslusers</literal> file that
         does not fit into the read buffer (16383 bytes for the password file,
@@ -1687,6 +1688,7 @@ mavis module = external {
               <emphasis>PasswordString</emphasis> is DES (or MD5) encrypted.
               The <literal>mavis</literal> keyword expects the password to be
               set by a downstream module.</para>
+              <para>A <literal>crypt</literal> password that is empty, that has less than 13 characters, or that starts with <literal>!</literal> or <literal>*</literal> matches no password. The module does not give it to <emphasis>crypt(3)</emphasis>.</para>
             </listitem>
           </itemizedlist>
           <para>Optional directives are:</para>

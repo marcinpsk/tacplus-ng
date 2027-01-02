@@ -9,6 +9,7 @@ import unittest
 
 from tactest import GROUP_DB, LINUX, DaemonTestCase, run_in_namespace, run_with_group_db, sample, system_user
 from tactest.crypto import crypt
+from tactest.crypt_preload import EMPTY_CRYPT, NULL_CRYPT, crypt_preload_env
 from tactest.daemon import prefix, sanitizer_env
 
 PERL = shutil.which("perl") or "/usr/bin/perl"
@@ -98,79 +99,53 @@ class FtpPasswdScript(MavisTestCase):
                         self.assertNotIn("DBPASSWORD", answer)
 
 
-# LD_PRELOAD: crypt() returns NULL for a setting that does not start with "$", as crypt(3) of OpenBSD does for a
-# setting that it does not know (an empty or locked password field)
-NULL_CRYPT = r"""
-#define _GNU_SOURCE
-#include <dlfcn.h>
-#include <fcntl.h>
-#include <stdlib.h>
-#include <unistd.h>
-
-char *crypt(const char *key, const char *setting)
-{
-    static char *(*next)(const char *, const char *);
-    if (setting[0] != '$') {
-	close(open(getenv("NULL_CRYPT_MARK"), O_CREAT | O_WRONLY, 0600));	// the test checks that it got here
-	return NULL;
-    }
-    if (!next)
-	next = (char *(*)(const char *, const char *)) dlsym(RTLD_NEXT, "crypt");
-    return next(key, setting);
-}
-"""
-
-
 class CryptNull(MavisTestCase):
-    """system and userdb: a NULL result of crypt() is no match, and the module goes on."""
+    """system and userdb: a NULL or empty result of crypt() is no match, and the module goes on.
 
-    def null_crypt_env(self):
-        cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
-        if not cc:
-            self.skipTest("no C compiler for the LD_PRELOAD library")
-        src = self.scratch_file("null_crypt.c", NULL_CRYPT)
-        lib = os.path.join(os.path.dirname(src), "null_crypt.so")
-        # dlsym() is in libc on OpenBSD and glibc 2.34 and later, else in libdl; cc -shared of OpenBSD adds no -lc
-        for libs in (["-lc"], ["-ldl", "-lc"]):
-            p = subprocess.run([cc, "-shared", "-fPIC", "-Wl,--no-undefined", "-o", lib, src, *libs], timeout=120,
-                               stdin=subprocess.DEVNULL, capture_output=True, check=False)
-            if not p.returncode:
-                break
-        self.assertEqual(p.returncode, 0, p.stderr.decode(errors="replace"))
-        # a gcc build: the library comes before libasan
-        return {"LD_PRELOAD": lib, "NULL_CRYPT_MARK": os.path.join(os.path.dirname(src), "null_crypt.called"),
-                "ASAN_OPTIONS": ":".join(filter(None, (sanitizer_env().get("ASAN_OPTIONS"), "verify_asan_link_order=0")))}
+    An empty, short (less than 13 characters) or locked ("!", "*") field matches no password, and the module does
+    not give it to crypt().
+    """
 
     def check(self, modules, logins):
-        """logins: (user, password, ok); each user but alice has a field without "$", so crypt() gives NULL."""
-        null_env = self.null_crypt_env()
-        mark = null_env["NULL_CRYPT_MARK"]
-        for crypt_name, env in (("C library", None), ("NULL for an unknown setting", null_env)):
+        """logins: (user, password, ok); only alice and des have a field that the module gives to crypt().
+
+        des has no "$" in its field, so the NULL crypt() returns NULL for it.
+        """
+        for crypt_name, env in (("C library", None),
+                                ("NULL for an unknown setting", crypt_preload_env(self, "null_crypt", NULL_CRYPT)),
+                                ("empty for an empty setting", crypt_preload_env(self, "empty_crypt", EMPTY_CRYPT))):
             for user, password, ok in logins:
                 with self.subTest(crypt=crypt_name, user=user, password=password):
-                    if os.path.exists(mark):
-                        os.unlink(mark)
+                    if env and os.path.exists(env["CRYPT_MARK"]):
+                        os.unlink(env["CRYPT_MARK"])
                     (answer,) = self.answers(modules, user, password, env=env)
                     if ok:
                         self.assertEqual(answer.get("DBPASSWORD"), password, answer)
                     else:
                         self.assertNotIn("DBPASSWORD", answer)
                     if env:
-                        self.assertEqual(os.path.exists(mark), user != "alice", "the NULL result of crypt()")
+                        self.assertEqual(os.path.exists(env["CRYPT_MARK"]), user in ("alice", "des"),
+                                         "crypt() got the field")
 
     def test_system_passwd_file(self):
         alice = password_hash("alicepw")
         passwd = self.scratch_file("passwd", f"alice:{alice}:4242:4242::/:/bin/sh\nempty::4243:4243::/:/bin/sh\n"
-                                             "locked:*:4244:4244::/:/bin/sh\n")
+                                             "locked:*:4244:4244::/:/bin/sh\nbang:!abcdefghijklm:4245:4245::/:/bin/sh\n"
+                                             "short:abcdefghijkl:4246:4246::/:/bin/sh\n"
+                                             "des:abcdefghijklm:4247:4247::/:/bin/sh\n")
         self.check(f'\tmavis module = system {{\n\t\tpasswd file = "{passwd}"\n\t}}\n',
                    (("alice", "alicepw", True), ("alice", "wrong", False), ("empty", "x", False),
-                    ("locked", "x", False)))
+                    ("locked", "x", False), ("bang", "x", False), ("short", "x", False), ("des", "x", False)))
 
     def test_userdb_crypt(self):
         alice = password_hash("alicepw")
         self.check(f'\tmavis module = userdb {{\n\t\tuser = alice {{ password = crypt "{alice}" }}\n'
-                   '\t\tuser = locked { password = crypt "*" }\n\t}\n',
-                   (("alice", "alicepw", True), ("alice", "wrong", False), ("locked", "x", False)))
+                   '\t\tuser = empty { password = crypt "" }\n\t\tuser = locked { password = crypt "*" }\n'
+                   '\t\tuser = bang { password = crypt "!abcdefghijklm" }\n'
+                   '\t\tuser = short { password = crypt "abcdefghijkl" }\n'
+                   '\t\tuser = des { password = crypt "abcdefghijklm" }\n\t}\n',
+                   (("alice", "alicepw", True), ("alice", "wrong", False), ("empty", "x", False),
+                    ("locked", "x", False), ("bang", "x", False), ("short", "x", False), ("des", "x", False)))
 
 
 # set in the namespace where /etc/shadow is the file of SystemShadow

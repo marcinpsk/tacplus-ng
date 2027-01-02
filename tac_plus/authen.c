@@ -240,9 +240,7 @@ static int compare_pwdat(struct pwdat *a, char *b, enum hint_enum *hint, char **
 	if (a->value[0] == '$' && a->value[1] == '1' && a->value[2] == '$')
 	    res = strcmp(a->value, md5crypt(b, a->value));
 	else {
-	    char *c = crypt(b, a->value);
-	    if (c)
-		res = strcmp(a->value, c);
+	    res = crypt_field_matches(crypt, b, a->value) ? 0 : -1;
 	}
 	break;
     case S_permit:
