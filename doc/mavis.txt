@@ -2,7 +2,7 @@ MAVIS - Modular Attribute-Value Interchange System
 
 Marc Huber
 
-   $Id: ea197c4cab7a74174e091dbd72efa7c3b279f62b $
+   $Id: dee609abdc5be16d7c9edd56708658379b279c0a $
      __________________________________________________________
 
    Table of Contents
@@ -748,6 +748,18 @@ expire FTP = 0
    Using external-mt primarily makes sense for blocking backends,
    in particular if the latter would wait for interaction on a
    secondary channel, e.g. for a push notification validation.
+
+   The module finds the request of an answer by its serial
+   (attribute SERIAL). A script can set the serial. If another
+   request with the same serial waits for its answer, the module
+   refuses the new request: it gets a backend error. When the
+   session of a request ends, the module removes the request at
+   once. If the back-end did not get a byte of the request, the
+   request does not go to the back-end. The module ignores a later
+   answer to it, unless a new request has the same serial by then.
+   tac_plus-ng does not remove a password change when its session
+   ends: the request stays until its answer, its timeout or the
+   end of the back-end.
     mavis module = external-mt {
         # -s specifies the service, which defaults to "mavis"
         exec = /usr/local/sbin/pammavis-mt "pammavis-mt" "-s" "pamservic
@@ -766,10 +778,11 @@ ename"
        in this time, the application gets the result MAVIS_TIMEOUT
        for the request, as from the remote module when no answer
        comes. The back-end continues to run, and the module
-       ignores an answer that comes after this time. If the
-       back-end did not get a byte of the request in this time,
-       the request does not go to the back-end. If the back-end
-       waits for the user (for example, for the approval of a push
+       ignores an answer that comes after this time (unless a new
+       request has the same serial by then). If the back-end did
+       not get a byte of the request in this time, the request
+       does not go to the back-end. If the back-end waits for the
+       user (for example, for the approval of a push
        notification), set a time that is longer than this wait.
      * setenv Variable = Value
        Set environment variables.
