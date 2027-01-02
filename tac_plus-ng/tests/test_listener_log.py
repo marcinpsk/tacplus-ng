@@ -314,6 +314,24 @@ class ListenerLines(ListenerLog):
 
 
 @needs_syslog
+@unittest.skipUnless(LINUX, "Daemon.workers() reads /proc")
+class PathListenerLine(ListenerLog):
+    def test_path_listener(self):
+        """A listener with a long path: one "unix" line in syslog and on stderr, and no warning for a missing address."""
+        if syslog_outside(self):
+            return
+        self.log = Syslog(self)
+        directory = tempfile.mkdtemp(prefix="tactest-path-", dir="/tmp")     # sun_path has 108 bytes
+        self.addCleanup(shutil.rmtree, directory)
+        path = os.path.join(directory, "x" * 50)
+        d = self.start_daemon(POLICY, check=False, spawnd='\tlisten { path = "%s" haproxy = yes }\n' % path)
+        line = bind_line(path, 0, "unix")
+        self.assertEqual(sorted(t for _, t in self.wait_lines(2)), sorted([bind_line("127.0.0.1", d.port, "tcp"), line]))
+        self.assertEqual([x for x in self.stderr(d).splitlines() if path in x], [line])
+        self.assertEqual(self.warnings(), [], "a path is the address of the listener")
+
+
+@needs_syslog
 @unittest.skipUnless(LINUX, "Daemon.workers() reads /proc; the wrapper links libdl")
 class ListenerLineWithWrapper(ListenerLog):
     """Tests with an LD_PRELOAD library that makes a call of spawnd fail."""
