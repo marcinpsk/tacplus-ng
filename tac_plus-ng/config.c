@@ -407,6 +407,7 @@ void complete_realm(tac_realm *r)
 	RS(password_acl, NULL);
 	RS(mavis_mfa_acl, NULL);
 	RS(default_host->haproxy_autodetect, TRISTATE_DUNNO);
+	RS(default_host->radius_proxy, TRISTATE_DUNNO);
 	RS(default_host->authfallback, TRISTATE_DUNNO);
 	RS(allowed_protocol_radius_udp, TRISTATE_DUNNO);
 	RS(allowed_protocol_radius_tcp, TRISTATE_DUNNO);
@@ -2615,6 +2616,7 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 	case S_anonenable:
 	case S_key:
 	case S_radius_key:
+	case S_radius_proxy:
 	case S_motd:
 	case S_welcome:
 	case S_reject:
@@ -3058,7 +3060,7 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 			       S_anonenable, S_mschap, S_chap, S_endpoint,
 			       S_key, S_motd, S_welcome, S_reject, S_permit, S_bug, S_augmented_enable, S_singleconnection, S_context,
 			       S_script, S_message, S_session, S_maxrounds, S_host, S_device, S_syslog, S_proctitle, S_coredump, S_alias,
-			       S_script_order, S_skip, S_aaa_protocol_allowed, S_dscp, S_aggregate,
+			       S_script_order, S_skip, S_aaa_protocol_allowed, S_dscp, S_aggregate, S_radius_proxy,
 #ifdef WITH_PCRE2
 			       S_rewrite,
 #endif
@@ -5913,10 +5915,15 @@ static void parse_host_attr(struct sym *sym, tac_realm *r, tac_host *host)
 	parse(sym, S_equal);
 	host->haproxy_autodetect = parse_tristate(sym);
 	break;
+    case S_radius_proxy:
+	sym_get(sym);
+	parse(sym, S_equal);
+	host->radius_proxy = parse_tristate(sym);
+	break;
     default:
 	parse_error_expect(sym, S_host, S_device, S_parent, S_authentication, S_permit,
 			   S_bug, S_pap, S_address, S_key, S_motd, S_welcome, S_skip,
-			   S_reject, S_enable, S_anonenable, S_augmented_enable, S_haproxy,
+			   S_reject, S_enable, S_anonenable, S_augmented_enable, S_haproxy, S_radius_proxy,
 			   S_singleconnection, S_debug, S_connection, S_context, S_script, S_target_realm,
 #if defined(WITH_SSL) && !defined(OPENSSL_NO_PSK)
 			   S_tls,

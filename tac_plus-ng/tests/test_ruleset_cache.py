@@ -46,6 +46,7 @@ RADIUS = f"""
 		address = {NAS}
 		key = tactest
 		radius.key = {SECRET}
+		radius.proxy = yes
 	}}
 	device other {{
 		address = 192.0.2.50

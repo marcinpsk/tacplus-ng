@@ -606,6 +606,7 @@ radius.access			S_radius_access
 radius.accounting		S_radius_accounting
 radius.dictionary		S_radius_dictionary
 radius.key			S_radius_key
+radius.proxy			S_radius_proxy
 #
 string				S_string_keyword
 ipaddr				S_ipaddr

@@ -1793,7 +1793,7 @@ static void rad_set_fields(tac_session *session)
 
     if (memcmp(&session->radius_data->device_addr, &session->ctx->device_addr, sizeof(session->ctx->device_addr))) {
 	radixtree_t *rxt = lookup_hosttree(session->ctx->realm);
-	if (rxt) {
+	if (rxt && session->ctx->host->radius_proxy == TRISTATE_YES) {
 	    struct in6_addr agg_addr = session->radius_data->device_addr;
 	    check_aggregate(session->ctx->realm, &agg_addr, S_device);
 	    tac_host *h = radix_lookup(rxt, &agg_addr, NULL);
@@ -1808,6 +1808,9 @@ static void rad_set_fields(tac_session *session)
 	    char buf[256];
 	    str_set(&session->radius_data->device_addr_ascii, mem_strdup(session->mem, su_ntoa(&su, buf, sizeof(buf)) ? buf : NULL), 0);
 	}
+	if (session->ctx->host->radius_proxy != TRISTATE_YES)
+	    report(session, LOG_DEBUG, DEBUG_PACKET_FLAG, "device '%s' has no radius.proxy = yes: NAS address %s does not select a device",
+		   session->ctx->host->name.txt, session->radius_data->device_addr_ascii.txt);
     }
 }
 

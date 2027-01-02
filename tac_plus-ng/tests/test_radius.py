@@ -2152,6 +2152,7 @@ class NasIpv6Address(DaemonTestCase):
 		address = 127.0.0.6
 		key = tactest
 		radius.key = %s
+		radius.proxy = yes
 	}
 	device other {
 		address = 2001:db8::50
@@ -2191,6 +2192,87 @@ class NasIpv6Address(DaemonTestCase):
     def test_four_bytes_are_not_an_address(self):
         self.assertEqual(self.messages(bytes([192, 0, 2, 50])), [b"radius-nas"])
         self.wait_log("nas", "RAD 127.0.0.6 alice\n")
+
+
+@needs_loopback_net
+class RadiusProxyDevice(DaemonTestCase):
+    """NAS-IP-Address and NAS-IPv6-Address select another device only for a sender with "radius.proxy = yes"."""
+
+    NAS_IP_ADDRESS = 4
+    NAS_IPV6_ADDRESS = 95
+    CONFIG = None
+    POLICY = """
+	device other {
+		address = 192.0.2.50, 2001:db8::50
+	}
+	user alice {
+		password login = clear alicepw
+		password pap = login
+	}
+	profile admin {
+		script {
+			if (device.name == other) set radius[Reply-Message] = "other"
+			if (device.name == radius-nas) set radius[Reply-Message] = "radius-nas"
+			permit
+		}
+	}
+	ruleset {
+		rule { script { profile = admin permit } }
+	}
+"""
+    SENDER = """device radius-nas {
+		address = %s
+		key = tactest
+		radius.key = %s
+		%%s
+	}""" % (NAS, SECRET)
+    LOG = """
+	log nas {
+		destination = "$tmp/nas.log"
+		radius.access format = "RAD $${device.address}\\n"
+	}
+	radius.access log = nas
+"""
+
+    def devices(self, body, listener=None, **kw):
+        """The device for a NAS-IP-Address and for a NAS-IPv6-Address of device "other", sent from device radius-nas."""
+        d = self.start_daemon('\tinclude = "%s"\n\t%s' % (DICTIONARY, body), udp=True, **kw)
+        found = []
+        for attribute in ((self.NAS_IP_ADDRESS, bytes([192, 0, 2, 50])),
+                          (self.NAS_IPV6_ADDRESS, bytes.fromhex("20010db8000000000000000000000050"))):
+            c = self.radius(SECRET, daemon=d, listener=listener, source=NAS)
+            r = c.access_request("alice", "alicepw", attributes=[attribute], message_authenticator=True)
+            self.assertEqual(r.code_name, "Access-Accept", r)
+            found += r.get(radius.REPLY_MESSAGE)
+        return d, found
+
+    def test_default_keeps_the_sender(self):
+        """The attribute still gives ${device.address} in the log, as for an address of no device."""
+        d, found = self.devices(self.SENDER % "" + self.POLICY + self.LOG, debug=32)
+        self.assertEqual(found, [b"radius-nas", b"radius-nas"])
+        for address in ("192.0.2.50", "2001:db8::50"):
+            self.wait_log("stderr", "device 'radius-nas' has no radius.proxy = yes: NAS address %s does not select a device" % address,
+                          daemon=d)
+            self.wait_log("nas", "RAD %s\n" % address, daemon=d)
+
+    def test_no_keeps_the_sender(self):
+        self.assertEqual(self.devices(self.SENDER % "radius.proxy = no" + self.POLICY)[1], [b"radius-nas", b"radius-nas"])
+
+    def test_yes_selects_the_device(self):
+        self.assertEqual(self.devices(self.SENDER % "radius.proxy = yes" + self.POLICY)[1], [b"other", b"other"])
+
+    def test_child_device_inherits(self):
+        parent = "device proxies {\n\t\tradius.proxy = yes\n\t\t%s\n\t}"
+        self.assertEqual(self.devices(parent % (self.SENDER % "") + self.POLICY)[1], [b"other", b"other"])
+        self.assertEqual(self.devices(parent % (self.SENDER % "radius.proxy = no") + self.POLICY)[1], [b"radius-nas", b"radius-nas"])
+
+    def test_realm_default(self):
+        self.assertEqual(self.devices("radius.proxy = yes\n\t" + self.SENDER % "" + self.POLICY)[1], [b"other", b"other"])
+
+    def test_child_realm_inherits(self):
+        body = "radius.proxy = yes\n\trealm radius {\n\t%s\n%s\t}\n" % (self.SENDER % "", self.POLICY)
+        found = self.devices(body, listener="udp", listen={"udp": "protocol = UDP realm = radius"})[1]
+        self.assertEqual(found, [b"other", b"other"])
 
 
 @needs_loopback_net
