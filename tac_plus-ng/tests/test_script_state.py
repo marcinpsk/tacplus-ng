@@ -21,6 +21,11 @@ TOP = "\tpassword max-attempts = 2\n"
 MAVIS = "\tuser backend = mavis\n\tlogin backend = mavis\n"
 PERMIT = "\truleset { rule { script { permit } } }\n"
 CACHE60 = config.BASE.replace("mavis cache timeout = 0", "mavis cache timeout = 60")
+NO_MUSTCHANGE_AT_CHPW = """
+        script out {
+            if ($$TACTYPE == CHPW) { unset $$PASSWORD_MUSTCHANGE }
+        }
+"""
 NO_MUSTCHANGE_AT_INFO = """
         script out {
             if ($$TACTYPE == INFO) { unset $$PASSWORD_MUSTCHANGE }
@@ -46,13 +51,16 @@ SCRIPT_ACTIONS = {
                   "PasswordChangeChecksTwice.test_context_of_an_earlier_request",
                   "FailedLogin.test_later_requests_of_the_connection",
                   "ContextOfAnotherRequest.test_interleaved_failed_logins",
-                  "AsciiLoginRetry.test_context_of_a_failed_attempt"),
+                  "AsciiLoginRetry.test_context_of_a_failed_attempt",
+                  "MandatoryChange.test_context_of_the_login_checks"),
     "S_message": "the reply of an authorization or of RADIUS: a TACACS+ authentication does not send it",
     "S_motd": ("PasswordChangeChecksTwice.test_motd_of_the_first_check",
                "AsciiLoginRetry.test_motd_of_a_failed_attempt"),
     "S_rewrite": ("PasswordChangeChecksTwice.test_request_values_of_the_first_check",
                   "ContextOfARewrittenLogin.test_context_stays_with_the_name_of_the_login",
-                  "AsciiLoginRetry.test_user_name_of_a_failed_attempt"),
+                  "AsciiLoginRetry.test_user_name_of_a_failed_attempt",
+                  "MandatoryChange.test_request_has_the_login_name",
+                  "MandatoryChange.test_request_has_the_name_of_the_auth_request"),
     "S_label": ("PasswordChangeChecksTwice.test_request_values_of_the_first_check",
                 "MandatoryChangeCheck.test_check_has_the_label_of_the_user_filter",
                 "AsciiLoginRetry.test_label_of_a_failed_attempt",
@@ -60,7 +68,8 @@ SCRIPT_ACTIONS = {
     "S_custom_0": ("PasswordChangeChecksTwice.test_request_values_of_the_first_check",
                    "PasswordChangeChecksTwice.test_custom_values_of_the_first_check",
                    "AsciiLoginRetry.test_custom_attribute_of_a_failed_attempt",
-                   "AugmentedEnable.test_line_starts_without_the_values_of_the_enable_user_acl"),
+                   "AugmentedEnable.test_line_starts_without_the_values_of_the_enable_user_acl",
+                   "MandatoryChange.test_request_has_the_custom_value_of_the_user_filter"),
     "S_custom_1": ("PasswordChangeChecksTwice.test_custom_values_of_the_first_check",
                    "AsciiLoginRetry.test_custom_attribute_of_a_failed_attempt"),
     "S_custom_2": ("PasswordChangeChecksTwice.test_request_values_of_the_first_check",
@@ -587,6 +596,166 @@ class AsciiLoginRetry(DaemonTestCase):
         self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], [("CHAL", "ACK"), ("AUTH", "NAK"), ("AUTH", "ACK")])
 
 
+@needs_loopback_net
+class MandatoryChange(DaemonTestCase):
+    """A login that needs a password change: the change starts without the values of the login checks."""
+
+    def test_request_has_the_login_name(self):
+        d = self.start_daemon(Stub.module(childs=(1, 1), script="""
+        script out {
+            if ($$TACTYPE == CHPW) { unset $$PASSWORD_MUSTCHANGE }
+        }
+""") + CHPASS + """
+	rewrite to-alice2 { rewrite /^alice$$/ alice2 }
+	ruleset { rule { script { rewrite user = to-alice2 permit } } }
+""")
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "old", "new_password": "new", "mustchange": True}})
+        with d.connect() as c:
+            r = c.ascii_login("alice", "old", data=["new", "new"])
+        self.assertEqual(r.status_name, "PASS", r)
+        self.assertEqual([(e["user"], e["result"]) for e in stub.requests(type="CHPW")], [("alice", "ACK")])
+
+    def test_device_script_after_the_auth_answer(self):
+        """The device script rewrites the name once it sees the old password, on the AUTH answer: the CHPW request has the name of the AUTH request."""
+        d = self.start_daemon(Stub.module(childs=(1, 1), script="""
+        script out {
+            if ($$TACTYPE == CHPW) { unset $$PASSWORD_MUSTCHANGE }
+        }
+""") + CHPASS + """
+	rewrite to-alice2 { rewrite /^alice$$/ alice2 }
+	device local {
+		address = 127.0.0.1
+		key = tactest
+		script { if (password == old) { rewrite user = to-alice2 } }
+	}
+	ruleset { rule { script { permit } } }
+""")
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "old", "new_password": "new", "mustchange": True}})
+        with d.connect() as c:
+            r = c.ascii_login("alice", "old", data=["new", "new"])
+        self.assertEqual(r.status_name, "PASS", r)
+        self.assertEqual([(e["type"], e["user"], e["result"]) for e in stub.requests()],
+                         [("AUTH", "alice", "ACK"), ("CHPW", "alice", "ACK")])
+
+    def test_request_has_the_name_of_the_auth_request(self):
+        """The password ACL rewrites the name for the AUTH request: the CHPW request has the same name."""
+        d = self.start_daemon(Stub.module(childs=(1, 1), script="""
+        script out {
+            if ($$TACTYPE == CHPW) { unset $$PASSWORD_MUSTCHANGE }
+        }
+""") + CHPASS + """
+	rewrite to-alice { rewrite /^alias$$/ alice }
+	acl pw { if (password == old) { rewrite user = to-alice } permit }
+	password acl = pw
+	ruleset { rule { script { permit } } }
+""")
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "old", "new_password": "new", "mustchange": True}})
+        with d.connect() as c:
+            r = c.ascii_login("alias", "old", data=["new", "new"])
+        self.assertEqual(r.status_name, "PASS", r)
+        self.assertEqual([(e["type"], e["user"], e["result"]) for e in stub.requests()],
+                         [("AUTH", "alice", "ACK"), ("CHPW", "alice", "ACK")])
+
+    def test_request_has_the_label_of_the_user_filter(self):
+        """The user filter sets a label at the AUTH request; the ruleset needs it for the change."""
+        d = self.start_daemon(Stub.module(childs=(1, 1), script="""
+        script out {
+            if ($$TACTYPE == CHPW) { unset $$PASSWORD_MUSTCHANGE }
+        }
+""") + CHPASS + """
+	acl filter { label = filtered permit }
+	mavis user filter = filter
+	ruleset { rule { script { if ("$${label}" == filtered) permit deny } } }
+""")
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "old", "new_password": "new", "mustchange": True}})
+        with d.connect() as c:
+            r = c.ascii_login("alice", "old", data=["new", "new"])
+        self.assertEqual(r.status_name, "PASS", r)
+        self.assertEqual([(e["type"], e["user"], e["result"]) for e in stub.requests()],
+                         [("AUTH", "alice", "ACK"), ("CHPW", "alice", "ACK")])
+
+    def test_request_has_the_name_of_the_second_attempt(self):
+        """The first attempt fails; the password ACL of the second attempt rewrites the name."""
+        d = self.start_daemon("\tpassword max-attempts = 2\n" + Stub.module(childs=(1, 1), script="""
+        script out {
+            if ($$TACTYPE == CHPW) { unset $$PASSWORD_MUSTCHANGE }
+        }
+""") + CHPASS + """
+	rewrite to-alice { rewrite /^alias$$/ alice }
+	acl pw { if (password == old) { rewrite user = to-alice } permit }
+	password acl = pw
+	ruleset { rule { script { permit } } }
+""")
+        stub = Stub(d)
+        stub.set(users={"alias": {"password": "other"},
+                        "alice": {"password": "old", "new_password": "new", "mustchange": True}})
+        with d.connect() as c:
+            r = c.ascii_login("alias", ["wrong", "old"], data=["new", "new"])
+        self.assertEqual(r.status_name, "PASS", r)
+        self.assertEqual([(e["type"], e["user"], e["result"]) for e in stub.requests()],
+                         [("AUTH", "alias", "NAK"), ("AUTH", "alice", "ACK"), ("CHPW", "alice", "ACK")])
+
+    def test_request_has_the_custom_value_of_the_user_filter(self):
+        """The user filter sets custom_0 for the old password and the login ruleset replaces it: the CHPW request has the value of the filter."""
+        d = self.start_daemon(Stub.module(childs=(1, 1), script="""
+        script out {
+            if ($$TACTYPE == CHPW) { unset $$PASSWORD_MUSTCHANGE }
+        }
+""") + CHPASS + """
+	acl filter { if (password == old) { custom_0 = "from-filter" } permit }
+	mavis user filter = filter
+	ruleset { rule { script { custom_0 = "from-ruleset" permit } } }
+""")
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "old", "new_password": "new", "mustchange": True}})
+        with d.connect() as c:
+            r = c.ascii_login("alice", "old", data=["new", "new"])
+        self.assertEqual(r.status_name, "PASS", r)
+        self.assertEqual([(e["type"], e["custom"][0]) for e in stub.requests()], [("AUTH", "from-filter"), ("CHPW", "from-filter")])
+
+    def test_password_acl_of_the_new_password_rewrites_the_request(self):
+        """The login ruleset rewrites the name; the password ACL of the new password can still rewrite it for the CHPW request."""
+        d = self.start_daemon(Stub.module(childs=(1, 1), script="""
+        script out {
+            if ($$TACTYPE == CHPW) { unset $$PASSWORD_MUSTCHANGE }
+        }
+""") + CHPASS + """
+	rewrite to-alice2 { rewrite /^alice$$/ alice2 }
+	rewrite to-alice3 { rewrite /^alice$$/ alice3 }
+	acl pw { if (password == new) { rewrite user = to-alice3 } permit }
+	password acl = pw
+	ruleset { rule { script { rewrite user = to-alice2 permit } } }
+""")
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "old", "mustchange": True}, "alice3": {"password": "old", "new_password": "new"}})
+        with d.connect() as c:
+            r = c.ascii_login("alice", "old", data=["new", "new"])
+        self.assertEqual(r.status_name, "PASS", r)
+        self.assertEqual([(e["type"], e["user"], e["result"]) for e in stub.requests()],
+                         [("AUTH", "alice", "ACK"), ("CHPW", "alice3", "ACK")])
+
+    def test_context_of_the_login_checks(self):
+        """The login ruleset sets a context: the check before the CHPW starts without it."""
+        d = self.start_daemon(Stub.module(childs=(1, 1), script=NO_MUSTCHANGE_AT_CHPW) + CHPASS + """
+	ruleset { rule { script {
+		if (context == of-login) deny
+		if (password == old) { context = of-login }
+		permit
+	} } }
+""")
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "old", "new_password": "new", "mustchange": True}})
+        with d.connect() as c:
+            r = c.ascii_login("alice", "old", data=["new", "new"])
+        self.assertEqual(r.status_name, "PASS", r)
+        self.assertEqual(journal(stub), [("AUTH", "alice", "ACK"), ("CHPW", "alice", "ACK")])
+
+
+@needs_loopback_net
 class FailedLogin(DaemonTestCase):
     """A failed login leaves no context: the later requests of the connection do not see the context of its rules."""
 
@@ -896,6 +1065,32 @@ class BackendAnswerOfAFailedAttempt(DaemonTestCase):
         with d.connect() as c:
             r = c.ascii_login("alice", ["first", "first", "second"])
         self.assertEqual(r.statuses[-1], "PASS", r)
+
+
+@needs_loopback_net
+class MandatoryChangeOfALocalPassword(DaemonTestCase):
+    CONFIG = None
+
+    def test_change_after_a_local_password(self):
+        """Prefetch, a local password and MUSTCHANGE: no AUTH request. The CHPW has the name of the password ACL, and
+        not the label of the login ruleset."""
+        d = self.start_daemon(Stub.module(childs=(1, 1), script=NO_MUSTCHANGE_AT_CHPW) + """
+	user backend = mavis
+	login backend = mavis prefetch chpass
+	mavis format custom_0 = "label=$${label}"
+	rewrite to-alice { rewrite /^alias$$/ alice }
+	acl pw { if (password == old) { rewrite user = to-alice } permit }
+	password acl = pw
+	ruleset { rule { script { if (type == authen) { label = from-ruleset } permit } } }
+""")
+        stub = Stub(d)
+        stub.set(users={"alias": {"profile": "{ password login = clear old }", "mustchange": True},
+                        "alice": {"password": "old", "new_password": "new"}})
+        with d.connect() as c:
+            r = c.ascii_login("alias", "old", data=["new", "new"])
+        self.assertEqual(r.status_name, "PASS", r)
+        self.assertEqual([(e["type"], e["user"], e["result"], e["custom"][0]) for e in stub.requests()],
+                         [("INFO", "alias", "ACK", "label="), ("CHPW", "alice", "ACK", "label=")])
 
 
 def journal(stub):

@@ -2220,7 +2220,22 @@ enable user acl = custom_enable_acl</screen>
             <para>The daemon also does these checks before the change when
                 the back-end asks for a new password at login. In this case,
                 the checks and the request start with the values and the
-                <literal>context</literal> of the login checks.</para>
+                <literal>context</literal> that the password check of the
+                login used: the user name and the other values that the
+                device script, the password ACL and
+                <literal>mavis user filter</literal> set before the password
+                check. The values that the checks after the password check set
+                do not apply. For example, a <literal>rewrite user</literal>
+                in the ruleset of the login does not change the user name of
+                the password change request.</para>
+            <para>The password ACL for the new password, the device script
+                and <literal>mavis user filter</literal> run again for the
+                password change request. A <literal>rewrite user</literal>
+                does not change a user name that a script already rewrote. If
+                no script rewrote the user name before the password check of
+                the login, one of these scripts can rewrite it. Then the
+                password change request has the rewritten name, and not the
+                name of the login request.</para>
             <para>If the daemon does not know a back-end user when it sends
                 the password change (for example, the user is not in the cache
                 and <literal>prefetch</literal> is not set), it knows this user

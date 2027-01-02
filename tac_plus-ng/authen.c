@@ -2050,6 +2050,10 @@ static void do_ascii_login(tac_session *session)
 	return;
     }
 
+    // a mandatory password change starts from the values before the checks of this call
+    struct script_state st;
+    script_state_save(session, &st);
+
     // malformed data in the INFO or AUTH answer: no password can pass, the client gets MAVIS_PARSE_ERROR at once
     if (session->bad_backend_data) {
 	report_auth(session, info, hint_failed, S_deny);
@@ -2080,6 +2084,7 @@ static void do_ascii_login(tac_session *session)
 	    session->authen_data->msg = NULL;
 	    if (password_requirements_failed(session, info))
 		return;
+	    script_state_save(session, &st);	// with the values of the password ACL
 	}
 
 	if (!session->password) {
@@ -2127,6 +2132,7 @@ static void do_ascii_login(tac_session *session)
     switch (res) {
     case S_permit:
 	if (session->passwd_mustchange) {
+	    script_state_restore(session, &st);
 	    if (!session->user_msg.txt)
 		session->user_msg.txt = eval_log_format(session, session->ctx, NULL, li_change_password, io_now.tv_sec, &session->user_msg.len);
 	    session->flag_mavis_auth = 0;
