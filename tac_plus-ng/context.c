@@ -72,35 +72,27 @@ static void set_digest(struct shellctx *sc, tac_session *session)
     md5v(sc->digest, MD5_LEN, iov, 3);
 }
 
-static rb_node_t *tac_script_lookup_exec_context(tac_session *session, u_char **digest)
+// a context change of a TACACS+ authentication: the connection gets it only with the PASS, see tac_script_commit_exec_context()
+struct context_change {
+    struct context_change *next;
+    u_char digest[MD5_LEN];
+    char *ctxname;		/* NULL: no context */
+};
+
+static rb_node_t *tac_script_lookup_exec_context(tac_session *session)
 {
     if (!session->ctx->shellctxcache)
 	return NULL;
-    static struct shellctx sc;
+    struct shellctx sc;
     set_digest(&sc, session);
-    rb_node_t *res = RB_search(session->ctx->shellctxcache, &sc);
-    if (digest)
-	*digest = sc.digest;
-    return res;
+    return RB_search(session->ctx->shellctxcache, &sc);
 }
 
-void tac_script_set_exec_context(tac_session *session, char *ctxname)
+static void shellctx_write(tac_session *session, u_char *digest, char *ctxname)
 {
-    rb_node_t *rb = NULL;
-    struct shellctx *sc;
-
-    if (!session->ctx->single_connection_flag && !session->ctx->single_connection_did_warn) {
-	session->ctx->single_connection_did_warn = BISTATE_YES;
-	report(session, LOG_INFO_SINGLECONNECT, ~0, "%s: Possibly no single-connection support. Context feature may or may not work.",
-	       session->ctx->device_addr_ascii.txt);
-    }
-
-    if (!session->ctx->shellctxcache && (!ctxname || !*ctxname))
-	return;
-
-    u_char *digest = NULL;
-    if (session->ctx->shellctxcache)
-	rb = tac_script_lookup_exec_context(session, &digest);
+    struct shellctx key, *sc;
+    memcpy(key.digest, digest, MD5_LEN);
+    rb_node_t *rb = session->ctx->shellctxcache ? RB_search(session->ctx->shellctxcache, &key) : NULL;
 
     if (!ctxname || !*ctxname) {
 	if (rb)
@@ -115,10 +107,7 @@ void tac_script_set_exec_context(tac_session *session, char *ctxname)
 	free(sc->ctxname);
     } else {
 	sc = calloc(1, sizeof(struct shellctx));
-	if (digest)
-	    memcpy(sc->digest, digest, MD5_LEN);
-	else
-	    set_digest(sc, session);
+	memcpy(sc->digest, digest, MD5_LEN);
 	RB_insert(session->ctx->shellctxcache, sc);
     }
 
@@ -126,9 +115,53 @@ void tac_script_set_exec_context(tac_session *session, char *ctxname)
     sc->expires = io_now.tv_sec + session->ctx->host->context_timeout;
 }
 
+void tac_script_set_exec_context(tac_session *session, char *ctxname)
+{
+    if (!session->ctx->single_connection_flag && !session->ctx->single_connection_did_warn) {
+	session->ctx->single_connection_did_warn = BISTATE_YES;
+	report(session, LOG_INFO_SINGLECONNECT, ~0, "%s: Possibly no single-connection support. Context feature may or may not work.",
+	       session->ctx->device_addr_ascii.txt);
+    }
+
+    struct shellctx key;
+    set_digest(&key, session);
+
+    if (session->authen_data) {
+	struct context_change *c = mem_alloc(session->mem, sizeof(struct context_change));
+	memcpy(c->digest, key.digest, MD5_LEN);
+	if (ctxname && *ctxname)
+	    c->ctxname = mem_strdup(session->mem, ctxname);
+	c->next = session->context_changes;
+	session->context_changes = c;
+	return;
+    }
+    shellctx_write(session, key.digest, ctxname);
+}
+
+// the PASS of an authentication: the connection gets its context changes, the oldest first
+void tac_script_commit_exec_context(tac_session *session)
+{
+    struct context_change *oldest = NULL;
+    while (session->context_changes) {
+	struct context_change *c = session->context_changes;
+	session->context_changes = c->next;
+	c->next = oldest;
+	oldest = c;
+    }
+    for (; oldest; oldest = oldest->next)
+	shellctx_write(session, oldest->digest, oldest->ctxname);
+}
+
 char *tac_script_get_exec_context(tac_session *session)
 {
-    rb_node_t *rb = tac_script_lookup_exec_context(session, NULL);
+    if (session->context_changes) {	// an authentication sees its own changes first
+	struct shellctx key;
+	set_digest(&key, session);
+	for (struct context_change * c = session->context_changes; c; c = c->next)
+	    if (!memcmp(c->digest, key.digest, MD5_LEN))
+		return c->ctxname;
+    }
+    rb_node_t *rb = tac_script_lookup_exec_context(session);
     if (rb) {
 	struct shellctx *sc = RB_payload(rb, struct shellctx *);
 	sc->expires = io_now.tv_sec + session->ctx->host->context_timeout;

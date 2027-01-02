@@ -268,6 +268,81 @@ class BackendFailedNotAscii(DaemonTestCase):
         self.assertEqual([(e["user"], e["result"]) for e in self.stub.requests(type="INFO")[before:]], [("", "ERROR"), ("demo", "ERROR")])
 
 
+@needs_loopback_net
+class PasswordChangeAccessCheck(DaemonTestCase):
+    """A password change that the ruleset or the account dates deny does not go to the backend.
+
+    The backend changes the password when it gets the CHPW. Before, the daemon did these checks only after
+    the CHPW answer, so the client got FAIL, but the backend had changed the password.
+    """
+
+    CONFIG = Stub.module(childs=(1, 1)) + BACKEND.replace("login backend = mavis", "login backend = mavis chpass") + """
+	user carol {
+		password login = mavis
+	}
+	user dave {
+		password login = mavis
+		valid until = 2001-01-01
+	}
+	user erin {
+		password login = mavis
+	}
+	rewrite to-erin2 { rewrite /^erin$$/ erin2 }
+	ruleset {
+		rule { script { rewrite user = to-erin2 if (port == denied) deny permit } }
+	}
+	realm prefetch {
+		login backend = mavis chpass prefetch
+	}
+"""
+    LISTEN = {"prefetch": "realm = prefetch"}
+
+    def setUp(self):
+        super().setUp()
+        self.stub = Stub(self.daemon)
+        self.stub.set(users={u: {"password": "old", "new_password": "new"} for u in ("alice", "carol", "dave", "erin", "erin2")})
+        self.before = self.stub.count()
+
+    def requests(self, type=None):
+        """The journal of this test: the daemon and its backend serve all tests of the class."""
+        return [e for e in self.stub.requests()[self.before:] if type in (None, e["type"])]
+
+    def change(self, user, port, listener=None):
+        with self.daemon.connect(listener=listener) as c:
+            return c.ascii_login(user, "", data=["old", "new", "new"], port=port).status_name
+
+    def test_static_user(self):
+        self.assertEqual(self.change("carol", "denied"), "FAIL")
+        self.assertEqual(self.requests(type="CHPW"), [])
+        self.wait_log("authentication", "\tcarol\tdenied\t127.0.0.1\tpassword change denied by ACL")
+        self.assertEqual(self.change("carol", "tty0"), "PASS")
+        self.assertEqual([e["result"] for e in self.requests(type="CHPW")], ["ACK"])
+
+    def test_expired_static_user(self):
+        self.assertEqual(self.change("dave", "tty0"), "FAIL")
+        self.assertEqual(self.requests(type="CHPW"), [])
+        self.wait_log("authentication", "\tdave\ttty0\t127.0.0.1\tpassword change failed (expired)")
+
+    def test_change_password_request(self):
+        """The TACACS+ CHPASS action of RFC 8907 5.4.4.3."""
+        s = self.connect().session()
+        r = s.dialog(s.start(user="carol", action=2, port="denied"), {"GETDATA": ["old"], "GETPASS": ["new", "new"]})
+        self.assertEqual(r.status_name, "FAIL", r)
+        self.assertEqual(self.requests(type="CHPW"), [])
+
+    def test_rewrite_in_the_ruleset(self):
+        """The CHPW names the user of the request; the ruleset after the answer rewrites the name again."""
+        self.assertEqual(self.change("erin", "tty0"), "PASS")
+        self.assertEqual([(e["type"], e["user"]) for e in self.requests()], [("CHPW", "erin")])
+        self.wait_log("authentication", "\terin2\ttty0\t127.0.0.1\tpassword change succeeded")
+
+    def test_prefetched_backend_user(self):
+        self.assertEqual(self.change("alice", "denied", "prefetch"), "FAIL")
+        self.assertEqual([e["type"] for e in self.requests()], ["INFO"])
+        self.assertEqual(self.change("alice", "tty0", "prefetch"), "PASS")
+        self.assertEqual([e["type"] for e in self.requests()][-1:], ["CHPW"])
+
+
 AUGMENTED_ENABLE = Stub.module(childs=(1, 1)) + BACKEND + """
 	profile admins { enable 15 = login }
 	profile others { enable 15 = deny }
@@ -3407,10 +3482,12 @@ class CachedUserRealm(DaemonTestCase):
                     self.assertEqual(c.mschap("alice", "apw").status_name, "FAIL")
 
     def prefetched_reply_after_cache_change(self, method, event, info_profile="{ valid until = 2001-01-01 }",
-                                            reply_profile=None, status="FAIL", chpw_listener=None):
-        """The CHAP or MS-CHAP reply arrives after the cached INFO user of the session left the cache.
+                                            reply_profile=None, status="FAIL", chpw_listener=None, chpw_sent=True):
+        """The CHAP or MS-CHAP reply arrives after the expiry or the password change of the cached INFO user.
 
-        Without reply_profile the reply has no profile, so only the INFO user has the account dates.
+        Without reply_profile the reply has no profile, so only the INFO user has the account dates. With
+        chpw_sent=False, the account dates of the cached user stop the password change before the request,
+        so the user stays in the cache.
         """
         from concurrent.futures import ThreadPoolExecutor
 
@@ -3438,7 +3515,9 @@ class CachedUserRealm(DaemonTestCase):
                 self.assertEqual([e["type"] for e in stub.requests()], ["INFO", tactype])
             if event == "chpw":
                 with d.connect(listener=chpw_listener) as other:
-                    other.ascii_login("alice", "", data=["apw", "new", "new"])
+                    r = other.ascii_login("alice", "", data=["apw", "new", "new"])
+                if not chpw_sent:
+                    self.assertEqual(r.status_name, "FAIL", r)
             else:
                 time.sleep(cache + 1.5)
             stub.release(2)
@@ -3446,21 +3525,23 @@ class CachedUserRealm(DaemonTestCase):
             if chpw_listener:
                 # the change in another realm removed the INFO answer from the cache of this realm
                 self.assertEqual(getattr(c, method)("alice", "apw").status_name, status)
-        expected = [("INFO", "ACK"), (tactype, "ACK")] + ([("CHPW", "ACK")] if event == "chpw" else [])
+        expected = [("INFO", "ACK"), (tactype, "ACK")] + ([("CHPW", "ACK")] if event == "chpw" and chpw_sent else [])
         if chpw_listener:
             expected += [("INFO", "ACK"), (tactype, "ACK")]
         self.assertEqual([(e["type"], e["result"]) for e in stub.requests()], expected)
 
     @unittest.skipUnless("crypto" in features(), "MS-CHAP needs a build with WITH_CRYPTO")
     def test_mschap_keeps_info_expiry_after_a_password_change_in_the_session_realm(self):
-        self.prefetched_reply_after_cache_change("mschap", "chpw")
+        """The expired cached user gets no CHPW, and the reply fails."""
+        self.prefetched_reply_after_cache_change("mschap", "chpw", chpw_sent=False)
 
     @unittest.skipUnless("crypto" in features(), "MS-CHAP needs a build with WITH_CRYPTO")
     def test_mschap_keeps_info_expiry_after_the_cache_period_ends(self):
         self.prefetched_reply_after_cache_change("mschap", "expiry")
 
     def test_chap_keeps_info_expiry_after_a_password_change_in_the_session_realm(self):
-        self.prefetched_reply_after_cache_change("chap", "chpw")
+        """The expired cached user gets no CHPW, and the reply fails."""
+        self.prefetched_reply_after_cache_change("chap", "chpw", chpw_sent=False)
 
     def test_chap_keeps_info_expiry_after_the_cache_period_ends(self):
         self.prefetched_reply_after_cache_change("chap", "expiry")

@@ -1011,6 +1011,60 @@ static void do_chap(tac_session *session)
     authen_final(session, res, info, hint, resp, 0, NULL, 0);
 }
 
+// the checks of a user after the password check: the device script result, the ruleset and the account dates
+static enum token check_user_access(tac_session *session, enum token host_res, enum hint_enum *hint)
+{
+    enum token res = S_permit;
+    if (!session->authorized && (S_deny == host_res || S_permit != eval_ruleset(session, session->ctx->realm))) {
+	*hint = hint_denied_by_acl;
+	return S_deny;
+    }
+    return user_expiry_check(&res, session->user, hint);
+}
+
+// The values that scripts set (device script, ruleset, profile ACL): the checks after the CHPW answer start without
+// the values of the checks before the CHPW. The error flags (bad_backend_data, username_rewrite_error) stay for the session.
+struct script_state {
+    str_t username;
+    str_t username_orig;
+    str_t message;
+    str_t label;
+    str_t *rulename;
+    tac_profile *profile;
+    struct log_item *motd_banner;
+    char *mavis_custom_attr[S_custom_3 - S_custom_0 + 1];
+    struct context_change *context_changes;	/* the context changes before the copy */
+    BISTATE(username_rewritten);
+};
+
+static void script_state_save(tac_session *session, struct script_state *st)
+{
+    st->username = session->username;
+    st->username_orig = session->username_orig;
+    st->username_rewritten = session->username_rewritten;
+    st->message = session->message;
+    st->label = session->label;
+    st->rulename = session->rulename;
+    st->profile = session->profile;
+    st->motd_banner = session->motd_banner;
+    memcpy(st->mavis_custom_attr, session->mavis_custom_attr, sizeof(st->mavis_custom_attr));
+    st->context_changes = session->context_changes;
+}
+
+static void script_state_restore(tac_session *session, struct script_state *st)
+{
+    session->username = st->username;
+    session->username_orig = st->username_orig;
+    session->username_rewritten = st->username_rewritten;
+    session->message = st->message;
+    session->label = st->label;
+    session->rulename = st->rulename;
+    session->profile = st->profile;
+    session->motd_banner = st->motd_banner;
+    memcpy(session->mavis_custom_attr, st->mavis_custom_attr, sizeof(session->mavis_custom_attr));
+    session->context_changes = st->context_changes;
+}
+
 static enum token check_access(tac_session *session, struct pwdat *pwdat, char *passwd, enum hint_enum *hint, char **resp)
 {
     enum token res = S_deny;
@@ -1046,14 +1100,10 @@ static enum token check_access(tac_session *session, struct pwdat *pwdat, char *
     }
 
     if (session->user && (!pwdat || pwdat->type != S_error)) {
-	if (res == S_permit && !session->authorized && (S_deny == host_res || S_permit != eval_ruleset(session, session->ctx->realm))) {
-	    res = S_deny;
-	    *hint = hint_denied_by_acl;
-	}
+	if (res == S_permit)
+	    res = check_user_access(session, host_res, hint);
 
 	session->password_bad = BISTATE_NO;
-	if (res == S_permit)
-	    user_expiry_check(&res, session->user, hint);
 
 	if (resp && res != S_permit) {
 	    if (session->ctx->host->reject_banner)
@@ -1611,6 +1661,18 @@ static void do_chpass(tac_session *session)
     if (!session->flag_mavis_auth
 	&& (((session->ctx->realm->mavis_login_prefetch != TRISTATE_YES) && !session->user)
 	    || (session->user && pw_ix == PW_MAVIS) || mavis_cached || mavis_mustchange)) {
+	// the backend changes the password at once: a known user gets the checks first, and the checks after the answer start again
+	if (session->user) {
+	    struct script_state st;
+	    script_state_save(session, &st);
+	    if (S_permit != check_user_access(session, author_eval_host(session, session->ctx->host, session->ctx->realm->script_host_parent_first), &hint)) {
+		char *resp = session->ctx->host->reject_banner
+		    ? eval_log_format(session, session->ctx, NULL, session->ctx->host->reject_banner, io_now.tv_sec, NULL) : session->user_msg.txt;
+		authen_final(session, S_deny, info, hint, resp, 0, NULL, 0);
+		return;
+	    }
+	    script_state_restore(session, &st);
+	}
 	session->flag_mavis_auth = 1;
 	// only the answer to this request counts, see the S_deny after set_pwdat()
 	session->mavisauth_res = S_unknown;

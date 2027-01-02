@@ -677,11 +677,14 @@ struct tls_data {
 // crl backend = mavis: the check of a peer certificate; FAILED stays (only mavis_cert_check_answer() sets OK)
 enum cert_check { CERT_CHECK_NONE = 0, CERT_CHECK_SENT, CERT_CHECK_OK, CERT_CHECK_FAILED };
 
+struct context_change;
+
 struct tac_session {
     struct context *ctx;
     mem_t *mem;
     tac_user *user;
     struct held_user *held_users;	/* MAVIS users that session data can point into, the last one first */
+    struct context_change *context_changes;	/* the context changes of this authentication, the newest first */
     enum cert_check cert_check;	/* EAP-TLS: the CRL request of this login */
     tac_host *host;
     struct in6_addr nac_address;	/* host byte order */
@@ -1154,6 +1157,7 @@ enum token tac_script_eval_r(tac_session *, struct mavis_action *, enum token le
 void tac_script_parse(struct sym *sym, struct mavis_action **p, mem_t * mem, tac_realm * realm, tac_user * user);
 void tac_script_expire_exec_context(struct context *);
 void tac_script_set_exec_context(tac_session *, char *);
+void tac_script_commit_exec_context(tac_session *);
 char *tac_script_get_exec_context(tac_session *);
 enum token eval_tac_acl(tac_session *, struct tac_acl *, enum token level);
 tac_host *lookup_host(char *, tac_realm *);

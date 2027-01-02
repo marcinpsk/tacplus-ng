@@ -2175,6 +2175,33 @@ enable user acl = custom_enable_acl</screen>
                 login, the user is given the option to change his password.
                 This requires appropriate support in the MAVIS back-end
                 modules.</para>
+            <para>The back-end changes the password when it gets the
+                request. Thus, for a user that the daemon knows before the
+                change (a user of the configuration, a cached user or a user
+                of <literal>prefetch</literal>), the daemon first does the
+                checks of a login (the device script, the ruleset and the
+                account dates), with the same rules as at login. If a check
+                denies the user, the password change fails, and the back-end
+                does not get the request. If the checks permit the user, the
+                request does not have the values that the ruleset and the
+                profile set in these checks (for example
+                <literal>rewrite user</literal>, <literal>label</literal> or
+                <literal>custom_0</literal>). The values and the
+                <literal>context</literal> that the device script sets at each
+                packet of the session stay. After the answer, the daemon does the checks
+                again for the user of the answer. The values and the
+                <literal>context</literal> that the first checks set do not
+                apply to these checks.</para>
+            <para>The daemon also does these checks before the change when
+                the back-end asks for a new password at login. In this case,
+                the checks and the request start with the values and the
+                <literal>context</literal> of the login checks.</para>
+            <para>If the daemon does not know a back-end user when it sends
+                the password change (for example, the user is not in the cache
+                and <literal>prefetch</literal> is not set), it knows this user
+                only from the answer to the password change. Thus, it does the
+                checks for this user only after the change. To do the checks
+                before the change, add <literal>prefetch</literal>.</para>
           </listitem>
           <listitem>
             <para><literal>chap backend = mavis</literal> [
@@ -3810,6 +3837,15 @@ rule otp_users {
         <para>Setting the <literal>context</literal> variable makes sense
             in <literal>shell</literal> context only. See the example in the
             corresponding section.</para>
+        <para>In a TACACS+ authentication, a change of
+            <literal>context</literal> applies first only to this
+            authentication. The other requests of the connection do not see
+            these changes before the authentication ends with a pass. Then the
+            changes apply in the order in which they were made. A pass without
+            MFA also removes the <literal>context</literal> of its user name
+            and port, as the last change before the log lines of the pass.
+            Thus, an authentication that fails (for example a failed login)
+            does not change the <literal>context</literal>.</para>
         <para>Attribute-related directives are:</para>
         <itemizedlist>
           <listitem>

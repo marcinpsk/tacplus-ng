@@ -407,6 +407,8 @@ void send_authen_reply(tac_session *session, int status, char *msg, int msg_len,
 	status = TAC_PLUS_AUTHEN_STATUS_FAIL;
 	msg = NULL, msg_len = 0, data = NULL, data_len = 0;
     }
+    if (status == TAC_PLUS_AUTHEN_STATUS_PASS)
+	tac_script_commit_exec_context(session);
     if (data && !data_len)
 	data_len = (int) strlen((char *) data);
     if (msg && !msg_len)

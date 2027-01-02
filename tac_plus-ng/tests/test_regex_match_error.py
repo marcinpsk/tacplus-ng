@@ -1183,3 +1183,47 @@ class ChpwMfaAcl(DaemonTestCase):
         r = self.connect().ascii_login("alice", "", data=["old", "new", "new"])
         self.assertEqual(r.status_name, "PASS", r)
         self.assertEqual([e["result"] for e in stub.requests(type="CHPW")], ["ACK"])
+
+
+@needs_loopback_net
+class PasswordChange(DaemonTestCase):
+    """A match error in the ruleset fails a password change before the backend gets the CHPW."""
+
+    CONFIG = Stub.module(childs=(1, 1)) + """
+	user backend = mavis
+	login backend = mavis chpass
+	user carol {
+		password login = mavis
+	}
+	ruleset {
+		rule { script { if (port =~ /^tty(a+)+$$/) deny permit } }
+	}
+	realm prefetch {
+		login backend = mavis chpass prefetch
+	}
+"""
+    LISTEN = {"prefetch": "realm = prefetch"}
+
+    def setUp(self):
+        super().setUp()
+        self.stub = Stub(self.daemon)
+        self.stub.set(users={u: {"password": "old", "new_password": "new"} for u in ("alice", "carol")})
+        self.before = self.stub.count()
+
+    def requests(self, type=None):
+        """The journal of this test: the daemon and its backend serve all tests of the class."""
+        return [e for e in self.stub.requests()[self.before:] if type in (None, e["type"])]
+
+    def change(self, user, port, listener=None):
+        with self.daemon.connect(listener=listener) as c:
+            return c.ascii_login(user, "", data=["old", "new", "new"], port=port).status_name
+
+    def test_static_user(self):
+        self.assertEqual(self.change("carol", "tty" + BACKTRACK), "FAIL")
+        self.assertEqual(self.requests(type="CHPW"), [])
+        self.assertEqual(self.change("carol", "tty0"), "PASS")
+        self.assertEqual([e["result"] for e in self.requests(type="CHPW")], ["ACK"])
+
+    def test_prefetched_backend_user(self):
+        self.assertEqual(self.change("alice", "tty" + BACKTRACK, "prefetch"), "FAIL")
+        self.assertEqual([e["type"] for e in self.requests()], ["INFO"])
