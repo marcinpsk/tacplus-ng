@@ -161,7 +161,8 @@ char *summarise_outgoing_packet_type(tac_pak_hdr * hdr)
 
 static void dump_header(tac_session * session, tac_pak_hdr * hdr, int bogus)
 {
-    report(session, LOG_DEBUG, DEBUG_PACKET_FLAG, "key used: %s", session->ctx->key ? session->ctx->key->key : "<NULL>");
+    report(session, LOG_DEBUG, DEBUG_PACKET_FLAG, "key used: %s",
+	   session->ctx->key ? ((session->debug & DEBUG_USERINPUT_FLAG) ? session->ctx->key->key : "<hidden>") : "<NULL>");
 
     report(session, LOG_DEBUG, DEBUG_PACKET_FLAG,
 	   "version: %d, type: %d, seq no: %d, flags: %s%sencrypted%s%s",
