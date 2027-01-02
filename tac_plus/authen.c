@@ -954,7 +954,7 @@ static void do_enable_login(tac_session *session)
     if (query_mavis_auth_login(session, do_enable_login, pw_ix))
 	return;
 
-    res = check_access(session, pwdat, session->password, &hint, &resp, NULL);
+    res = check_access(session, pwdat, session->password, &hint, &resp, &follow);
 
     mem_free(session->mem, &session->challenge);
 
