@@ -626,6 +626,9 @@ struct authen_data {
     char *msg;
     size_t msg_len;
     int iterations;
+    tac_session *attempt_start;	/* the values that each attempt of an ASCII login starts from, see attempt_values_copy() */
+    av_ctx *attempt_start_avc;	/* the attributes of the session-specific user of attempt_start */
+    BISTATE(attempt_start_has_avc);
 };
 
 struct mavis_data {

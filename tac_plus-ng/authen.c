@@ -1956,6 +1956,81 @@ static void do_enable(tac_session *session)
     authen_final(session, res, info, hint, resp, 0, NULL, 0);
 }
 
+// The values of a user name and of one attempt: each one that session_new_username() starts again, and the context changes.
+// Not here: the passwords (a failed check erases them), the check for a repeated bad password and bad_backend_data (they
+// stay for the session), flag_mavis_auth (do_ascii_login() clears it).
+static void attempt_values_copy(tac_session *to, tac_session *from)
+{
+    to->username = from->username;
+    to->username_orig = from->username_orig;
+    to->username_rewritten = from->username_rewritten;
+    to->rewritten_before_lookup = from->rewritten_before_lookup;
+    to->backend_set = from->backend_set;
+    to->backend = from->backend;
+    to->user = from->user;
+    to->user_is_session_specific = from->user_is_session_specific;
+    to->profile = from->profile;
+    to->enable = from->enable;
+    to->authorized = from->authorized;
+    to->flag_mavis_info = from->flag_mavis_info;
+    to->flag_mavis_mfa = from->flag_mavis_mfa;
+    to->want_mfa = from->want_mfa;
+    to->mavisauth_res = from->mavisauth_res;
+    to->mavis_noanswer = from->mavis_noanswer;
+    to->mavis_latency = from->mavis_latency;
+    memcpy(to->mavis_custom_attr, from->mavis_custom_attr, sizeof(to->mavis_custom_attr));
+    to->password_expiry = from->password_expiry;
+    to->passwd_oneshot = from->passwd_oneshot;
+    to->passwd_mustchange = from->passwd_mustchange;
+    to->challenge = from->challenge;
+    to->challenge_not_required = from->challenge_not_required;
+    to->flag_chalresp = from->flag_chalresp;
+    to->rulename = from->rulename;
+    to->result = from->result;
+    to->msgid = from->msgid;
+    to->action = from->action;
+    to->hint = from->hint;
+    to->message = from->message;
+    to->user_msg = from->user_msg;
+    to->label = from->label;
+    to->motd = from->motd;
+    to->motd_banner = from->motd_banner;
+    to->password_prompt = from->password_prompt;
+    to->flag_rule_prompt = from->flag_rule_prompt;
+    to->debug = from->debug;
+    to->context_changes = from->context_changes;
+}
+
+static void attempt_avc_free(void *avc)
+{
+    av_free(avc);
+}
+
+// an AUTH answer replaces the attributes of a session-specific user, so the copy keeps them too
+static void attempt_start_save(tac_session *session)
+{
+    struct authen_data *data = session->authen_data;
+    if (!data->attempt_start)
+	data->attempt_start = mem_alloc(session->mem, sizeof(tac_session));
+    attempt_values_copy(data->attempt_start, session);
+    data->attempt_start_has_avc = session->user && session->user_is_session_specific && session->user->avc;
+    if (data->attempt_start_has_avc) {
+	if (!data->attempt_start_avc) {
+	    data->attempt_start_avc = av_new(NULL, NULL);
+	    mem_add_free(session->mem, attempt_avc_free, data->attempt_start_avc);
+	}
+	av_copy(data->attempt_start_avc, session->user->avc);
+    }
+}
+
+static void attempt_start_restore(tac_session *session)
+{
+    struct authen_data *data = session->authen_data;
+    attempt_values_copy(session, data->attempt_start);
+    if (data->attempt_start_has_avc)
+	av_copy(session->user->avc, data->attempt_start_avc);
+}
+
 static void do_ascii_login(tac_session *session)
 {
     char *info = "shell login";
@@ -1974,6 +2049,10 @@ static void do_ascii_login(tac_session *session)
 	str_set(&session->msg, NULL, 0);
 	return;
     }
+
+    // a mandatory password change starts from the values before the checks of this call
+    struct script_state st;
+    script_state_save(session, &st);
 
     // malformed data in the INFO or AUTH answer: no password can pass, the client gets MAVIS_PARSE_ERROR at once
     if (session->bad_backend_data) {
@@ -1995,12 +2074,17 @@ static void do_ascii_login(tac_session *session)
     if (refuse_tac_session(session, info, pw_ix))
 	return;
 
+    // no attempt runs: each attempt starts from the values of this point
+    if (!session->password)
+	attempt_start_save(session);
+
     if (!pwdat || (pwdat->type != S_permit) || session->challenge || session->passwd_oneshot) {
 	if (session->authen_data->msg) {
 	    session->password = session->authen_data->msg;
 	    session->authen_data->msg = NULL;
 	    if (password_requirements_failed(session, info))
 		return;
+	    script_state_save(session, &st);	// with the values of the password ACL
 	}
 
 	if (!session->password) {
@@ -2048,6 +2132,7 @@ static void do_ascii_login(tac_session *session)
     switch (res) {
     case S_permit:
 	if (session->passwd_mustchange) {
+	    script_state_restore(session, &st);
 	    if (!session->user_msg.txt)
 		session->user_msg.txt = eval_log_format(session, session->ctx, NULL, li_change_password, io_now.tv_sec, &session->user_msg.len);
 	    session->flag_mavis_auth = 0;
@@ -2071,6 +2156,7 @@ static void do_ascii_login(tac_session *session)
 	m = eval_log_format(session, session->ctx, NULL, session->challenge ? li_response_incorrect_retry : li_password_incorrect_retry,
 			    io_now.tv_sec, NULL);
 	session->flag_mavis_auth = 0;
+	attempt_start_restore(session);	// the next attempt starts without the values of this one
 	send_authen_reply(session, TAC_PLUS_AUTHEN_STATUS_GETPASS, m, 0, NULL, 0, TAC_PLUS_REPLY_FLAG_NOECHO);
     } else {
 	m = eval_log_format(session, session->ctx, NULL, session->challenge ? li_response_incorrect : li_password_incorrect, io_now.tv_sec, NULL);

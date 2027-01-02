@@ -1993,6 +1993,31 @@ Username:</emphasis></screen>
               dialog with a new TACACS+ session or to close the
               (Telnet/SSH/...) session to the user if TACACS+ authentication
               fails.</para>
+            <para>Each new <literal>Password:</literal> prompt starts a new
+              attempt. An attempt starts with the values that the session had
+              before the first password. It does not get the values that an
+              earlier attempt set: the user name that a script rewrote, the
+              profile, the label, the MOTD banner,
+              <literal>custom_0</literal> to <literal>custom_3</literal>, the
+              context, and the answer of the back-end for the password (the
+              user data, the message, and the information that the password
+              must change). The device script, the password ACL,
+              <literal>mavis user filter</literal>, the ruleset and the profile
+              script run again for each attempt.</para>
+            <para>The cache of the realm
+              (<literal>mavis cache timeout</literal>) is not a value of the
+              session. If the cache has the user and the password of an
+              earlier answer, the next attempt uses them, as a new session
+              does.</para>
+            <para>The daemon does some steps only one time for the user name,
+              before the first password: <literal>mavis backend acl</literal>,
+              the user lookup of <literal>prefetch</literal>, the challenge
+              request, and the ruleset pass for
+              <literal>message PASSWORD</literal>. The results of these steps,
+              and the values that their scripts set, stay for all attempts. If
+              the cache does not have the user of <literal>prefetch</literal>
+              any more at a new attempt, the daemon does the user lookup
+              again.</para>
             <para>This directive can be used at device level, too.</para>
             <para>After a failed TACACS+ authentication, the daemon sends
               the next reply of the session later. The delay is 1 second
@@ -2195,7 +2220,22 @@ enable user acl = custom_enable_acl</screen>
             <para>The daemon also does these checks before the change when
                 the back-end asks for a new password at login. In this case,
                 the checks and the request start with the values and the
-                <literal>context</literal> of the login checks.</para>
+                <literal>context</literal> that the password check of the
+                login used: the user name and the other values that the
+                device script, the password ACL and
+                <literal>mavis user filter</literal> set before the password
+                check. The values that the checks after the password check set
+                do not apply. For example, a <literal>rewrite user</literal>
+                in the ruleset of the login does not change the user name of
+                the password change request.</para>
+            <para>The password ACL for the new password, the device script
+                and <literal>mavis user filter</literal> run again for the
+                password change request. A <literal>rewrite user</literal>
+                does not change a user name that a script already rewrote. If
+                no script rewrote the user name before the password check of
+                the login, one of these scripts can rewrite it. Then the
+                password change request has the rewritten name, and not the
+                name of the login request.</para>
             <para>If the daemon does not know a back-end user when it sends
                 the password change (for example, the user is not in the cache
                 and <literal>prefetch</literal> is not set), it knows this user
