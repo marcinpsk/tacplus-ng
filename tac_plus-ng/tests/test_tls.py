@@ -2025,6 +2025,26 @@ class RadiusOverDtls(DtlsCookie, TlsTestCase):
         replies = radius_replies(c, 3)
         self.assertEqual([(r.identifier, r.code_name) for r in replies], [(i, "Access-Accept") for i in (1, 2, 3)])
 
+    def queue_datagrams(self, c, writes):
+        """Stop the workers, send each write (one s_client write is one datagram), wait until it is on the socket of
+        the daemon, then let the workers go on: they find all datagrams in one turn."""
+        client = ("127.0.0.1", c.sock.source_port)
+
+        def queued():
+            return sum(q for remote, q in udp_sockets(self.daemon.address, self.daemon.ports["dtls"]) if remote == client)
+
+        workers = self.daemon.workers()
+        try:
+            for w in workers:
+                sigstop(w)
+            for data in writes:
+                before = queued()
+                c.send_raw(data)
+                self.assertTrue(wait_for(lambda: queued() > before, 5.0), "the datagram is not on the socket")
+        finally:
+            for w in workers:
+                resume(w)
+
     @unittest.skipUnless(LINUX, "the workers stopped with SIGSTOP")
     @needs_udp_diag
     def test_requests_in_two_datagrams_of_one_turn_both_get_a_reply(self):
@@ -2032,26 +2052,42 @@ class RadiusOverDtls(DtlsCookie, TlsTestCase):
         datagram into the memory BIO of OpenSSL, and no event of the socket comes for it."""
         c = self.dtls(timeout=5.0)
         self.assertEqual(c.access_request("alice", "alicepw").code_name, "Access-Accept")    # after the handshake
-        client = ("127.0.0.1", c.sock.source_port)
-
-        def queued():
-            return sum(q for remote, q in udp_sockets(self.daemon.address, self.daemon.ports["dtls"]) if remote == client)
-
         requests = alice_access_requests(c.secret, 2)
         half = len(requests) // 2
-        workers = self.daemon.workers()
-        try:
-            for w in workers:
-                sigstop(w)
-            for data in (requests[:half], requests[half:]):     # one s_client write is one datagram
-                before = queued()
-                c.send_raw(data)
-                self.assertTrue(wait_for(lambda: queued() > before, 5.0), "the datagram is not on the socket")
-        finally:
-            for w in workers:
-                resume(w)
+        self.queue_datagrams(c, (requests[:half], requests[half:]))
         replies = radius_replies(c, 2)
         self.assertEqual([(r.identifier, r.code_name) for r in replies], [(1, "Access-Accept"), (2, "Access-Accept")])
+
+    @unittest.skipUnless(LINUX, "the workers stopped with SIGSTOP")
+    @needs_udp_diag
+    def test_request_in_two_datagrams_of_one_turn_gets_a_reply(self):
+        """One request in two records, cut in its attributes. The read of the first part puts the second datagram
+        into the memory BIO, and the read returns with a part of the request."""
+        c = self.dtls(timeout=5.0)
+        self.assertEqual(c.access_request("alice", "alicepw").code_name, "Access-Accept")    # after the handshake
+        request = alice_access_requests(c.secret, 1)
+        self.queue_datagrams(c, (request[:40], request[40:]))
+        self.assertEqual([r.code_name for r in radius_replies(c, 1)], ["Access-Accept"])
+
+    @unittest.skipUnless(LINUX, "the workers stopped with SIGSTOP")
+    @needs_udp_diag
+    def test_large_datagrams_behind_a_record_of_many_requests(self):
+        """A record of 14 requests, then 26 datagrams of about 1 kB, all on the socket when the worker reads. The
+        memory BIO gets the next datagram only when OpenSSL read the one before: with two datagrams for each read of
+        a small request, the BIO held more than a read buffer of OpenSSL, and OpenSSL cut a datagram."""
+        c = self.dtls(timeout=5.0)
+        self.assertEqual(c.access_request("alice", "alicepw").code_name, "Access-Accept")    # after the handshake
+
+        def request(identifier, nas_identifiers):
+            req = radius.Packet(radius.ACCESS_REQUEST, identifier=identifier)
+            req.attributes = [(radius.USER_NAME, b"alice"),
+                              (radius.USER_PASSWORD, radius.encrypt_password("alicepw", c.secret, req.authenticator))]
+            req.attributes += [(32, b"n" * 250)] * nas_identifiers     # NAS-Identifier
+            return req.encode(c.secret)
+
+        writes = [b"".join(request(i, 0) for i in range(1, 15))] + [request(i, 4) for i in range(15, 41)]
+        self.queue_datagrams(c, writes)
+        self.assertEqual(sorted(r.identifier for r in radius_replies(c, 40)), list(range(1, 41)))
 
     @unittest.skipUnless(LINUX, "the user count of spawnd from its process title")
     @needs_dtls_cookie
@@ -2677,7 +2713,8 @@ class RadiusOverDtlsAnyVersion(RadiusOverDtls):
         c = self.radius("radius/dtls", listener="dtls", sock=sock, timeout=5.0)
         self.assertEqual(c.access_request("alice", "alicepw").code_name, "Access-Accept")    # after the handshake
         sock.sendall(b"K\n")       # KeyUpdate with update_requested
-        time.sleep(0.5)
+        # s_client takes a command only as a read of its own: it drops a request in the same read
+        self.assertTrue(wait_for(lambda: "KEYUPDATE" in sock.stderr(), 5.0), "s_client sent no KeyUpdate")
         self.assertEqual(c.access_request("alice", "alicepw").code_name, "Access-Accept")
 
     def hello13(self, version="-dtls1_3", groups="X25519"):

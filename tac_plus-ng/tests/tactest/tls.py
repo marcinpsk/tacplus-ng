@@ -332,12 +332,15 @@ class SClientSocket:
     """A connection through "openssl s_client", for a client that takes a socket-like object.
 
     -quiet: no session information on stdout, only what the server sends;
-    -nocommands: no command letters in what we send. If the handshake fails,
-    s_client exits and the reader sees EOF. MSG_PEEK is emulated with a
-    buffer.
+    -nocommands (without commands): no command letters in what we send. If
+    the handshake fails, s_client exits and the reader sees EOF. MSG_PEEK is
+    emulated with a buffer.
 
     commands: s_client reads command letters in what we send (for example
-    "K" for a key update); -quiet implies -ign_eof, which turns them off. DTLS: s_client binds source_port, by default the next one of the test
+    "K" for a key update); -quiet implies -ign_eof, which turns them off, so
+    -no_ign_eof follows it.
+
+    DTLS: s_client binds source_port, by default the next one of the test
     ports. close() ends s_client without a close_notify, and the daemon
     ignores a new handshake from the address and port of a session it still
     has (RFC 7360 5.1.1): a port of the ephemeral range can come again.

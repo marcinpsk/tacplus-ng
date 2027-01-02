@@ -1233,13 +1233,17 @@ static void tls_read_pending(SSL *ssl, int cur __attribute__((unused)))
 	((void (*)(struct context *, int)) io_get_cb_i(ctx->io, ctx->sock)) (ctx, ctx->sock);
 }
 
-// After a packet: read the next one in the next loop turn. Its own key keeps the timers of ctx; context_end() drops it.
-static void tls_read_next(struct context *ctx)
+#endif
+
+// After a read: the rest can be in OpenSSL already. Read it in the next loop turn.
+// Its own key keeps the timers of ctx; context_end() drops it.
+static void tls_read_next(struct context *ctx __attribute__((unused)))
 {
+#ifdef WITH_SSL
     if (tls_pending(ctx) && !io_sched_peek(ctx->io, ctx->tls))
 	io_sched_add(ctx->io, ctx->tls, (void *) tls_read_pending, 0, 0);
-}
 #endif
+}
 
 // Stop reading and drop the input packet. tac_write() closes the connection after the queued reply.
 static void close_after_reply(struct context *ctx, int cur __attribute__((unused)), int detached)
@@ -1277,8 +1281,10 @@ void tac_read(struct context *ctx, int cur)
 	if (!ctx->hdroff)
 	    ctx->pak_start = io_now.tv_sec;
 	ctx->hdroff += len;
-	if (ctx->hdroff != TAC_PLUS_HDR_SIZE)
+	if (ctx->hdroff != TAC_PLUS_HDR_SIZE) {
+	    tls_read_next(ctx);
 	    return;
+	}
     }
 // B is the protocol as "aaa.protocol.allowed" spells it. tactrace.pl tests
 // the rules of a realm over a socket pair, not its transport: no check then.
@@ -1419,12 +1425,9 @@ void tac_read(struct context *ctx, int cur)
 	return;
 
     ctx->in->offset += len;
+    tls_read_next(ctx);
     if (ctx->in->offset != ctx->in->length)
 	return;
-
-#ifdef WITH_SSL
-    tls_read_next(ctx);
-#endif
 
     tac_session *session = RB_lookup_session(ctx->sessions, ctx->hdr.tac.session_id);
 
@@ -1964,8 +1967,10 @@ void rad_read(struct context *ctx, int cur)
 	    if (!ctx->hdroff)
 		ctx->pak_start = io_now.tv_sec;
 	    ctx->hdroff += len;
-	    if (ctx->hdroff != RADIUS_HDR_SIZE)
+	    if (ctx->hdroff != RADIUS_HDR_SIZE) {
+		tls_read_next(ctx);
 		return;
+	    }
 	}
 
 	if (!rad_request_code(ctx->hdr.rad.code)) {
@@ -1999,6 +2004,7 @@ void rad_read(struct context *ctx, int cur)
 	    return;
 
 	ctx->in->offset += len;
+	tls_read_next(ctx);
 	if (ctx->in->offset != ctx->in->length)
 	    return;
     }
@@ -2010,8 +2016,6 @@ void rad_read(struct context *ctx, int cur)
 	io_sched_add(ctx->io, ctx, (void *) rad_read, 0, 0);
 
 #ifdef WITH_SSL
-    tls_read_next(ctx);
-
     if (ctx->udp_drain && (ctx->eap_hold_until < io_now.tv_sec || !(pak->code == RADIUS_CODE_ACCESS_REQUEST && eap_has_message(pak)))) {	// retiring: the client sends it again to a new worker
 	free_in(ctx);
 	ctx->hdroff = 0;
