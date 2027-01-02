@@ -1151,7 +1151,7 @@ class SpawndNegativeValues(unittest.TestCase):
 
 # runs a program, prints the peak RSS of its children in KB
 PEAK_RSS = "import resource, subprocess, sys; subprocess.run(sys.argv[1:], stdout=subprocess.DEVNULL, " \
-           "stderr=subprocess.DEVNULL); print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)"
+           "stderr=subprocess.DEVNULL, check=True); print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)"
 
 
 class ConditionMemory(unittest.TestCase):
@@ -1184,7 +1184,10 @@ class ConditionMemory(unittest.TestCase):
         # KB per condition, fixed / lost: glibc 0 / 47, musl 0 / 8 (it touches less of a fresh
         # calloc()), ASan 8 / 82 (redzones and shadow)
         limit = 40 if "address" in sanitizers("tac_plus-ng") else 4
-        per_condition = (self.peak_kb(self.CONDITIONS) - self.peak_kb(0)) / self.CONDITIONS
+        # from N to 2N conditions: the cost of the first condition (FreeBSD: about 1 MB) does not count; the lowest of 3
+        # runs: some FreeBSD runs had a peak 13 MB higher
+        peak = {n: min(self.peak_kb(n) for _ in range(3)) for n in (self.CONDITIONS, 2 * self.CONDITIONS)}
+        per_condition = (peak[2 * self.CONDITIONS] - peak[self.CONDITIONS]) / self.CONDITIONS
         self.assertLess(per_condition, limit, "%.1f KB of peak memory per condition" % per_condition)
 
 
