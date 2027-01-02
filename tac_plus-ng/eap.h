@@ -118,6 +118,7 @@ struct eap_session {
     char *host_name;		/* stable name of the RADIUS client host */
     size_t host_name_len;
     struct in6_addr peer_addr;	/* client address, host byte order */
+    struct in6_addr device_addr;	/* session_device_addr(): differs with radius.proxy, host byte order */
     enum token transport;	/* S_radius_udp, S_radius_tcp, S_radius_tls, S_radius_dtls */
     time_t expires;
     time_t last_activity;
