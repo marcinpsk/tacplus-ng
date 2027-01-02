@@ -4,6 +4,7 @@ run-tests builds it next to tac_plus-ng. The daemon runs under spawnd
 with config.TAC_PLUS around the policy, in tac_plus syntax.
 """
 
+import fcntl
 import grp
 import os
 import re
@@ -3746,6 +3747,61 @@ class CommandWithLineFeedBackendError(TacPlusTestCase):
         self.assertEqual(stub.count(), before, "the request went to the back-end")
         self.assertEqual(c.author("bob", ["service=shell", "cmd=show", "cmd-arg=version"]).status_name, "ERROR")
         self.assertEqual(stub.count(), before + 1)
+
+
+class PipeReaderGoneAtOnce(TacPlusTestCase):
+    """The command of a pipe destination ends without a read while records wait in the buffer of the worker.
+
+    The worker finds the end at once or at the next cleanup interval. It cannot start the command again within 5 s of
+    its last start, so it reports "respawning too fast". The tac_plus-ng counterpart is in test_logging.py.
+    """
+
+    BODY = """
+	accounting log = "|echo $$$$ > '$tmp/reader.pid'; while [ ! -e '$tmp/go' ]; do sleep 0.05; done; exec 0<&-; touch '$tmp/closed'"
+	user = alice {
+		pap = clear alicepw
+	}
+"""
+    CMD = "x" * 240
+    RECORDS = 400           # about 100 KB: more than the pipe holds
+    PIPE_LIMIT = 65536      # Linux: the test sets the pipe to 8192 bytes, the kernel gives at least one memory page
+
+    def small_pipe(self, d):
+        """On Linux, set the pipe of the command to 8192 bytes, so that the records of the test do not fit."""
+        path = os.path.join(d.tmp, "reader.pid")
+        deadline = time.monotonic() + 5
+        while not (os.path.exists(path) and os.path.getsize(path)) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        with open(path) as f:
+            reader = int(f.read())
+        fd = os.open("/proc/%d/fd/0" % reader, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            fcntl.fcntl(fd, getattr(fcntl, "F_SETPIPE_SZ", 1031), 8192)
+            capacity = fcntl.fcntl(fd, getattr(fcntl, "F_GETPIPE_SZ", 1032))
+        finally:
+            os.close(fd)
+        self.assertLessEqual(capacity, self.PIPE_LIMIT)
+
+    def test_end_of_the_command_is_found(self):
+        d = self.start_daemon(self.BODY, debug=1 << 20)     # report() writes to stderr_path; DNS: no output
+        c = self.connect(daemon=d)
+        acct = ["service=shell", "cmd=" + self.CMD]
+        self.assertTrue(c.acct("alice", acct).ok)       # the first record starts the command
+        if LINUX:
+            self.small_pipe(d)
+        for _ in range(self.RECORDS - 1):
+            self.assertTrue(c.acct("alice", acct).ok)
+        open(os.path.join(d.tmp, "go"), "w").close()      # the command ends without a read
+        closed = os.path.join(d.tmp, "closed")
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            with open(d.stderr_path) as f:
+                if "respawning too fast" in f.read() and os.path.exists(closed):
+                    break
+            time.sleep(0.05)
+        self.assertTrue(os.path.exists(closed), "the command did not end")
+        with open(d.stderr_path) as f:
+            self.assertIn("respawning too fast", f.read())
 
 
 if __name__ == "__main__":
