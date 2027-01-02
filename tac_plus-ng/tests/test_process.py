@@ -2882,6 +2882,57 @@ class ListenerAtTheStart(DaemonTestCase):
         wait_for(self, lambda: any(path.encode() in m for m in log.messages), lambda: "no line for %s in %r" % (path, log.messages))
         self.assertEqual([m for m in log.messages if b"SO_REUSEPORT" in m], [])
 
+    def long_path_listener(self, options=""):
+        """A path of more than 45 bytes (INET6_ADDRSTRLEN) in a directory that does not exist yet, and its listener."""
+        path, _ = self.path_listener()
+        path = os.path.join(os.path.dirname(path), "d" * 40, "sock")
+        self.assertLess(len(path), 108)  # sun_path
+        return path, '\tlisten { path = "%s" haproxy = yes %s }\n' % (path, options)
+
+    def wait_syslog(self, log, line, count=1):
+        wait_for(self, lambda: sum(line.encode() in m for m in log.messages) >= count,
+                 lambda: "%d x %r not in %r" % (count, line, log.messages))
+
+    @needs_syslog
+    @unittest.skipUnless(LINUX, "Daemon.workers() reads /proc")
+    def test_path_listener_logs_its_path(self):
+        """The bind lines of a path longer than INET6_ADDRSTRLEN give the path, not "[(null)]:0"."""
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        path, listener = self.long_path_listener("bind retry delay = 1")
+        self.spawn("port = 0", extra=listener)
+        self.wait_syslog(log, "bind to %s failed. Will retry every 1 seconds." % path)
+        os.mkdir(os.path.dirname(path))
+        self.wait_syslog(log, "bind to [%s]:0 succeeded" % path)
+        self.answers(path)
+        self.assertEqual([m for m in log.messages if b"(null)" in m], [])
+
+    @needs_syslog
+    @unittest.skipUnless(LINUX, "tcp_fds() reads /proc")
+    def test_a_bind_failure_after_a_bind_is_logged_again(self):
+        """A bind that fails after the listener was bound gets a line again ("overload = reset" binds it again).
+
+        Before, the "log once" flag of the first failure stayed set after the bind, and spawnd logged no later failure.
+        """
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        path, listener = self.long_path_listener("bind retry delay = 1")
+        failed, bound = "bind to %s failed. Will retry every 1 seconds." % path, "bind to [%s]:0 succeeded" % path
+        d, _ = self.spawn("port = 0", extra="\toverload = reset\n\tspawn { users max = 1 }\n" + listener)
+        self.wait_syslog(log, failed)
+        os.mkdir(os.path.dirname(path))
+        self.wait_syslog(log, bound)
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+            wait_for(self, lambda: (d.port, TCP_LISTEN) not in tcp_fds(d.pid), "spawnd did not close its listeners")
+            shutil.rmtree(os.path.dirname(path))
+        self.wait_syslog(log, failed, 2)
+        os.mkdir(os.path.dirname(path))
+        self.wait_syslog(log, bound, 2)
+        self.answers(path)
+
 
 SCM_DONE, SCM_KEEPALIVE, SCM_DYING, SCM_MAX = 0, 1, 3, 5  # enum scm_token in mavis/scm.h
 

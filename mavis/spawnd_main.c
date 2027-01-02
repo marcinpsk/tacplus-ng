@@ -878,6 +878,7 @@ void spawnd_bind_listener(struct spawnd_context *ctx, int cur)
 
     int inherited = ctx->inherited;
     ctx->inherited = 0;
+    ctx->logged_retry = 0;	// a later failed bind gets its lines again
 
     // at the limit of users (a retry or a listener error), as spawnd_accepted() does
     if (ctx->socktype != SOCK_DGRAM && listen(ctx->fn, spawnd_data.listeners_inactive ? ctx->overload_backlog : ctx->listen_backlog)) {
