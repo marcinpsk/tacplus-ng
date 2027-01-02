@@ -37,6 +37,7 @@ import unittest
 from unittest import mock
 
 from tactest import DaemonError, DaemonTestCase, config, crypto, features, needs_loopback_net, tacacs
+from tactest.crypt_preload import EMPTY_CRYPT, crypt_preload_env
 from tactest.daemon import READY_TIMEOUT, parse_only
 from tactest.detect import sanitizer_reports
 from tactest.failing_alloc import FailingAlloc
@@ -414,6 +415,33 @@ class RulesetPasswordCondition(DaemonTestCase):
                 if user == "sha512" and not crypto.crypt_supports("$6$"):
                     self.skipTest("the crypt() of the C library has no SHA-512")
                 self.assertEqual(self.connect().ascii_login(user, "goodpw").status_name, "PASS")
+
+
+class CryptFieldWithoutHash(DaemonTestCase):
+    """A "crypt" password that is empty, short or locked matches no password, also where crypt("", "") gives ""."""
+
+    def test_login(self):
+        good = crypto.crypt("goodpw", "$6$tactest$", "$2b$08$" + "." * 22).replace("$", "$$")
+        body = f"""
+	user good {{ password login = crypt {good} }}
+	user empty {{ password login = crypt "" }}
+	user locked {{ password login = crypt "*" }}
+	user bang {{ password login = crypt "!abcdefghijklm" }}
+	user short {{ password login = crypt abcdefghijkl }}
+	ruleset {{ rule {{ script {{ permit }} }} }}
+"""
+        logins = (("good", "goodpw", "PASS"), ("good", "wrong", "FAIL"), ("empty", "x", "FAIL"), ("locked", "x", "FAIL"),
+                  ("bang", "x", "FAIL"), ("short", "x", "FAIL"))
+        for crypt_name, env in (("libc", {}), ("empty", crypt_preload_env(self, "empty_crypt", EMPTY_CRYPT))):
+            with mock.patch.dict(os.environ, env):
+                d = self.start_daemon(body, name=crypt_name)
+            for user, password, status in logins:
+                with self.subTest(crypt=crypt_name, user=user):
+                    if env and os.path.exists(env["CRYPT_MARK"]):
+                        os.unlink(env["CRYPT_MARK"])
+                    self.assertEqual(self.connect(d).ascii_login(user, password).status_name, status)
+                    if env:     # only the field of good gets to crypt()
+                        self.assertEqual(os.path.exists(env["CRYPT_MARK"]), user == "good", "crypt() got the field")
 
 
 class IdenticalRetryThenCorrectPassword(DaemonTestCase):

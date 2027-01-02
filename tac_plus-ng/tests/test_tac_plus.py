@@ -20,6 +20,7 @@ from unittest import mock
 
 from tactest import (GROUP_DB, LINUX, Connection, DaemonTestCase, Stub, Syslog, config, crypto, features, needs_loopback_net,
                      needs_syslog, prefix, run_with_group_db, sample, syslog_outside)
+from tactest.crypt_preload import EMPTY_CRYPT, crypt_preload_env
 from tactest.daemon import cpu_seconds, parse_only, proc_stat, sanitizers
 from tactest.failing_alloc import FailingAlloc
 from tactest.tacacs import (ACCT_FLAG_STOP, AUTHEN_SVC_ENABLE, AUTHEN_SVC_PPP, AUTHEN_TYPE_ASCII, AUTHEN_TYPE_MSCHAP, AUTHEN_TYPE_MSCHAPV2,
@@ -125,6 +126,27 @@ class Smoke(TacPlusTestCase):
     def test_acct(self):
         self.assertTrue(self.connect().acct("alice", ["task_id=1", "service=shell"]).ok)
 
+
+
+class CryptFieldWithoutHash(TacPlusTestCase):
+    """A "crypt" password that is empty, short or locked matches no password, also where crypt("", "") gives ""."""
+
+    def test_pap(self):
+        good = crypto.crypt("goodpw", "$6$tactest$", "$2b$08$" + "." * 22).replace("$", "$$")
+        body = "".join(f'\tuser = {user} {{\n\t\tpap = crypt "{field}"\n\t}}\n' for user, field in (
+            ("good", good), ("empty", ""), ("locked", "*"), ("bang", "!abcdefghijklm"), ("short", "abcdefghijkl")))
+        logins = (("good", "goodpw", True), ("good", "wrong", False), ("empty", "x", False), ("locked", "x", False),
+                  ("bang", "x", False), ("short", "x", False))
+        for crypt_name, env in (("libc", {}), ("empty", crypt_preload_env(self, "empty_crypt", EMPTY_CRYPT))):
+            with mock.patch.dict(os.environ, env):
+                d = self.start_daemon(body, name=crypt_name)
+            for user, password, ok in logins:
+                with self.subTest(crypt=crypt_name, user=user):
+                    if env and os.path.exists(env["CRYPT_MARK"]):
+                        os.unlink(env["CRYPT_MARK"])
+                    self.assertEqual(self.connect(d).pap(user, password).ok, ok)
+                    if env:     # only the field of good gets to crypt()
+                        self.assertEqual(os.path.exists(env["CRYPT_MARK"]), user == "good", "crypt() got the field")
 
 class ServiceCmd(TacPlusTestCase):
     """service=cmd is no command authorization: it fails as a request without a known service."""

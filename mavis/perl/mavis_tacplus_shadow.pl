@@ -157,8 +157,8 @@ sub get_password_hash ($$) {
 
 sub password_matches ($$) {
 	my ($password, $field) = @_;
-	# Reject empty fields and locked accounts before calling a hash function.
-	return defined $field && $field =~ /^[^!*]/ && get_password_hash($password, $field) eq $field;
+	# Reject empty and short (less than a DES hash) fields and locked accounts before calling a hash function.
+	return defined $field && length($field) >= 13 && $field =~ /^[^!*]/ && get_password_hash($password, $field) eq $field;
 }
 
 sub new_password_hash ($) {
