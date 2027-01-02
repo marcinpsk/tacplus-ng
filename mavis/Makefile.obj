@@ -115,7 +115,7 @@ LIBMAVISOBJS	+= memops.o ostype.o io_sched.o mavis_parse.o token.o
 LIBMAVISOBJS	+= setproctitle.o mymd5.o mymd4.o io_child.o set_proctitle.o
 LIBMAVISOBJS	+= spawnd_accepted.o spawnd_conf.o spawnd_main.o
 LIBMAVISOBJS	+= spawnd_scm_spawn.o spawnd_signals.o pid_write.o
-LIBMAVISOBJS	+= sig_segv.o md5crypt.o av_send.o utf16.o ids.o
+LIBMAVISOBJS	+= sig_segv.o md5crypt.o av_send.o utf16.o ids.o av_dtls.o
 
 ifeq ($(WITH_PCRE2),1)
 	LIBMAVISOBJS += mypcre2.o
@@ -135,6 +135,8 @@ ids.o libmavis_asciiftp.o libmavis_pam.o libmavis_system.o libmavis_tacauth_limi
 syscred.o pammavis.o pammavis-mt.o libmavis_pam.o: syscred.h
 dtls.o: dtls.h
 tls_load.o: tls_load.h
+av_dtls.o libmavis_remote.o: av_dtls.h dtls.h
+av_dtls.o: tls_load.h
 
 mavis_parse.o set_proctitle.o spawnd_accepted.o spawnd_conf.o spawnd_main.o spawnd_scm_spawn.o spawnd_signals.o: spawnd_headers.h
 

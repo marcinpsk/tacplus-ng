@@ -40,6 +40,7 @@ struct query {
     sockaddr_union sa;
     int fd;
     u_int serial_crc;
+    uint64_t id;		// DTLS: the association of the request
 };
 
 static int compare_crc_serial(const void *v1, const void *v2)
@@ -60,6 +61,20 @@ static unsigned long long counter_retry = 0, counter_p_retry = 0;
 static unsigned long long counter_answered = 0, counter_p_answered = 0;
 static unsigned long long counter_expired = 0, counter_p_expired = 0;
 static unsigned long long counter_err = 0, counter_p_err = 0;
+
+// the answer goes to the peer sa on the socket fd; on a DTLS listener only on the association id
+// 0: a DTLS listener dropped the answer (no association with id, or too long)
+static int reply_send(struct context *ctx, int fd, sockaddr_union * sa, uint64_t id, av_ctx * avc)
+{
+#ifdef AV_DTLS
+    if (ctx->dtls)
+	return av_dtls_listener_send(ctx->dtls, sa, id, avc) == MAVIS_DEFERRED;
+#else
+    (void) id;
+#endif
+    av_send(avc, fd, sa, ctx->blowfish);
+    return 1;
+}
 
 static void mavis_io(struct context *ctx)
 {
@@ -98,53 +113,28 @@ static void mavis_io(struct context *ctx)
 
     ctx = io_get_ctx(io, q->fd);
 /* Send answer to client */
-    av_send(avc, q->fd, &q->sa, ctx->blowfish);
+    int sent = reply_send(ctx, q->fd, &q->sa, q->id, avc);
 
 /* Remove query from deferred queue */
     RB_delete(deferred_by_serial, r);
     backlog--;
     setproctitle("%s: backlog: %d", common_data.progname, backlog);
 
-    counter_answered++, counter_p_answered++;
+    if (sent)
+	counter_answered++, counter_p_answered++;
     return;
 }				/* if */
 
-void client_io(struct context *ctx, int cur)
+// The request text buf from sa on the socket cur (DTLS: on the association id)
+static void client_request(struct context *ctx, int cur, sockaddr_union sa, uint64_t id, char *buf)
 {
-/* We have incoming data. */
     char *serial;
-    int res;
-    ssize_t buflen;
-    sockaddr_union sa;
-    socklen_t sinlen = (socklen_t) sizeof(sockaddr_union);
     char *avt;
-    char buf[BUFSIZE_MAVIS];
     av_ctx *avc;
     static struct query *q = NULL;
 
     if (!q)
 	q = Xcalloc(1, sizeof(struct query));
-
-    Debug((DEBUG_PROC, "client_io\n"));
-
-/* Receive request from client */
-    buflen = Recvfrom(cur, buf, sizeof(buf) - 1, 0, &sa.sa, &sinlen);
-    if (buflen <= 0)
-	return;
-
-    buf[buflen] = 0;
-
-/* Decode data, if neccessary */
-    if (ctx->blowfish)
-	blowfish_dec(ctx->blowfish, (a_char *) buf, buflen);
-
-/* Check client IP address */
-    res = acl_check(&sa);
-    if (!res) {
-	char ibuf[INET6_ADDRSTRLEN];
-	logmsg("Ignoring query from %s", su_ntoa(&sa, ibuf, (socklen_t) sizeof(ibuf)));
-	return;
-    }
 
     counter_query++, counter_p_query++;
 
@@ -195,6 +185,7 @@ void client_io(struct context *ctx, int cur)
 	Debug((DEBUG_PROC, "mavis_send yields DEFERRED\n"));
 	q->sa = sa;
 	q->fd = cur;
+	q->id = id;
 	q->serial = Xstrdup(serial);
 	RB_insert(deferred_by_serial, q);
 	q = NULL;
@@ -214,11 +205,112 @@ void client_io(struct context *ctx, int cur)
 	    av_unset(avc, AV_A_PASSWORD);
 	    av_unset(avc, AV_A_DBPASSWORD);
 	}
-	av_send(avc, cur, &sa, ctx->blowfish);
-	counter_answered++, counter_p_answered++;
+	if (reply_send(ctx, cur, &sa, id, avc))
+	    counter_answered++, counter_p_answered++;
     }
 
     av_free(avc);
+}
+
+#ifdef AV_DTLS
+static void dtls_tick(struct context *, int);
+
+// the listener timer at next_due, if it is earlier than the current one
+static void dtls_arm(struct context *ctx, struct timeval *next_due)
+{
+    long long due = (long long) next_due->tv_sec * 1000000 + next_due->tv_usec;
+    if (ctx->dtls_due && ctx->dtls_due <= due)
+	return;
+    io_sched_del(io, ctx, (void *) dtls_tick);
+    long long wait = due - ((long long) io_now.tv_sec * 1000000 + io_now.tv_usec);
+    if (wait < 0)
+	wait = 0;
+    io_sched_add(io, ctx, (void *) dtls_tick, (time_t) (wait / 1000000), (suseconds_t) (wait % 1000000));
+    ctx->dtls_due = due;
+}
+
+static void dtls_tick(struct context *ctx, int cur __attribute__((unused)))
+{
+    struct timeval next_due;
+    io_sched_pop(io, ctx);
+    ctx->dtls_due = 0;
+    gettimeofday(&io_now, NULL);
+    av_dtls_listener_tick(ctx->dtls, &io_now, &next_due);
+    dtls_arm(ctx, &next_due);
+}
+
+// The listeners of the DTLS contexts, after the fork into the background: each has its cookie secret
+void dtls_start(void)
+{
+    for (struct context *c = dtls_contexts; c; c = c->next_dtls) {
+	if (!(c->dtls = av_dtls_listener_new(c->dtls_conf, c->sock, &c->sa)))
+	    exit(EX_OSERR);
+	c->dtls_due = 0;
+	struct timeval next_due = { io_now.tv_sec + 10, io_now.tv_usec };
+	dtls_arm(c, &next_due);
+    }
+}
+
+// A datagram from sa on a DTLS listener
+static void dtls_input(struct context *ctx, sockaddr_union sa, u_char *dgram, size_t len)
+{
+    struct timeval next_due;
+    uint64_t id;
+    char *msg;
+    size_t msg_len;
+    if (acl_check(&sa) != 1) {
+	char ibuf[INET6_ADDRSTRLEN];
+	logmsg("Ignoring query from %s", su_ntoa(&sa, ibuf, (socklen_t) sizeof(ibuf)));
+	return;
+    }
+    gettimeofday(&io_now, NULL);
+    int r = av_dtls_listener_input(ctx->dtls, &sa, dgram, len, &io_now, &next_due, &id, &msg, &msg_len);
+    while (r == AV_DTLS_MESSAGE) {
+	client_request(ctx, ctx->sock, sa, id, msg);
+	gettimeofday(&io_now, NULL);
+	r = av_dtls_listener_input(ctx->dtls, &sa, NULL, 0, &io_now, &next_due, &id, &msg, &msg_len);
+    }
+    dtls_arm(ctx, &next_due);
+}
+#endif
+
+void client_io(struct context *ctx, int cur)
+{
+/* We have incoming data. */
+    int res;
+    ssize_t buflen;
+    sockaddr_union sa;
+    socklen_t sinlen = (socklen_t) sizeof(sockaddr_union);
+    char buf[BUFSIZE_MAVIS];
+
+    Debug((DEBUG_PROC, "client_io\n"));
+
+/* Receive request from client */
+    buflen = Recvfrom(cur, buf, sizeof(buf) - 1, 0, &sa.sa, &sinlen);
+    if (buflen <= 0)
+	return;
+#ifdef AV_DTLS
+    if (ctx->dtls) {
+	dtls_input(ctx, sa, (u_char *) buf, (size_t) buflen);
+	return;
+    }
+#endif
+
+    buf[buflen] = 0;
+
+/* Decode data, if neccessary */
+    if (ctx->blowfish)
+	blowfish_dec(ctx->blowfish, (a_char *) buf, buflen);
+
+/* Check client IP address */
+    res = acl_check(&sa);
+    if (!res) {
+	char ibuf[INET6_ADDRSTRLEN];
+	logmsg("Ignoring query from %s", su_ntoa(&sa, ibuf, (socklen_t) sizeof(ibuf)));
+	return;
+    }
+
+    client_request(ctx, cur, sa, 0, buf);
 }
 
 void udp_error(struct context *ctx __attribute__((unused)), int cur)
@@ -252,6 +344,10 @@ static void log_statistics(struct statistics *s, int i __attribute__((unused)))
 	   (long long) (io_now.tv_sec - s->startup_time),
 	   counter_p_query, counter_p_answered, counter_p_retry,
 	   counter_p_expired, counter_p_err, backlog_max_p, (long long) (io_now.tv_sec - s->start_of_period));
+#ifdef AV_DTLS
+    for (struct context *c = dtls_contexts; c; c = c->next_dtls)
+	av_dtls_listener_stats(c->dtls);
+#endif
 
     s->start_of_period = io_now.tv_sec;
     counter_p_query = counter_p_retry = 0;
@@ -344,6 +440,9 @@ int main(int argc, char **argv, char **envp)
     }
 
     mavis_init(mcx, MAVIS_API_VERSION, MAVIS_TOKEN_VERSION);
+#ifdef AV_DTLS
+    dtls_start();
+#endif
 
     setproctitle("%s: backlog: %d", common_data.progname, backlog);
 

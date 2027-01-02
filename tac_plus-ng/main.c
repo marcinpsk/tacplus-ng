@@ -2452,7 +2452,7 @@ static void dtls_send_hvr(int s, const u_char *data, size_t len)
     u_char hvr[DTLS_HVR_LEN];
     struct dtls_cookie_input in;
     time_t now = dtls_cookie_now();
-    if (!dtls_cookie_in(s, now, &in) || !dtls_make_hvr(&in, now, data, len, hvr)) {
+    if (!dtls_cookie_in(s, now, &in) || !dtls_make_hvr(&in, now, data, len, 0, hvr)) {
 	report(NULL, LOG_DEBUG, DEBUG_PACKET_FLAG, "HelloVerifyRequest not sent: no cookie");
 	return;
     }
@@ -2965,27 +2965,13 @@ static void accept_control_check_tls_final(struct context *ctx)
 		ctx->tls_data = mem_alloc(ctx->mem, sizeof(struct tls_data));
 	    SSL_set_app_data(ctx->tls, ctx);
 	    int ver = 0, max = 0;
-	    if (ctx->udp) {
-		u_int versions = ctx->tls_versions;
-#ifdef DTLS1_3_VERSION
-		ver = DTLS1_3_VERSION & 0xff;
-#else
-		ver = DTLS1_2_VERSION & 0xff;
-#endif
-		while (versions) {
-		    int tmp = versions & 0xFF;
-		    if (ver && tmp > ver)
-			ver = tmp;
-		    if (!max || tmp < max)	// a lower number is a newer DTLS version
-			max = tmp;
-		    versions >>= 8;
-		}
-		ver |= 0xFE00;
-	    } else
+	    if (ctx->udp)
+		dtls_version_range(ctx->tls_versions, &ver, &max);
+	    else
 		ver = tls_lowest_version(ctx, ctx->realm);
 	    SSL_set_min_proto_version(ctx->tls, ver);
 	    if (max)		// "tls = DTLSv1.2": no DTLS 1.3
-		SSL_set_max_proto_version(ctx->tls, 0xFE00 | max);
+		SSL_set_max_proto_version(ctx->tls, max);
 	    if (!ctx->udp)
 		SSL_set_fd(ctx->tls, ctx->sock);
 	    else if (!set_dtls_bio(ctx)) {

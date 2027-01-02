@@ -24,6 +24,8 @@
  *   realtime-at: while it exists, gettimeofday() gives the time in it (microseconds since the epoch): the clock of the
  *       timers and of io_now stands still
  *   fail-sendto-N: each sendto() to IP port N fails with EACCES and creates "sendto-failed"
+ *   fail-recv-udp: the next recv() on a UDP socket with the local port in it fails with ECONNREFUSED, as after an
+ *       ICMP port unreachable, and reads no datagram; the hook removes "fail-recv-udp" and creates "recv-failed"
  *   fail-rename-taint: while it exists, renameat() to a name that ends in ".t" (a tacinfo_cache taint file) fails with
  *       ENOSPC; if the file holds a directory path, only for a directory descriptor of that path; the hook writes the
  *       pid to "rename-failed"
@@ -526,6 +528,51 @@ static int armed(const char *name, char *text, size_t size)
 	text[n > 0 ? n : 0] = 0;
     close(fd);
     return 1;
+}
+
+static int recv_fails(int fd)
+{
+    char text[16];
+    struct sockaddr_storage local;
+    socklen_t len = sizeof(local);
+    if (!armed("fail-recv-udp", text, sizeof(text)) || !udp_socket(fd) || getsockname(fd, (struct sockaddr *) &local, &len))
+	return 0;
+    unsigned port = ntohs(local.ss_family == AF_INET ? ((struct sockaddr_in *) &local)->sin_port
+			  : ((struct sockaddr_in6 *) &local)->sin6_port);
+    const char *dir = getenv("TACTEST_SPAWND_HOOK");
+    if (port != (unsigned) atoi(text) || !take(dir, "fail-recv-udp"))
+	return 0;
+    create(dir, "recv-failed", "", 0);
+    return 1;
+}
+
+ssize_t recv(int fd, void *buf, size_t len, int flags)
+{
+    static ssize_t (*real)(int, void *, size_t, int);
+    int caller_errno = errno;
+    if (!real)
+	real = (ssize_t (*)(int, void *, size_t, int)) dlsym(RTLD_NEXT, "recv");
+    if (recv_fails(fd)) {
+	errno = ECONNREFUSED;
+	return -1;
+    }
+    errno = caller_errno;
+    return real(fd, buf, len, flags);
+}
+
+// recv() of a build with _FORTIFY_SOURCE
+ssize_t __recv_chk(int fd, void *buf, size_t len, size_t buflen, int flags)
+{
+    static ssize_t (*real)(int, void *, size_t, size_t, int);
+    int caller_errno = errno;
+    if (!real)
+	real = (ssize_t (*)(int, void *, size_t, size_t, int)) dlsym(RTLD_NEXT, "__recv_chk");
+    if (recv_fails(fd)) {
+	errno = ECONNREFUSED;
+	return -1;
+    }
+    errno = caller_errno;
+    return real(fd, buf, len, buflen, flags);
 }
 
 // 1 if only is empty or the path of the directory descriptor fd

@@ -157,6 +157,144 @@ permit 192.168.0.5/32</screen>
         Little-endian peers do not change. The key setup is not standard
         Blowfish, so a standard Blowfish library cannot read the
         datagrams.</para>
+        <para>A <literal>tls</literal> statement in a listen block selects
+        DTLS for this listener. The remote module and
+        <emphasis role="bold">mavisd</emphasis> then use DTLS 1.2 or DTLS 1.3,
+        with a pre-shared key (PSK) or with certificates. DTLS needs a build
+        with OpenSSL 3.2 or later. DTLS 1.3 needs OpenSSL 4.1 or later. A
+        listen block with <literal>tls</literal> must have an
+        <literal>address</literal> that is a unicast IP address (not a
+        wildcard or multicast address). It cannot have <literal>path</literal>
+        or <literal>blowfish</literal>. The statements are:</para>
+        <itemizedlist>
+          <listitem>
+            <para><literal>tls psk id =</literal> String</para>
+            <para>A PSK identity, 1 to 128 characters. A listener can have more
+            than one identity.</para>
+          </listitem>
+          <listitem>
+            <para><literal>tls psk key =</literal> [ <literal>hex</literal> ]
+            HexString</para>
+            <para>The PSK of the last <literal>tls psk id</literal>, in hex, 16
+            to 512 bytes.</para>
+          </listitem>
+          <listitem>
+            <para><literal>tls psk keyfile =</literal> File</para>
+            <para>A file with the PSK of the last <literal>tls psk
+            id</literal>, in hex, on one line.</para>
+          </listitem>
+          <listitem>
+            <para><literal>tls cert-file =</literal> File</para>
+            <para>The certificate of <emphasis role="bold">mavisd</emphasis>
+            (PEM).</para>
+          </listitem>
+          <listitem>
+            <para><literal>tls key-file =</literal> File</para>
+            <para>The private key of the certificate (PEM). Default: the
+            <literal>tls cert-file</literal>.</para>
+          </listitem>
+          <listitem>
+            <para><literal>tls cert-chain =</literal> File</para>
+            <para>The intermediate CA certificates that
+            <emphasis role="bold">mavisd</emphasis> sends with its certificate
+            (PEM).</para>
+          </listitem>
+          <listitem>
+            <para><literal>tls ca-file =</literal> File</para>
+            <para>The CA certificates of the clients (PEM).
+            <emphasis role="bold">mavisd</emphasis> accepts each client
+            certificate of these CAs, so use a CA that issues certificates for
+            this purpose only, or set <literal>tls peer name</literal>.</para>
+          </listitem>
+          <listitem>
+            <para><literal>tls passphrase =</literal> String</para>
+            <para>The passphrase of an encrypted private key.</para>
+          </listitem>
+          <listitem>
+            <para><literal>tls crl-dir =</literal> Directory</para>
+            <para>The revocation directory. It has one empty file
+            <literal>AKI/serial</literal> for each revoked certificate: the key
+            identifier of the issuer and the serial number, in lower-case hex.
+            <literal>mavis_tacplus-ng_crl.pl --update</literal> makes this
+            tree. <emphasis role="bold">mavisd</emphasis> refuses a client
+            certificate, or a CA certificate of its chain, that has such a
+            file. If <emphasis role="bold">mavisd</emphasis> cannot do the
+            check (an error other than a missing file), it refuses the
+            certificate and logs the path and the error.</para>
+          </listitem>
+          <listitem>
+            <para><literal>tls peer name =</literal> String</para>
+            <para>The name that a client certificate must have (optional).</para>
+          </listitem>
+          <listitem>
+            <para><literal>tls version =</literal> Version [ <literal>,</literal>
+            Version ]</para>
+            <para>The DTLS versions, <literal>DTLSv1.2</literal> or
+            <literal>DTLSv1.3</literal>. Default: DTLS 1.2 and, in a build with
+            DTLS 1.3, DTLS 1.3. Set the same <literal>tls version</literal> on
+            both sides, or on neither.</para>
+          </listitem>
+        </itemizedlist>
+        <para>Use <literal>tls psk id</literal> with <literal>tls psk
+        key</literal> or <literal>tls psk keyfile</literal>, or use
+        <literal>tls cert-file</literal> with <literal>tls ca-file</literal>. A
+        listen block cannot have PSK statements and certificate statements
+        together. <emphasis role="bold">mavisd</emphasis> refuses a peer
+        certificate chain of more than 16384 bytes.</para>
+        <para>Use <literal>permit</literal> and <literal>deny</literal> to
+        limit the peers of a DTLS listener to the hosts of the remote module.
+        <emphasis role="bold">mavisd</emphasis> examines the ACL before the
+        handshake, and a refused peer gets no reply.</para>
+        <para>A DTLS 1.2 ClientHello without a cookie gets a
+        HelloVerifyRequest, and <emphasis role="bold">mavisd</emphasis> keeps
+        no data for it. A DTLS 1.3 ClientHello without a cookie gets a
+        HelloRetryRequest, and waits for the ClientHello with the cookie. For
+        each DTLS listener, <emphasis role="bold">mavisd</emphasis> keeps at
+        most 256 such waiting handshakes, 256 handshakes after the cookie, and
+        1024 associations. A waiting handshake ends 5 seconds after the last
+        datagram of its peer, and 30 seconds after its start. A handshake ends
+        30 seconds after its start. An association ends after 300 seconds
+        without a record from its peer, and 3900 seconds after its handshake.
+        If the table of waiting handshakes is full and the listener also has
+        DTLS 1.2, the listener uses the DTLS 1.2 rules for a new client: a
+        client that offers DTLS 1.2 gets the DTLS 1.2 cookie exchange. A
+        client with only DTLS 1.3 gets no reply if its first record holds the
+        whole ClientHello. If the first record holds only a part of it, the
+        client can get the DTLS 1.2 cookie exchange; its handshake then
+        fails. If the listener has no
+        DTLS 1.2, a new client makes the oldest waiting handshake stop. If one
+        of the other tables is full, the oldest handshake stops, or the association that was not used
+        for the longest time ends with a close_notify alert.</para>
+        <para>A request and an answer are each at most 65533 bytes of text.
+        DTLS sends a message in chunks of 1024
+        bytes, each in one record, so no datagram is larger than 1232
+        bytes.</para>
+        <para><emphasis role="bold">mavisd</emphasis> logs at most one failed
+        handshake of a listener in 10 seconds, and then the number of lines
+        that it did not log. With <literal>stat period</literal>, it logs one
+        more line for each DTLS listener: <literal>STAT DTLS
+        address:port:</literal> and these counters:
+        <literal>handshakes</literal> (handshakes after the cookie),
+        <literal>ok12</literal> and <literal>ok13</literal> (complete
+        handshakes with DTLS 1.2 and DTLS 1.3), <literal>failed</literal>,
+        <literal>hvr</literal> (HelloVerifyRequests),
+        <literal>pending</literal> (waiting handshakes),
+        <literal>pending_expired</literal> (waiting handshakes that ended after
+        their time), <literal>pending_freed</literal> (waiting handshakes
+        stopped at a full table), <literal>full</literal> (first datagrams at
+        a full table of waiting handshakes), <literal>filtered</literal>
+        (datagrams that a waiting handshake did not take),
+        <literal>gated</literal> (datagrams that a waiting handshake did not
+        send), <literal>dropped</literal> (first datagrams without a reply),
+        <literal>freed</literal> (handshakes stopped at a full table),
+        <literal>evicted</literal> (associations ended at a full table),
+        <literal>expired</literal> (associations ended after their time),
+        <literal>closed</literal> (associations closed by the peer),
+        <literal>lost</literal> (answers that mavisd did not send because
+        their association is not available, their text is too large, or a
+        write fails), and
+        <literal>now_pending</literal>, <literal>now_handshake</literal> and
+        <literal>now_up</literal> (the numbers now).</para>
         <para>The <literal>listen</literal> directive may be used multiple
         times and is mandatory.</para>
       </listitem>
@@ -339,6 +477,17 @@ syslog level = INFO</screen>
         </imageobject>
         <caption>
           <para>Railroad diagram: SyslogDecl</para>
+        </caption>
+      </mediaobject>
+      <mediaobject>
+        <imageobject>
+          <imagedata fileref="railroad/mavisd/TlsStatement.eps" format="EPS" scale="80"/>
+        </imageobject>
+        <imageobject>
+          <imagedata fileref="railroad/mavisd/TlsStatement.gif" format="GIF"/>
+        </imageobject>
+        <caption>
+          <para>Railroad diagram: TlsStatement</para>
         </caption>
       </mediaobject>
     </section>

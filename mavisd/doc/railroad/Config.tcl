@@ -24,6 +24,7 @@ set all_graphs {
                                   {or
                                     {line 'address '= ipAddress }
                                       {line 'port '= udpPort }
+                                        {line TlsStatement }
                                       }
                                     }
                                     {line
