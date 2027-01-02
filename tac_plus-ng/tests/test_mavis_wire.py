@@ -1,5 +1,6 @@
 """MAVIS wire replies and external-mt child recovery."""
 
+import contextlib
 import ctypes
 import os
 import re
@@ -17,11 +18,12 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
-from tactest import (LINUX, DaemonTestCase, Stub, Syslog, concurrently, cpu_bound_connection, detect,
+from tactest import (LINUX, DaemonTestCase, Stub, Syslog, concurrently, config, cpu_bound_connection, detect,
                      needs_loopback_net, needs_syslog, prefix, syslog_outside, tacacs)
-from tactest.daemon import sanitizer_env, sanitizers
+from tactest.daemon import alive, children, parse_only, sanitizer_env, sanitizers, sigstop
 import test_mavis
 from test_mavis import BACKEND, PERMIT, TEE_IDS, worker_leaks
+from test_process import FAILING_CALLS
 
 # answers ACK with TACMEMBER admins and a MEMBEROF that a deny rule matches, in a form the wire format cannot
 # carry; argv[1]: "mt" for the framing of external-mt, argv[2]: the form
@@ -1897,7 +1899,7 @@ class BlowfishSizeLimit(DaemonTestCase):
         self.sock.settimeout(10)
 
     def mavistest(self, name, options="", password=b"pw", timeout=1, tries=1):
-        # each client has its own local address: without one, all bind the same abstract address
+        # a local address: the source path (with the process ID as suffix) shows which run sent a datagram
         cfg = self.scratch_file(name + ".cfg", f"""id = test {{
 	mavis module = remote {{
 		local address = "{self.tmp}/{name}"
@@ -1912,7 +1914,7 @@ class BlowfishSizeLimit(DaemonTestCase):
 
     def assert_clean_exit(self, p, what):
         err = p.stderr.decode(errors="replace")
-        report = [line for line in err.splitlines() if "Sanitizer" in line or "runtime error" in line]
+        report = sanitizer_report(err)
         self.assertEqual((p.returncode, report), (0, []), f"{what}: {err[-2000:]}")
 
     def test_request_at_the_size_limit(self):
@@ -1943,8 +1945,9 @@ class BlowfishSizeLimit(DaemonTestCase):
         for n, p in zip(lengths, runs):
             with self.subTest(text=n):
                 self.assert_clean_exit(p, f"text of about {n} bytes")
-        # a text of 65528 to 65530 bytes fills the buffer of av_send() (65536 bytes); a longer one is not sent
-        self.assertEqual(max(sizes), 0x10000)
+        # the receivers read up to 65534 bytes: the largest padded datagram is 65532 bytes; a text of 65528 to 65530
+        # bytes (a datagram of 65536 bytes) is not sent
+        self.assertEqual(max(sizes), 65532)
 
     def test_request_that_is_not_sent_ends_at_once(self):
         """A request that av_send() cannot send ends at once: mavistest does not wait for a reply to it."""
@@ -1955,7 +1958,7 @@ class BlowfishSizeLimit(DaemonTestCase):
             while not stop.is_set():
                 try:
                     data, addr = self.sock.recvfrom(0x20000)
-                    senders[addr] = len(data)
+                    senders[addr.rsplit(".", 1)[0]] = len(data)
                 except TimeoutError:
                     continue
 
@@ -1992,3 +1995,708 @@ class BlowfishSizeLimit(DaemonTestCase):
                 _, addr = self.sock.recvfrom(0x20000)
                 self.sock.sendto(bytes(i % 255 + 1 for i in range(n)), addr)
                 self.assert_clean_exit(run.result(), f"reply of {n} bytes")
+
+
+# the back-end of the mavisd tests: ACK with TACMEMBER admins for each request
+ECHO_BACKEND = r"""
+import sys
+lines = []
+for line in sys.stdin.buffer:
+    if line == b"=\n":
+        av = dict(item.split(b" ", 1) for item in lines if b" " in item)
+        av[b"6"], av[b"47"] = b"ACK", b"admins"
+        sys.stdout.buffer.write(b"".join(b"%s %s\n" % kv for kv in av.items()) + b"=0\n")
+        sys.stdout.buffer.flush()
+        lines = []
+    else:
+        lines.append(line.rstrip(b"\n"))
+"""
+
+# ECHO_BACKEND for external (argv[1] "plain") or external-mt (argv[1] "mt"); the answer for the user "slow" comes
+# after 1 s
+SLOW_ECHO_BACKEND = r"""
+import os, struct, sys, time
+
+def exact(n):
+    buf = b""
+    while len(buf) < n:
+        part = os.read(0, n - len(buf))
+        if not part:
+            sys.exit(0)
+        buf += part
+    return buf
+
+def answer(lines):
+    av = dict(item.split(b" ", 1) for item in lines if b" " in item)
+    if av.get(b"4") == b"slow":
+        time.sleep(1)
+    av[b"6"], av[b"47"] = b"ACK", b"admins"
+    return b"".join(b"%s %s\n" % kv for kv in av.items())
+
+if sys.argv[1] == "mt":
+    while True:
+        magic, length, _ = struct.unpack("!III", exact(12))
+        out = answer(exact(length).split(b"\n"))
+        out = struct.pack("!III", magic, len(out), 0) + out
+        while out:
+            out = out[os.write(1, out):]
+else:
+    lines = []
+    for line in sys.stdin.buffer:
+        if line == b"=\n":
+            sys.stdout.buffer.write(answer(lines) + b"=0\n")
+            sys.stdout.buffer.flush()
+            lines = []
+        else:
+            lines.append(line.rstrip(b"\n"))
+"""
+
+ADMINS = """
+	group admins { }
+	ruleset {
+		rule admins { script { if (member == admins) { permit } } }
+	}
+"""
+
+
+def request(serial, user=b"alice"):
+    """A TACPLUS authentication request, as the remote module sends it."""
+    return b"0 TACPLUS\n4 %s\n49 AUTH\n8 pw\n21 %s\n" % (user, serial)
+
+
+def attributes(text):
+    return dict(line.split(b" ", 1) for line in text.split(b"\n") if b" " in line)
+
+
+class UnixPeer:
+    """A unix datagram socket in self.tmp, which answers each request with ACK and TACMEMBER admins in a thread.
+
+    self.sources gets the source address of each request.
+    """
+
+    def unix_peer(self, name="s"):
+        self.sources = []
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.addCleanup(sock.close)
+        sock.bind(os.path.join(self.tmp, name))
+        sock.settimeout(0.2)
+        stop = threading.Event()
+
+        def serve():
+            while not stop.is_set():
+                try:
+                    data, addr = sock.recvfrom(0x20000)
+                except TimeoutError:
+                    continue
+                self.sources.append(addr)
+                av = attributes(data)
+                av.update({b"6": b"ACK", b"47": b"admins"})
+                sock.sendto(b"".join(b"%s %s\n" % kv for kv in av.items()), addr)
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        self.addCleanup(t.join)
+        self.addCleanup(stop.set)
+        return os.path.join(self.tmp, name)
+
+
+def short_tmp(test):
+    """A scratch directory in /tmp, not in the work directory or TMPDIR: a unix socket path has at most 107 bytes."""
+    tmp = tempfile.mkdtemp(prefix="tactest-", dir="/tmp")
+    test.addCleanup(shutil.rmtree, tmp)
+    return tmp
+
+
+def run_mavisd(test, cfg, tmp, env=None):
+    """mavisd with cfg; its output and its sanitizer reports go to <tmp>/mavisd.log, which stop_mavisd() reads."""
+    log = os.path.join(tmp, "mavisd.log")
+    sanitizer = sanitizer_env()
+    for name in ("ASAN_OPTIONS", "UBSAN_OPTIONS", "LSAN_OPTIONS"):  # also over a log_path in the environment
+        sanitizer[name] = ":".join(filter(None, [sanitizer.get(name), "log_path=stderr"]))
+    with open(log, "wb") as out:
+        p = subprocess.Popen([os.path.join(prefix(), "sbin", "mavisd"), cfg], stdin=subprocess.DEVNULL, stdout=out,
+                             stderr=out, env={**sanitizer, **(env or {})})
+    test.addCleanup(stop_mavisd, test, p, log)
+    return p
+
+
+def asan_options(*options):
+    """Add options to the ASAN_OPTIONS in os.environ, which sanitizer_env() adds to its own (a mock.patch.dict())."""
+    options = ":".join(filter(None, [os.environ.get("ASAN_OPTIONS"), *options]))
+    return mock.patch.dict(os.environ, {"ASAN_OPTIONS": options})
+
+
+def kill_alive(procs):
+    """SIGKILL each process of a children() result that is still there."""
+    for pid, st in procs.items():
+        if alive(pid, st[2]):
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+
+
+# the first line of an ASan, LeakSanitizer or UBSan report; not the lines of ASAN_OPTIONS verbosity
+SANITIZER_REPORT = re.compile(r"==\d+==ERROR: \w+Sanitizer|: runtime error: ")
+
+
+def sanitizer_report(text):
+    return [line for line in text.splitlines() if SANITIZER_REPORT.search(line)]
+
+
+MAVISD_STOP_WAIT = 30
+
+
+def stop_mavisd(test, p, log):
+    """catchterm() ends mavisd with exit code 0: another exit code, a sanitizer report or no end in time fails."""
+    p.terminate()
+    try:
+        p.wait(MAVISD_STOP_WAIT)
+        hung = False
+    except subprocess.TimeoutExpired:
+        hung = True
+        # the back-ends of the external module are children of mavisd (Linux: the Mavisd tests run there only)
+        kill_alive(children(p.pid))
+        p.kill()
+        p.wait()
+    with open(log, "rb") as f:
+        out = f.read().decode(errors="replace")
+    test.assertEqual((p.returncode, hung, sanitizer_report(out)), (0, False, []), out[-2000:])
+
+
+def remote_module(server, local=None, options="timeout = 5\n\t\ttries = 1"):
+    local = f'local address = "{local}"' if local else ""
+    return f"""
+	mavis module = remote {{
+		{local}
+		server {{ {server} }}
+		{options}
+	}}
+""" + BACKEND + ADMINS
+
+
+@unittest.skipUnless(LINUX, "the abstract unix socket namespace")
+class RemoteUnixSocket(UnixPeer, DaemonTestCase):
+    """The remote module over a unix datagram socket: each process has its own reply address."""
+
+    CONFIG = None
+    TWO_WORKERS = "\tspawn { instances min = 2 instances max = 2 users min = 1 users max = 1 }\n"
+
+    def setUp(self):
+        super().setUp()
+        self.tmp = short_tmp(self)
+
+    def login(self, d):
+        try:
+            with d.connect(timeout=15.0) as c:
+                return c.pap("alice", "pw").status_name
+        except TimeoutError:
+            return "no reply"
+
+    def test_two_daemons_without_a_local_address(self):
+        """Without "local address", each process binds an address that the kernel selects (autobind).
+
+        Before, each process bound the same abstract address of zero bytes, so only the first could bind it.
+        """
+        server = f'path = "{self.unix_peer()}"'
+        daemons = [self.start_daemon(remote_module(server)) for _ in range(2)]
+        self.assertEqual([self.login(d) for d in daemons], ["PASS", "PASS"])
+        self.assertEqual(len(set(self.sources)), 2, self.sources)
+
+    def test_two_workers_with_a_local_path(self):
+        """With "local address" set to a path, each worker binds the path with its process ID as suffix."""
+        server = f'path = "{self.unix_peer()}"'
+        local = os.path.join(self.tmp, "c")
+        d = self.start_daemon(remote_module(server, local), spawnd=self.TWO_WORKERS)
+        deadline = time.monotonic() + 10
+        while len(d.workers()) != 2 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(len(d.workers()), 2)
+        # one user for each worker: the second connection goes to the other worker
+        with d.connect(timeout=15.0) as first:
+            self.assertEqual(first.pap("alice", "pw").status_name, "PASS")
+            self.assertEqual(self.login(d), "PASS")
+        self.assertEqual(sorted(set(self.sources)), sorted(f"{local}.{pid}" for pid in d.workers()))
+
+    def test_two_modules_with_the_same_local_path(self):
+        """The second remote module of a process with the same "local address" does not take the path of the first.
+
+        Its bind fails. Before, it removed the path of the first module as a stale path and bound it, and the replies to
+        the first module then came to its socket.
+        """
+        server = f'path = "{self.unix_peer()}"'
+        local = os.path.join(self.tmp, "c")
+        other = os.path.join(self.tmp, "other")     # a server that does not answer
+        second = remote_module(f'path = "{other}"', local).split(BACKEND)[0]
+        d = self.start_daemon(remote_module(server, local).replace(BACKEND, second + BACKEND))
+        self.assertEqual(self.login(d), "PASS")
+
+    def mavistest_after_a_file(self, kind):
+        """mavistest with "local address" <tmp>/c, where <tmp>/c.<its process ID> is a file of kind already: "socket"
+        (a socket file that no socket has bound, as after SIGKILL) or "regular"."""
+        local = os.path.join(self.tmp, "c")
+        module = remote_module(f'path = "{self.unix_peer()}"', local).split(BACKEND)[0]
+        cfg = self.scratch_file("mavistest.cfg", "id = test {" + module + "}\n")
+        # the file for the process ID of the wrapper, which then becomes mavistest
+        wrapper = """
+import os, socket, sys
+path = "%s.%d" % (sys.argv[1], os.getpid())
+if sys.argv[2] == "socket":
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    s.bind(path)
+    s.close()
+else:
+    open(path, "w").close()
+os.execv(sys.argv[3], sys.argv[3:])
+"""
+        mavistest = os.path.join(prefix(), "bin", "mavistest")
+        args = [sys.executable, "-I", "-c", wrapper, local, kind, mavistest, cfg, "test", "TACPLUS", "alice", "pw"]
+        p = subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60, env=sanitizer_env(),
+                           check=False)
+        err = p.stderr.decode(errors="replace")
+        self.assertEqual(p.returncode, 0, err)
+        self.assertIn("Input attribute-value-pairs:", err)
+        return err
+
+    def test_stale_local_path(self):
+        """A socket file that no socket has bound has the path of the process: the process removes it and binds."""
+        err = self.mavistest_after_a_file("socket")
+        self.assertRegex(err, r"\nOutput attribute-value-pairs:\n(.*\n)*RESULT +ACK\n")
+        self.assertEqual([name for name in os.listdir(self.tmp) if name.startswith("c")], [])
+
+    def test_regular_file_at_the_local_path(self):
+        """A file that is not a socket has the path of the process: the process keeps it, and has no socket."""
+        err = self.mavistest_after_a_file("regular")
+        self.assertNotRegex(err, r"RESULT +ACK\n")
+        self.assertEqual(self.sources, [])
+        self.assertEqual(len([name for name in os.listdir(self.tmp) if name.startswith("c.")]), 1)
+
+    def test_local_path_after_a_restart(self):
+        """A worker removes the path that it bound when it ends, and the next worker binds a path of its own."""
+        server = f'path = "{self.unix_peer()}"'
+        local = os.path.join(self.tmp, "c")
+        for n in range(2):
+            with self.subTest(daemon=n):
+                d = self.start_daemon(remote_module(server, local))
+                self.assertEqual(self.login(d), "PASS")
+                # the checks of the end of the test, now: the test stops the daemon
+                problems = d.baseline.check() + d.stop(remove=False)
+                problems += ["after stop: " + p for p in d.baseline.shutdown()]
+                d.baseline = None
+                self.assertEqual(problems, [])
+                self.assertEqual(sorted(name for name in os.listdir(self.tmp) if name.startswith("c")), [])
+
+    def test_reply_above_the_size_limit(self):
+        """A reply of more than 65534 bytes does not fit the buffer: its first 65534 bytes are not the reply.
+
+        The first 65534 bytes are whole lines; a MEMBEROF line that a deny rule matches comes after them.
+        """
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.addCleanup(sock.close)
+        sock.bind(os.path.join(self.tmp, "s"))
+        sock.settimeout(10)
+        policy = BACKEND + """
+	group admins { }
+	ruleset {
+		rule blocked { script { if (memberof == "cn=blocked,dc=example") { deny } } }
+		rule admins { script { if (member == admins) { permit } } }
+	}
+"""
+        d = self.start_daemon(remote_module(f'path = "{self.tmp}/s"', options="timeout = 30\n\t\ttries = 1")
+                              .split(BACKEND)[0] + policy)
+        for name, tail, status in (("65534 bytes", b"", "PASS"), ("more", b'1 "cn=blocked,dc=example"\n', "FAIL")):
+            with self.subTest(reply=name), ThreadPoolExecutor(1) as pool:
+                run = pool.submit(self.login, d)
+                data, addr = sock.recvfrom(0x20000)
+                av = attributes(data)
+                av.update({b"6": b"ACK", b"47": b"admins"})
+                reply = b"".join(b"%s %s\n" % kv for kv in av.items())
+                reply += b"17 " + b"x" * (65534 - len(reply) - 4) + b"\n"
+                self.assertEqual(len(reply), 65534)
+                sock.sendto(reply + tail, addr)
+                self.assertEqual(run.result(), status)
+
+    def test_local_path_too_long(self):
+        """The path and its suffix must fit a unix socket address: the path can have at most 96 bytes."""
+        for local, ok in (("/tmp/" + "x" * 92, False), ("/tmp/" + "x" * 91, True), ("unix:/tmp/" + "x" * 91, True)):
+            with self.subTest(local=local, ok=ok):
+                body = remote_module('path = "/tmp/s"', local)
+                code, out = parse_only(self.scratch_file("long.cfg", config.render(body=body)))
+                self.assertEqual(code == 0, ok, out)
+                if not ok:
+                    self.assertIn("local address", out)
+
+
+# LD_PRELOAD: a double free at the exit of a process with ASan, which ASan reports
+DOUBLE_FREE_AT_EXIT = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdlib.h>
+
+__attribute__((destructor)) static void double_free(void)
+{
+    if (dlsym(RTLD_DEFAULT, "__asan_init")) {
+        void *volatile p = malloc(8);
+        free(p);
+        free(p);
+    }
+}
+"""
+
+
+@unittest.skipUnless(LINUX, "the abstract unix socket namespace")
+@unittest.skipUnless(os.path.exists(os.path.join(prefix(), "sbin", "mavisd")), "no installed mavisd")
+class Mavisd(DaemonTestCase):
+    """mavisd with the external module, between the remote module of tac_plus-ng or a test client and a back-end."""
+
+    CONFIG = None
+    FIRST_REPLY_WAIT = 30.0     # the first request starts the back-end
+    REPLY_WAIT = 1.0    # a refused request gets no reply in this time, after the reply to the request after it
+
+    def setUp(self):
+        super().setUp()
+        self.tmp = short_tmp(self)
+
+    def start_mavisd(self, key=None, env=None, script="", module="external", backend=ECHO_BACKEND, args=""):
+        """mavisd on the unix path <tmp>/m; the path. script: the scripts of the module, args: of the back-end."""
+        backend = self.scratch_file("backend.py", backend)
+        path = os.path.join(self.tmp, "m")
+        blowfish = f"blowfish key = {key.decode()}" if key else ""
+        cfg = self.scratch_file("mavisd.cfg", f"""id = mavisd {{
+	listen = {{ path = "{path}" {blowfish} }}
+	mavis module = {module} {{
+		{"childs min = 1 childs max = 1" if module == "external" else ""}
+		exec = "{sys.executable}" "{sys.executable}" "-u" "{backend}" {args}
+		{script}
+	}}
+}}
+""")
+        self.mavisd = run_mavisd(self, cfg, self.tmp, env)
+        self.assertEqual(os.getpgid(self.mavisd.pid), os.getpgrp(), "the timeout of run-tests signals this group")
+        deadline = time.monotonic() + 30
+        while not os.path.exists(path):
+            self.assertIsNone(self.mavisd.poll(), "mavisd exited")
+            self.assertLess(time.monotonic(), deadline, "mavisd did not bind its path")
+            time.sleep(0.05)
+        return path
+
+    def client(self, name="c"):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.addCleanup(sock.close)
+        sock.bind(os.path.join(self.tmp, name))
+        sock.settimeout(self.REPLY_WAIT)
+        return sock
+
+    def replies(self, sock, key=None):
+        """The serials of the replies: the first in FIRST_REPLY_WAIT, the others until no reply comes for REPLY_WAIT."""
+        bf = Blowfish(key) if key else None
+        out = []
+        sock.settimeout(self.FIRST_REPLY_WAIT)
+        try:
+            while True:
+                try:
+                    data = sock.recv(0x20000)
+                except TimeoutError:
+                    return out
+                out.append(attributes(bf.decrypt(data) if bf else data).get(b"21"))
+                sock.settimeout(self.REPLY_WAIT)
+        finally:
+            sock.settimeout(self.REPLY_WAIT)
+
+    def assert_refused(self, datagrams, key=None):
+        """mavisd answers the last datagram, a valid request, and none of the others (each is (name, datagram))."""
+        path = self.start_mavisd(key)
+        sock = self.client()
+        bf = Blowfish(key) if key else None
+        for name, data in datagrams:
+            with self.subTest(datagram=name):
+                sock.sendto(data, path)
+                last = request(b"valid-" + name.encode().replace(b" ", b"-"))
+                sock.sendto(bf.encrypt(last) if bf else last, path)
+                self.assertEqual(self.replies(sock, key), [attributes(last)[b"21"]])
+
+    def test_request_with_a_nul(self):
+        """A datagram with a NUL before its end is not whole attribute lines: mavisd refuses it, as the remote module
+        does."""
+        self.assert_refused([("NUL", request(b"nul") + b'\0' + b'1 "cn=other,dc=example"\n'),
+                             ("NUL in a value", request(b"nul-value") + b'1 "cn=x\0y"\n')])
+
+    @unittest.skipUnless(os.path.exists(LIBMAVIS), "no installed libmavis.so")
+    @unittest.skipIf(os.path.exists(LIBMAVIS) and sanitizers("lib/libmavis.so"),
+                     "a sanitizer build of libmavis.so needs the sanitizer runtime of the daemon")
+    def test_blowfish_request_with_text_after_its_nul(self):
+        """With blowfish, only the padding of av_send() may follow the NUL of the text."""
+        key = b"tactest"
+        bf = Blowfish(key)
+        data = bf.encrypt(request(b"after") + b'\0' + b'1 "cn=other,dc=example"\n')
+        self.assert_refused([("lines after the NUL", data)], key)
+
+    def test_request_above_the_size_limit(self):
+        """A datagram of more than 65534 bytes does not fit the buffer: mavisd refuses it, not only a part of it."""
+        text = request(b"long")
+        # the request and a COMMENT line, size bytes; the first 65534 bytes are whole lines but for the COMMENT
+        self.assert_refused([(f"{size} bytes", text + b"17 " + b"x" * (size - len(text) - 4) + b"\n")
+                             for size in (0xffff, 0x10000, 0x10010)])
+
+    @needs_syslog
+    def test_malformed_request_from_an_unbound_socket(self):
+        """The log line for a malformed request from a unix socket without an address names an unknown client."""
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        self.assert_refused([])
+        unbound = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.addCleanup(unbound.close)
+        unbound.sendto(request(b"unbound") + b"\0", os.path.join(self.tmp, "m"))
+        sock = self.client("d")
+        last = request(b"after-unbound")
+        sock.sendto(last, os.path.join(self.tmp, "m"))
+        self.assertEqual(self.replies(sock), [attributes(last)[b"21"]])
+        deadline = time.monotonic() + 5
+        while not any(b"Ignoring malformed query from (unknown)" in m for m in log.messages):
+            self.assertLess(time.monotonic(), deadline, log.messages)
+            time.sleep(0.05)
+
+    def test_module_that_changes_the_serial(self):
+        """A "script in" of the module sets another serial: mavisd answers with the serial of the client request."""
+        path = self.start_mavisd(script='script in { set $SERIAL = "changed" }')
+        sock = self.client()
+        for serial in (b"s1", b"s2"):
+            with self.subTest(serial=serial):
+                sock.sendto(request(serial), path)
+                self.assertEqual(self.replies(sock), [serial])
+
+    def test_client_path_that_fills_sun_path(self):
+        """A client path of 108 bytes has no NUL in sun_path: Linux gives recvfrom() a length one byte above
+        sizeof(struct sockaddr_un), and sendto() refuses that length."""
+        path = self.start_mavisd()
+        name = os.path.join(self.tmp, "c" * (108 - len(self.tmp) - 1)).encode()
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.addCleanup(sock.close)
+        # Python binds no unix path of 108 bytes
+        libc = ctypes.CDLL(None, use_errno=True)
+        addr = ctypes.create_string_buffer(struct.pack("=H", socket.AF_UNIX) + name, 110)
+        self.assertEqual(libc.bind(sock.fileno(), addr, 110), 0, os.strerror(ctypes.get_errno()))
+        length = ctypes.c_uint(ctypes.sizeof(addr) + 16)
+        libc.getsockname(sock.fileno(), ctypes.create_string_buffer(length.value), ctypes.byref(length))
+        self.assertEqual(length.value, 111)
+        sock.sendto(request(b"full-path"), path)
+        self.assertEqual(self.replies(sock), [b"full-path"])
+
+    def test_two_clients_with_the_same_serial(self):
+        """Two clients send requests with the same serial; the back-end answers the first one after 1 s.
+
+        mavisd calls the module without an event loop, so it ends one request before it reads the next: each client
+        gets the answer to its own request.
+        """
+        for module, mode in (("external", "plain"), ("external-mt", "mt")):
+            if module == "external-mt" and not HAVE_EXTERNAL_MT:
+                continue
+            with self.subTest(module=module):
+                self.tmp = short_tmp(self)
+                path = self.start_mavisd(module=module, backend=SLOW_ECHO_BACKEND, args=mode)
+                clients = [self.client("a"), self.client("b")]
+                for sock, user in zip(clients, (b"slow", b"fast")):
+                    sock.sendto(request(b"same", user=user), path)
+                for sock, user in zip(clients, (b"slow", b"fast")):
+                    sock.settimeout(self.FIRST_REPLY_WAIT)
+                    self.assertEqual(attributes(sock.recv(0x20000)).get(b"4"), user)
+
+    def test_remote_module_without_a_local_address(self):
+        """tac_plus-ng through mavisd without "local address": mavisd answers to the autobind address of each daemon."""
+        server = f'path = "{self.start_mavisd()}"'
+        daemons = [self.start_daemon(remote_module(server)) for _ in range(2)]
+        for d in daemons:
+            with d.connect(timeout=15.0) as c:
+                self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+
+    def preload(self, name, source):
+        """<tmp>/<name>.so, built from source for LD_PRELOAD; the test skips without a C compiler."""
+        cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+        if not cc:
+            self.skipTest("no C compiler for the wrapper")
+        lib = os.path.join(self.tmp, name + ".so")
+        with open(lib[:-3] + ".c", "w") as f:
+            f.write(source)
+        subprocess.run([cc, "-shared", "-fPIC", "-o", lib, lib[:-3] + ".c", "-ldl"], check=True)
+        return lib
+
+    def test_listener_after_a_failed_epoll_change(self):
+        """The epoll watch of the listener fails once: mavisd watches the socket again and reads the requests."""
+        lib = self.preload("failing_calls", FAILING_CALLS)
+        count = os.path.join(self.tmp, "failing_calls")
+        # FAILING_CALLS of test_process: the first watch of a unix socket with a path fails in mavisd, a child of this
+        # process; a gcc build: the wrapper comes before libasan
+        with asan_options("verify_asan_link_order=0"):
+            path = self.start_mavisd(env={"IO_POLL_MECHANISM": "4", "LD_PRELOAD": lib, "FAIL": "unix",
+                                          "FAIL_IN": "spawnd", "FAIL_AFTER": "0", "FAIL_TIMES": "1",
+                                          "FAIL_PARENT": str(os.getpid()), "FAIL_COUNT": count,
+                                          "FAIL_CALLS": count + ".calls", "FAIL_MOD_DELAY": "0"})
+        sock = self.client()
+        sock.sendto(request(b"s1"), path)
+        self.assertEqual(self.replies(sock), [b"s1"])
+        self.assertEqual(os.path.getsize(count), 1)
+
+    def cleanup_failure(self, at_end, env=None):
+        """The failure of the cleanup of a test that gets a reply from mavisd and then calls at_end(mavisd)."""
+        class Test(Mavisd):
+            def runTest(inner):
+                path = inner.start_mavisd(env=env)
+                sock = inner.client()
+                sock.sendto(request(b"s1"), path)
+                inner.assertEqual(inner.replies(sock), [b"s1"])
+                at_end(inner.mavisd)
+
+        test, result = Test(), unittest.TestResult()
+        test.run(result)
+        if test._files:
+            self.addCleanup(shutil.rmtree, test._files, True)
+        (failure,) = [text for _, text in result.errors + result.failures]
+        return failure
+
+    def test_cleanup_after_another_exit_code(self):
+        """mavisd ends with another exit code than 0 after the last reply: the test fails."""
+        failure = self.cleanup_failure(lambda p: (p.kill(), p.wait()))
+        self.assertIn("(-9, False, []) != (0, False, [])", failure)
+
+    def test_cleanup_of_a_mavisd_that_does_not_end(self):
+        """mavisd does not end after SIGTERM: the cleanup kills it and its back-end, and the test fails."""
+        backends = {}
+
+        def stop(p):
+            backends.update(children(p.pid))
+            self.addCleanup(kill_alive, backends)
+            # a stopped back-end does not read the end of its input: only the kill ends it
+            for pid in [*backends, p.pid]:
+                sigstop(pid)
+
+        with mock.patch(f"{__name__}.MAVISD_STOP_WAIT", 1):
+            failure = self.cleanup_failure(stop)
+        self.assertIn("(-9, True, []) != (0, False, [])", failure)
+        self.assertNotEqual(backends, {})
+        deadline = time.monotonic() + 10
+        while any(alive(pid, st[2]) for pid, st in backends.items()):
+            self.assertLess(time.monotonic(), deadline, "a back-end is still there")
+            time.sleep(0.05)
+
+    @unittest.skipUnless(os.path.exists(os.path.join(prefix(), "sbin", "mavisd"))
+                         and "address" in sanitizers("sbin/mavisd"), "a mavisd without ASan")
+    def test_cleanup_after_a_sanitizer_report(self):
+        """ASan reports a double free at the exit of mavisd: the failure of the test has the report."""
+        lib = self.preload("double_free", DOUBLE_FREE_AT_EXIT)
+        with asan_options("verify_asan_link_order=0"):
+            failure = self.cleanup_failure(lambda p: None, {"LD_PRELOAD": lib})
+        # the diff of the tuple from stop_mavisd() lists the report lines; the log tail has no "['"
+        self.assertRegex(failure, r"\['==\d+==ERROR: AddressSanitizer: ")
+
+
+@needs_loopback_net
+class RemoteSerial(DaemonTestCase):
+    """Two requests with the same serial: each gets the reply to its own request."""
+
+    CONFIG = None
+
+    def test_requests_with_the_same_serial(self):
+        """A "script in" sets one serial for each request; the peer answers the second request first.
+
+        Before, the second request did not get into the retransmit tree: the first reply went to the first request,
+        and the second request did not end.
+        """
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", 0))
+        self.addCleanup(sock.close)
+        sock.settimeout(15)
+        serials = []
+
+        def serve():
+            got = []
+            while len(got) < 2:
+                data, addr = sock.recvfrom(65536)
+                got.append((attributes(data), addr))
+            for av, addr in reversed(got):
+                serials.append(av[b"21"])
+                av.update({b"6": b"ACK" if av[b"4"] == b"bob" else b"NAK", b"47": b"admins"})
+                sock.sendto(b"".join(b"%s %s\n" % kv for kv in av.items()), addr)
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        self.addCleanup(t.join, 15)
+        options = 'script in { set $$SERIAL = "same" }\n\t\ttimeout = 10\n\t\ttries = 1'
+        d = self.start_daemon(remote_module(f"address = 127.0.0.1 port = {sock.getsockname()[1]}", options=options))
+
+        def login(user):
+            try:
+                with d.connect(timeout=20.0) as c:
+                    return c.pap(user, "pw").status_name
+            except TimeoutError:
+                return "no reply"
+
+        self.assertEqual(concurrently(login, ["alice", "bob"]), ["FAIL", "PASS"])
+        t.join(15)
+        self.assertEqual(len(serials), 2)
+        self.assertEqual(len(set(serials)), 2, serials)
+
+
+    def test_request_without_a_serial(self):
+        """A "script in" unsets the serial: the module gives the request a new one, also without an event loop."""
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", 0))
+        self.addCleanup(sock.close)
+        sock.settimeout(0.2)
+        stop = threading.Event()
+        serials = []
+
+        def serve():
+            while not stop.is_set():
+                try:
+                    data, addr = sock.recvfrom(65536)
+                except TimeoutError:
+                    continue
+                av = attributes(data)
+                serials.append(av.get(b"21"))
+                av.update({b"6": b"ACK", b"47": b"admins"})
+                sock.sendto(b"".join(b"%s %s\n" % kv for kv in av.items()), addr)
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        self.addCleanup(t.join)
+        self.addCleanup(stop.set)
+        options = "script in { unset $$SERIAL }\n\t\ttimeout = 5\n\t\ttries = 1"
+        server = f"address = 127.0.0.1 port = {sock.getsockname()[1]}"
+        d = self.start_daemon(remote_module(server, options=options))
+        with d.connect(timeout=15.0) as c:
+            self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+        # mavistest calls the module without an event loop
+        module = remote_module(server, options=options.replace("$$", "$")).split(BACKEND)[0]
+        cfg = self.scratch_file("mavistest.cfg", "id = test {" + module + "}\n")
+        p = subprocess.run([os.path.join(prefix(), "bin", "mavistest"), cfg, "test", "TACPLUS", "alice", "pw"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=30, env=sanitizer_env(),
+                           check=False)
+        self.assertRegex(p.stderr.decode(errors="replace"), r"\nOutput attribute-value-pairs:\n(.*\n)*RESULT +ACK\n")
+        self.assertEqual(p.returncode, 0, p.stderr.decode(errors="replace")[-2000:])
+        self.assertEqual(len(serials), 2)
+        self.assertNotIn(None, serials)
+
+
+class RemoteOptions(DaemonTestCase):
+    """The parser refuses values of "tries", "rebalance" and "timeout" that the remote module cannot use."""
+
+    CONFIG = None
+
+    def parse(self, options):
+        body = remote_module("address = 127.0.0.1 port = 9", options=options)
+        return parse_only(self.scratch_file("remote.cfg", config.render(body=body)))
+
+    def test_values_out_of_range(self):
+        for option, value in (("tries", "-1"), ("tries", "-2147483648"), ("rebalance", "-1"), ("timeout", "0"),
+                              ("timeout", "-5"), ("timeout", "2147484")):
+            with self.subTest(option=option, value=value):
+                code, out = self.parse(f"{option} = {value}")
+                self.assertNotEqual(code, 0, out)
+                self.assertIn(option, out)
+                self.assertIn(f"but got {value}", out)
+
+    def test_values_in_range(self):
+        for option, value in (("tries", "0"), ("tries", "1"), ("rebalance", "0"), ("rebalance", "5"), ("timeout", "1"),
+                              ("timeout", "2147483")):
+            with self.subTest(option=option, value=value):
+                code, out = self.parse(f"{option} = {value}")
+                self.assertEqual(code, 0, out)

@@ -2780,9 +2780,9 @@ class CachedUserRealm(DaemonTestCase):
         self.assertEqual(self.sent_after_the_end(module, requests), ["AUTH"])
 
     def test_password_change_of_an_ended_session_with_the_lowest_try_count(self):
-        """tries = -2147483648: the end of the session does not compute a try count below it."""
+        """tries = 0 (no limit), the lowest value that the parser takes: the end of the session ends the request."""
         state = {"password": b"apw", "drop": ("CHPW",)}
-        module, requests = self.remote_peer(state, tries=-2147483648)
+        module, requests = self.remote_peer(state, tries=0)
         backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
         d = self.start_daemon("\tmavis cache timeout = 120\n" + module + backend + PERMIT + CONNECTION_LOG)
         with d.connect() as c:

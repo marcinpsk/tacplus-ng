@@ -67,6 +67,7 @@ struct context {
 };
 
 void udp_error(struct context *, int);
+void rcvr_watch(struct context *);
 void client_io(struct context *, int);
 struct context *new_context(struct io_context *);
 void setup_signals(void);

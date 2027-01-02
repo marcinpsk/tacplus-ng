@@ -38,6 +38,7 @@ static void usage(void)
 struct query {
     char *serial;
     sockaddr_union sa;
+    socklen_t salen;
     int fd;
     u_int serial_crc;
 };
@@ -61,15 +62,16 @@ static unsigned long long counter_answered = 0, counter_p_answered = 0;
 static unsigned long long counter_expired = 0, counter_p_expired = 0;
 static unsigned long long counter_err = 0, counter_p_err = 0;
 
-static void mavis_io(struct context *ctx)
+// app_ctx: the query of client_io(); the answer can have another serial (a "script in" can change it)
+static void mavis_io(struct query *app_ctx)
 {
     av_ctx *avc = NULL;
     struct query *q;
+    struct context *ctx;
     rb_node_t *r;
-    char *serial;
 
-    Debug((DEBUG_PROC, "mavis_io %p\n", ctx));
-    switch (mavis_recv(mcx, &avc, ctx)) {
+    Debug((DEBUG_PROC, "mavis_io %p\n", app_ctx));
+    switch (mavis_recv(mcx, &avc, app_ctx)) {
     case MAVIS_FINAL:
 	break;
     case MAVIS_TIMEOUT:
@@ -78,14 +80,7 @@ static void mavis_io(struct context *ctx)
 	return;
     }
 
-    if (!(serial = av_get(avc, AV_A_SERIAL)))
-	return;
-
-    q = alloca(sizeof(struct query));
-    q->serial = serial;
-    q->serial_crc = crc32_update(INITCRC32, (u_char *) serial, strlen(serial));
-
-    if (!(r = RB_search(deferred_by_serial, q)))
+    if (!(r = RB_search(deferred_by_serial, app_ctx)))
 	return;
 
     q = RB_payload(r, struct query *);
@@ -95,10 +90,11 @@ static void mavis_io(struct context *ctx)
 	av_unset(avc, AV_A_PASSWORD);
 	av_unset(avc, AV_A_DBPASSWORD);
     }
+    av_set(avc, AV_A_SERIAL, q->serial);
 
     ctx = io_get_ctx(io, q->fd);
 /* Send answer to client */
-    av_send(avc, q->fd, &q->sa, ctx->blowfish);
+    av_send(avc, q->fd, &q->sa, q->salen, ctx->blowfish);
 
 /* Remove query from deferred queue */
     RB_delete(deferred_by_serial, r);
@@ -109,16 +105,23 @@ static void mavis_io(struct context *ctx)
     return;
 }				/* if */
 
+// the address of a client for a log line; su_ntoa() gives NULL, for example for an unbound unix socket
+static char *client_ntoa(sockaddr_union * sa, char *buf, size_t len)
+{
+    char *s = su_ntoa(sa, buf, len);
+    return s ? s : "(unknown)";
+}
+
 void client_io(struct context *ctx, int cur)
 {
 /* We have incoming data. */
     char *serial;
     int res;
-    ssize_t buflen;
     sockaddr_union sa;
-    socklen_t sinlen = (socklen_t) sizeof(sockaddr_union);
+    socklen_t sinlen;
     char *avt;
-    char buf[BUFSIZE_MAVIS];
+    av_datagram buf;
+    char ibuf[sizeof(sockaddr_union)];	// su_ntoa() of a unix path too
     av_ctx *avc;
     static struct query *q = NULL;
 
@@ -128,32 +131,30 @@ void client_io(struct context *ctx, int cur)
     Debug((DEBUG_PROC, "client_io\n"));
 
 /* Receive request from client */
-    buflen = Recvfrom(cur, buf, sizeof(buf) - 1, 0, &sa.sa, &sinlen);
+    ssize_t buflen = av_recv_datagram(cur, buf, &sa, &sinlen);
     if (buflen <= 0)
 	return;
-
-    buf[buflen] = 0;
-
-/* Decode data, if neccessary */
-    if (ctx->blowfish)
-	blowfish_dec(ctx->blowfish, (a_char *) buf, buflen);
 
 /* Check client IP address */
     res = acl_check(&sa);
     if (!res) {
-	char ibuf[INET6_ADDRSTRLEN];
-	logmsg("Ignoring query from %s", su_ntoa(&sa, ibuf, (socklen_t) sizeof(ibuf)));
+	logmsg("Ignoring query from %s", client_ntoa(&sa, ibuf, sizeof(ibuf)));
 	return;
     }
 
     counter_query++, counter_p_query++;
 
     avc = av_new(NULL, NULL);
-    av_char_to_array(avc, buf, NULL);
+    // the same rules as for a reply in the remote module: a datagram that is not whole attribute lines is refused
+    if (av_datagram_to_array(avc, buf, (size_t) buflen, ctx->blowfish)) {
+	logmsg("Ignoring malformed query from %s", client_ntoa(&sa, ibuf, sizeof(ibuf)));
+	counter_err++, counter_p_err++;
+	av_free(avc);
+	return;
+    }
     serial = av_get(avc, AV_A_SERIAL);
     if (!serial) {
-	char ibuf[INET6_ADDRSTRLEN];
-	logmsg("query from %s lacks serial", su_ntoa(&sa, ibuf, (socklen_t) sizeof(ibuf)));
+	logmsg("query from %s lacks serial", client_ntoa(&sa, ibuf, sizeof(ibuf)));
 	counter_err++, counter_p_err++;
 	av_free(avc);
 	return;
@@ -163,18 +164,16 @@ void client_io(struct context *ctx, int cur)
     q->serial_crc = crc32_update(INITCRC32, (u_char *) serial, strlen(serial));
 
     if (RB_search(deferred_by_serial, q)) {
-	char ibuf[INET6_ADDRSTRLEN];
 	Debug((DEBUG_PROC, "Duplicate detected\n"));
-	logmsg("Ignoring duplicate query from %s (backlog: %d)", su_ntoa(&sa, ibuf, (socklen_t) sizeof(ibuf)), backlog);
+	logmsg("Ignoring duplicate query from %s (backlog: %d)", client_ntoa(&sa, ibuf, sizeof(ibuf)), backlog);
 	counter_retry++, counter_p_retry++;
 	av_free(avc);
 	return;
     }
 
     if (av_get(avc, AV_A_RESULT)) {
-	char ibuf[INET6_ADDRSTRLEN];
 	Debug((DEBUG_PROC, "AV_A_RESULT already set. Spoofing?\n"));
-	logmsg("Ignoring query with pre-set result code " "from %s (backlog: %d)", su_ntoa(&sa, ibuf, (socklen_t) sizeof(ibuf)), backlog);
+	logmsg("Ignoring query with pre-set result code " "from %s (backlog: %d)", client_ntoa(&sa, ibuf, sizeof(ibuf)), backlog);
 	counter_err++, counter_p_err++;
 	av_free(avc);
 	return;
@@ -190,12 +189,15 @@ void client_io(struct context *ctx, int cur)
 
     av_setcb(avc, (void *) mavis_io, (void *) q);
 
+    // a "script in" of a module can change or unset the serial: the client finds its answer by the serial it sent
+    serial = Xstrdup(serial);
     switch (mavis_send(mcx, &avc)) {
     case MAVIS_DEFERRED:
 	Debug((DEBUG_PROC, "mavis_send yields DEFERRED\n"));
 	q->sa = sa;
+	q->salen = sinlen;
 	q->fd = cur;
-	q->serial = Xstrdup(serial);
+	q->serial = serial;
 	RB_insert(deferred_by_serial, q);
 	q = NULL;
 	backlog++;
@@ -214,24 +216,42 @@ void client_io(struct context *ctx, int cur)
 	    av_unset(avc, AV_A_PASSWORD);
 	    av_unset(avc, AV_A_DBPASSWORD);
 	}
-	av_send(avc, cur, &sa, ctx->blowfish);
+	av_set(avc, AV_A_SERIAL, serial);
+	av_send(avc, cur, &sa, sinlen, ctx->blowfish);
 	counter_answered++, counter_p_answered++;
     }
 
+    free(serial);
     av_free(avc);
 }
 
-void udp_error(struct context *ctx __attribute__((unused)), int cur)
+// watch the socket of a listener: at the start, and again after udp_error()
+void rcvr_watch(struct context *ctx)
 {
-    /*
-     * Linux sets the error flag if an UDP packet is sent to a local address
-     * not bound to a socket. We need to resolve this by clearing the socket
-     * error status.
-     *
-     */
-    int sockerr;
+    io_register(ctx->io, ctx->sock, ctx);
+    io_set_cb_i(ctx->io, ctx->sock, (void *) client_io);
+    io_set_cb_e(ctx->io, ctx->sock, (void *) udp_error);
+    io_set_cb_h(ctx->io, ctx->sock, (void *) udp_error);
+    io_set_i(ctx->io, ctx->sock);
+}
+
+static void rcvr_rewatch(struct context *ctx, int cur __attribute__((unused)))
+{
+    io_sched_pop(ctx->io, ctx);
+    rcvr_watch(ctx);
+}
+
+// SO_ERROR clears a socket error (Linux sets one for a datagram to a local address that no socket has bound); without
+// one, io_poll() could not watch the socket: watch it again after a second, not in a loop of failed watches
+void udp_error(struct context *ctx, int cur)
+{
+    int sockerr = 0;
     socklen_t sockerrlen = (socklen_t) sizeof(sockerr);
-    getsockopt(cur, SOL_SOCKET, SO_ERROR, (char *) &sockerr, &sockerrlen);
+    if (!getsockopt(cur, SOL_SOCKET, SO_ERROR, (char *) &sockerr, &sockerrlen) && sockerr)
+	return;
+    logmsg("Warning: no events for socket %d, watching it again in 1 second", cur);
+    io_unregister(ctx->io, cur);
+    io_sched_add(ctx->io, ctx, (void *) rcvr_rewatch, 1, 0);
 }
 
 struct statistics {
