@@ -42,6 +42,7 @@ import os
 import pwd
 import re
 import resource
+import secrets
 import shutil
 import signal
 import socket
@@ -11041,50 +11042,123 @@ class ChapBackend(DaemonTestCase):
 
 @unittest.skipUnless(shutil.which("perl"), "the backend is a Perl script")
 class MfaDemoBackend(DaemonTestCase):
-    """mavis_tacplus-ng-demo-mfa.pl accepts MFA when /tmp/mfa-<user>-succeeded exists, and removes that file."""
+    """mavis_tacplus-ng-demo-mfa.pl accepts MFA when MFA_DIR/mfa-<user>-succeeded exists, and removes that file.
+
+    MFA_DIR must be a directory of the user of the script without access for group and others.
+    """
 
     CONFIG = None
 
-    def login(self, user):
+    def setUp(self):
+        super().setUp()
+        self.dir = tempfile.mkdtemp(prefix="tactest-mfa-", dir=os.environ.get("TACTEST_WORKDIR"))
+        self.addCleanup(shutil.rmtree, self.dir)
+
+    def login(self, user, timeout=5.0, before=None):
+        """The status of a PAP login and the seconds that it took. Without a file, the backend waits 10 s.
+
+        before: called after the start of the daemon, right before the login.
+        """
         d = self.start_daemon("""
 	mavis module = external {
+		setenv MFA_DIR = "%s"
 		exec = "%s" "perl" "-I%s" "%s"
 	}
 	mavis mfa = yes
 	acl anyuser { permit }
 	mavis user filter = anyuser
 	user "%s" { password pap = clear pw }
-""" % (shutil.which("perl"), os.path.join(SOURCE, "mavis", "perl"),
+""" % (self.dir, shutil.which("perl"), os.path.join(SOURCE, "mavis", "perl"),
             os.path.join(SOURCE, "mavis", "perl", "mavis_tacplus-ng-demo-mfa.pl"), user) + PERMIT)
-        with d.connect() as c:
-            return c.pap(user, "pw").status_name
+        self.last = d
+        if before:
+            before()
+        start = time.monotonic()
+        with d.connect(timeout=timeout) as c:
+            return c.pap(user, "pw").status_name, time.monotonic() - start
 
-    def marker_dir(self):
-        top = tempfile.mkdtemp(prefix="mfa-", dir="/tmp")
-        self.addCleanup(shutil.rmtree, top)
-        return top
+    def failure_log(self):
+        """The authentication log after its line of the failed login (the worker writes it after the reply)."""
+        self.wait_log("authentication", "pap login failed", daemon=self.last, whole_lines=False)
+        return self.last.read_log("authentication")
+
+    def marker(self, user, directory=None):
+        path = os.path.join(directory or self.dir, f"mfa-{user}-succeeded")
+        open(path, "w").close()
+        if directory:   # rmtree removes the files in self.dir
+            self.addCleanup(lambda: os.path.exists(path) and os.unlink(path))
+        return path
 
     def test_marker_file_passes(self):
-        top = self.marker_dir()
-        marker = top + "-succeeded"
-        open(marker, "w").close()
-        self.addCleanup(lambda: os.path.exists(marker) and os.unlink(marker))
-        self.assertEqual(self.login(os.path.basename(top)[len("mfa-"):]), "PASS")
+        marker = self.marker("alice")
+        self.assertEqual(self.login("alice", timeout=20)[0], "PASS")
         self.assertFalse(os.path.exists(marker))
 
-    def test_user_name_with_a_slash_stays_in_tmp(self):
-        """A "/" in the user name named a file in a directory other than /tmp, which the backend accepted and removed.
+    def test_marker_file_that_comes_during_the_wait_passes(self):
+        path = os.path.join(self.dir, "mfa-alice-succeeded")
+        timer = threading.Timer(2, lambda: open(path, "w").close())
+        self.addCleanup(timer.cancel)
+        self.assertEqual(self.login("alice", timeout=20, before=timer.start)[0], "PASS")
+        self.assertFalse(os.path.exists(path))
+
+    def test_directory_with_mode_0300_passes(self):
+        """The script needs search and write permission on the directory, not read permission."""
+        marker = self.marker("alice")
+        os.chmod(self.dir, 0o300)
+        self.addCleanup(os.chmod, self.dir, 0o700)
+        self.assertEqual(self.login("alice", timeout=20)[0], "PASS")
+        self.assertFalse(os.path.exists(marker))
+
+    def test_nak_has_no_profile(self):
+        """The script itself: a NAK (here for a marker that unlink cannot remove) keeps no TACPROFILE of the request."""
+        os.mkdir(os.path.join(self.dir, "mfa-alice-succeeded"))
+        p = subprocess.run([shutil.which("perl"), "-I" + os.path.join(SOURCE, "mavis", "perl"),
+                            os.path.join(SOURCE, "mavis", "perl", "mavis_tacplus-ng-demo-mfa.pl")],
+                           input=b"0 TACPLUS\n4 alice\n48 { }\n49 MFA\n=\n", capture_output=True, timeout=30,
+                           check=False, env=dict(os.environ, MFA_DIR=self.dir))
+        lines = p.stdout.decode().splitlines()
+        self.assertEqual(("6 NAK" in lines, [l for l in lines if l.startswith("48 ")], lines[-1:]), (True, [], ["=0"]),
+                         (lines, p.stderr))
+
+    def test_marker_file_in_tmp_does_not_pass(self):
+        """/tmp, the directory of earlier versions, is open to all local users."""
+        user = "mfa%dx%s" % (os.getpid(), secrets.token_hex(4))    # no file of another test run matches
+        marker = self.marker(user, "/tmp")
+        self.assertEqual(self.login(user, timeout=20)[0], "FAIL")
+        self.assertTrue(os.path.exists(marker))
+
+    def test_marker_that_unlink_cannot_remove_fails(self):
+        """The file passes once: if unlink fails (here: a directory), MFA fails at once."""
+        marker = os.path.join(self.dir, "mfa-alice-succeeded")
+        os.mkdir(marker)
+        status, took = self.login("alice", timeout=20)
+        self.assertEqual(status, "FAIL")
+        self.assertLess(took, 5, "the backend waited for another file")
+        self.assertTrue(os.path.isdir(marker))
+        self.assertNotIn("backend error", self.failure_log())
+
+    def test_directory_with_access_for_others_fails(self):
+        marker = self.marker("alice")
+        os.chmod(self.dir, 0o755)
+        status, took = self.login("alice", timeout=20)
+        self.assertEqual(status, "FAIL")
+        self.assertLess(took, 5, "the backend waited for the file")
+        self.assertTrue(os.path.exists(marker), "the backend used the file")
+        # ERROR: the back-end is not configured correctly
+        self.assertIn("backend error", self.failure_log())
+
+    def test_user_name_with_a_slash_fails(self):
+        """A "/" in the user name names a file in another directory.
 
         The default "mavis user filter" refuses a "/": the test sets a filter that permits all names.
         """
-        top = self.marker_dir()
-        os.mkdir(os.path.join(top, "sub"))
-        name = os.path.basename(top)[len("mfa-"):]
-        for user in (name + "/b", name + "/sub/../b"):
+        os.mkdir(os.path.join(self.dir, "mfa-x"))
+        os.mkdir(os.path.join(self.dir, "mfa-x", "sub"))
+        for user in ("x/b", "x/sub/../b"):
             with self.subTest(user=user):
-                marker = os.path.join(top, "b-succeeded")
+                marker = os.path.join(self.dir, "mfa-x", "b-succeeded")
                 open(marker, "w").close()
-                self.assertEqual(self.login(user), "FAIL")
+                self.assertEqual(self.login(user)[0], "FAIL")
                 self.assertTrue(os.path.exists(marker))
 
 

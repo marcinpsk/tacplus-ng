@@ -10,11 +10,28 @@
 #
 # Sample configuration (tac_plus-ng/sample/tac_plus-ng-demo-database.cfg):
 #
+# The second factor of user USER passes once the file mfa-USER-succeeded is in
+# the directory MFA_DIR (default /tmp/mfa-demo). The script removes the file.
+# MFA_DIR must be a directory of the user of the script, without access for
+# group and others (mkdir -m 0700), so that no other user can create the file.
+#
 
 use lib '/usr/local/lib/mavis/';
 
 use strict;
 use Mavis;
+use Fcntl qw(:mode);
+
+my $mfadir = $ENV{'MFA_DIR'} // "/tmp/mfa-demo";
+# without the slash at the end: "dir/" follows a symbolic link
+$mfadir =~ s{(?<=.)/+\z}{};
+
+# True if $mfadir is a directory of the script user without access for group and others
+sub private_dir() {
+	# lstat, not open: a directory with mode 0300 works too
+	my @st = lstat($mfadir);
+	return @st && S_ISDIR($st[2]) && $st[4] == $> && (S_IMODE($st[2]) & 077) == 0;
+}
 
 $| = 1;
 
@@ -52,20 +69,23 @@ while ($in = <>) {
 		$V[AV_A_USER_RESPONSE] = "MFA failed";
 		goto fail;
 	}
+	unless (private_dir()) {
+		print STDERR "mavis_tacplus-ng-demo-mfa.pl: $mfadir is not a directory of uid $> without access for group and others\n";
+		goto fatal;
+	}
 
-	my $mfafile = "/tmp/mfa-$V[AV_A_USER]-succeeded";
+	my $mfafile = "$mfadir/mfa-$V[AV_A_USER]-succeeded";
 	for (my $i = 0; $i < $max; $i++) {
-		if (-f $mfafile) {
-			unlink $mfafile;
+		# one use only: the file passes only if unlink removes it
+		if (unlink $mfafile) {
 			$V[AV_A_RESULT] = AV_V_RESULT_OK;
 			last;
 		}
-		if ($i == $max - 1) {
-			$V[AV_A_RESULT] = AV_V_RESULT_FAIL;
+		if ($i == $max - 1 || !$!{ENOENT}) {
 			$V[AV_A_USER_RESPONSE] = "MFA failed";
-		} else {
-			sleep 1;
+			goto fail;
 		}
+		sleep 1;
 	}
 
 	$result = MAVIS_FINAL;
