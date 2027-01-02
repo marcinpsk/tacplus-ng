@@ -108,7 +108,7 @@ static int udp_bind(mavis_ctx * mcx)
     sockaddr_union su = *mcx->local_addr;
     socklen_t len = su_len(&su);
 #ifdef DEBUG
-    char buf[sizeof(sockaddr_union)];
+    char buf[SU_NTOA_MAX];
 #endif
 
 #ifdef AF_UNIX
@@ -126,7 +126,7 @@ static int udp_bind(mavis_ctx * mcx)
     }
 #endif
 
-    Debug((DEBUG_MAVIS, "+ %s (%s:%u)\n", __func__, su_ntoa(&su, buf, (int) sizeof(buf)), (unsigned) su_get_port(&su)));
+    Debug((DEBUG_MAVIS, "+ %s (%s:%u)\n", __func__, su_ntoa_log(&su, buf, sizeof(buf)), (unsigned) su_get_port(&su)));
 
     if ((s = su_socket(su.sa.sa_family, SOCK_DGRAM, 0)) < 0) {
 	Debug((DEBUG_MAVIS, "- %s: socket() failed\n", __func__));
@@ -507,6 +507,16 @@ static int mavis_cancel_in(mavis_ctx * mcx, void
     return result;
 }
 
+// the application callback has its own type: sanitizer-ignorelist.txt lists this function for -fsanitize=function
+static void answer_outgoing(mavis_ctx * mcx)
+{
+    rb_node_t *r;
+    while ((r = RB_first(mcx->outgoing))) {
+	struct query *qp = RB_payload(r, struct query *);
+	((void (*)(void *)) qp->ac->app_cb) (qp->ac->app_ctx);
+    }
+}
+
 static void retransmit(struct query *q, int fd __attribute__((unused)))
 {
     struct remote_addr_s *rat, *ra;
@@ -516,19 +526,14 @@ static void retransmit(struct query *q, int fd __attribute__((unused)))
     if (++q->tries == q->mcx->tries || q->last) {
 	rb_node_t *r;
 	if ((r = RB_search(q->mcx->retransmit, q))) {
-	    rb_tree_t *out;
 	    struct query *qp = RB_payload(r, struct query *);
 	    // the decrement above already counts the end of the last copy
 	    io_sched_pop(qp->mcx->io, qp);
 	    RB_search_and_delete(q->mcx->retransmit_by_app_ctx, qp);
 	    RB_delete(qp->mcx->retransmit, r);
 	    q->result = MAVIS_TIMEOUT;
-	    out = qp->mcx->outgoing;
-	    RB_insert(out, qp);
-	    while ((r = RB_first(out))) {
-		qp = RB_payload(r, struct query *);
-		((void (*)(void *)) qp->ac->app_cb) (qp->ac->app_ctx);
-	    }
+	    RB_insert(qp->mcx->outgoing, qp);
+	    answer_outgoing(qp->mcx);
 	}
     } else {
 	io_sched_renew(q->mcx->io, q);
@@ -574,11 +579,10 @@ static int mavis_send_in(mavis_ctx * mcx, av_ctx ** ac)
 	u_long backlog_max = 0;
 	u_long backlog_max_p = 0;
 	for (rat = mcx->remote_addr; rat; rat = rat->next) {
-	    char buf[INET6_ADDRSTRLEN];
-	    su_ntoa(&rat->sa, buf, (socklen_t) sizeof(buf));
+	    char buf[SU_NTOA_MAX];
 	    logmsg
 		("STAT %s: [%s]:%d O=%llu I=%llu B=%lu "
-		 "o=%llu i=%llu b=%lu", MAVIS_name, buf,
+		 "o=%llu i=%llu b=%lu", MAVIS_name, su_ntoa_log(&rat->sa, buf, sizeof(buf)),
 		 su_get_port(&rat->sa), rat->count_s, rat->count_r, rat->backlog_max, rat->count_s_p, rat->count_r_p, rat->backlog_max_p);
 	    count_s += rat->count_s;
 	    count_r += rat->count_r;
@@ -604,34 +608,34 @@ static int mavis_send_in(mavis_ctx * mcx, av_ctx ** ac)
     if (mcx->rebalance && ++mcx->request_count > mcx->rebalance)
 	for (mcx->request_count = 0, rat = mcx->remote_addr; rat; rat = rat->next)
 	    rat->backlog = 0;
+    if (!mcx->remote_addr) {
+	logmsg("Warning: no remote connection endpoint available");
+	Debug((DEBUG_MAVIS, "- %s = %d (no server)\n", __func__, MAVIS_IGNORE));
+	return MAVIS_IGNORE;
+    }
     if (mcx->io) {
 	int result;
 	for (ra = rat = mcx->remote_addr; rat; rat = rat->next)
 	    if (ra->backlog > rat->backlog)
 		ra = rat;
-	if (ra) {
-	    u_int serial_crc = unique_serial(mcx, *ac);
-	    ra->count_s++, ra->count_s_p++;
-	    result = av_send(*ac, udp_sock(mcx), &ra->sa, su_len(&ra->sa), ra->blowfish);
-	    if (result == MAVIS_DEFERRED) {
-		struct query *q = Xcalloc(1, sizeof(struct query));
-		q->mcx = mcx;
-		q->ra = ra;
-		q->ac = *ac;
-		*ac = NULL;
-		q->serial_crc = serial_crc;
-		io_sched_add(mcx->io, q, (void *) retransmit, mcx->timeout, 0);
-		RB_insert(mcx->retransmit, q);
-		RB_insert(mcx->retransmit_by_app_ctx, q);
-		ra->backlog++, q->counted = 1;
-		if (ra->backlog_max < ra->backlog)
-		    ra->backlog_max = ra->backlog;
-		if (ra->backlog_max_p < ra->backlog)
-		    ra->backlog_max_p = ra->backlog;
-	    }
-	} else {
-	    logmsg("Warning: no remote connection endpoint available");
-	    result = MAVIS_IGNORE;
+	u_int serial_crc = unique_serial(mcx, *ac);
+	ra->count_s++, ra->count_s_p++;
+	result = av_send(*ac, udp_sock(mcx), &ra->sa, su_len(&ra->sa), ra->blowfish);
+	if (result == MAVIS_DEFERRED) {
+	    struct query *q = Xcalloc(1, sizeof(struct query));
+	    q->mcx = mcx;
+	    q->ra = ra;
+	    q->ac = *ac;
+	    *ac = NULL;
+	    q->serial_crc = serial_crc;
+	    io_sched_add(mcx->io, q, (void *) retransmit, mcx->timeout, 0);
+	    RB_insert(mcx->retransmit, q);
+	    RB_insert(mcx->retransmit_by_app_ctx, q);
+	    ra->backlog++, q->counted = 1;
+	    if (ra->backlog_max < ra->backlog)
+		ra->backlog_max = ra->backlog;
+	    if (ra->backlog_max_p < ra->backlog)
+		ra->backlog_max_p = ra->backlog;
 	}
 
 	Debug((DEBUG_MAVIS, "- %s = %d (async)\n", __func__, result));
@@ -721,15 +725,12 @@ static void mavis_io(mavis_ctx * mcx, int cur __attribute__((unused)))
 		uncount(qp);
 		qp->result = MAVIS_FINAL;
 		Debug((DEBUG_MAVIS, "%s:%d\n", __FILE__, __LINE__));
-		while ((r = RB_first(mcx->outgoing))) {
-		    qp = RB_payload(r, struct query *);
-		    ((void (*)(void *)) qp->ac->app_cb) (qp->ac->app_ctx);
-		}
+		answer_outgoing(mcx);
 	    }
 	}
     } else {
-	char buf[INET6_ADDRSTRLEN];
-	logmsg("Alert: reply from unknown peer %s:%u", su_ntoa(&sa, buf, (socklen_t) sizeof(buf)), (u_int) su_get_port(&sa));
+	char buf[SU_NTOA_MAX];
+	logmsg("Alert: reply from unknown peer %s:%u", su_ntoa_log(&sa, buf, sizeof(buf)), (u_int) su_get_port(&sa));
     }
     av_free(ac);
     DebugOut(DEBUG_MAVIS);

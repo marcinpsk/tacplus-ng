@@ -18,11 +18,11 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
-from tactest import (LINUX, DaemonTestCase, Stub, Syslog, concurrently, config, cpu_bound_connection, detect,
+from tactest import (LINUX, SOURCE, DaemonTestCase, Stub, Syslog, concurrently, config, cpu_bound_connection, detect,
                      needs_loopback_net, needs_syslog, prefix, syslog_outside, tacacs)
 from tactest.daemon import alive, children, parse_only, sanitizer_env, sanitizers, sigstop
 import test_mavis
-from test_mavis import BACKEND, PERMIT, TEE_IDS, worker_leaks
+from test_mavis import BACKEND, CISCO_VENDOR, DACL_NAS, DACL_SECRET, PERMIT, TEE_IDS, VENDOR_SPECIFIC, worker_leaks
 from test_process import FAILING_CALLS
 
 # answers ACK with TACMEMBER admins and a MEMBEROF that a deny rule matches, in a form the wire format cannot
@@ -2700,3 +2700,160 @@ class RemoteOptions(DaemonTestCase):
             with self.subTest(option=option, value=value):
                 code, out = self.parse(f"{option} = {value}")
                 self.assertEqual(code, 0, out)
+
+
+def mavistest_run(cfg, password="pw"):
+    """mavistest with cfg for alice; the exit code and the standard error."""
+    p = subprocess.run([os.path.join(prefix(), "bin", "mavistest"), cfg, "test", "TACPLUS", "alice", password],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60, env=sanitizer_env(), check=False)
+    return p.returncode, p.stderr.decode(errors="replace")
+
+
+def wait_for_message(test, log, text, timeout=10):
+    deadline = time.monotonic() + timeout
+    while not any(text in m for m in log.messages):
+        test.assertLess(time.monotonic(), deadline, log.messages[-20:])
+        time.sleep(0.05)
+    return [m for m in log.messages if text in m]
+
+
+@unittest.skipUnless(os.path.exists(os.path.join(prefix(), "bin", "mavistest")), "no installed mavistest")
+class RemoteWithoutServer(DaemonTestCase):
+    """A remote module without a server (none in the configuration, or none that resolves) sends no request."""
+
+    CONFIG = None
+
+    def test_without_an_event_loop(self):
+        """mavistest calls the module without an event loop. Before, the module took the NULL server and stopped."""
+        cfg = self.scratch_file("mavistest.cfg", "id = test {\n\tmavis module = remote { }\n}\n")
+        start = time.monotonic()
+        code, err = mavistest_run(cfg)
+        self.assertEqual(code, 0, err[-2000:])
+        self.assertNotIn("Output attribute-value-pairs", err)
+        self.assertLess(time.monotonic() - start, 5, "mavistest waited for a reply")
+
+
+@unittest.skipUnless(LINUX, "unix socket paths of 45 bytes and more in /tmp")
+class RemoteLogAddresses(UnixPeer, DaemonTestCase):
+    """The log lines of the remote module name a unix path that is longer than an IPv6 address."""
+
+    CONFIG = None
+
+    def setUp(self):
+        super().setUp()
+        self.tmp = short_tmp(self)
+
+    @needs_syslog
+    @unittest.skipUnless(os.path.exists(os.path.join(prefix(), "sbin", "mavisd")), "no installed mavisd")
+    def test_stat_line(self):
+        """mavisd sends LOGSTATS through the module each second: the STAT line of the server has its path.
+
+        Before, the line had the bytes of a buffer that su_ntoa() did not fill.
+        """
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        path = os.path.join(self.tmp, "s" * 50)
+        self.assertGreater(len(path), 45)
+        cfg = self.scratch_file("mavisd.cfg", f"""id = mavisd {{
+	listen = {{ path = "{self.tmp}/m" }}
+	stat period = 1
+	mavis module = remote {{ server {{ path = "{path}" }} }}
+}}
+""")
+        run_mavisd(self, cfg, self.tmp)
+        (line,) = wait_for_message(self, log, b"STAT remote: [")[:1]
+        self.assertIn(b"STAT remote: [%s]:0 " % path.encode(), line)
+
+    @needs_syslog
+    @unittest.skipIf(os.environ.get("TACTEST_DEBUG"), "with a debug mask, the worker logs to stderr")
+    def test_reply_from_an_unknown_peer(self):
+        """A datagram that does not come from a server: the log line names its long path, or an unknown sender.
+
+        Before, su_ntoa() gave NULL for both, and the line passed it for %s.
+        """
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        d = self.start_daemon(remote_module(f'path = "{self.unix_peer()}"', local=f"{self.tmp}/l"))
+        with d.connect(timeout=15.0) as c:
+            self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
+        (local,) = [f for f in os.listdir(self.tmp) if f.startswith("l.")]
+        stray = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.addCleanup(stray.close)
+        long_path = os.path.join(self.tmp, "u" * 50)
+        stray.bind(long_path)
+        stray.sendto(request(b"stray"), os.path.join(self.tmp, local))
+        wait_for_message(self, log, b"Alert: reply from unknown peer %s:0" % long_path.encode())
+        unbound = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.addCleanup(unbound.close)
+        unbound.sendto(request(b"unbound"), os.path.join(self.tmp, local))
+        wait_for_message(self, log, b"Alert: reply from unknown peer (unknown):0")
+
+
+@needs_loopback_net
+class RemoteTimeoutCallbacks(DaemonTestCase):
+    """A host lookup and a DACL download time out in the remote module: the timer calls the callback of each type.
+
+    Under UBSan (-fsanitize=function), a call through a pointer of another function type stops the worker.
+    """
+
+    CONFIG = None
+
+    def silent_peer(self):
+        self.peer = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.peer.bind(("127.0.0.1", 0))
+        self.addCleanup(self.peer.close)
+        return f"""
+	mavis module = remote {{
+		server {{ address = 127.0.0.1 port = {self.peer.getsockname()[1]} }}
+		timeout = 1
+		tries = 1
+	}}
+"""
+
+    USER = """
+	user alice {
+		password pap = clear alicepw
+	}
+"""
+
+    def assert_same_worker(self, d, workers, request):
+        """The peer got the request, and the worker is still there after the timeout (Linux): it did not stop."""
+        self.peer.settimeout(5)
+        self.assertEqual(attributes(self.peer.recv(65536)).get(b"49"), request)
+        self.assertEqual(d.workers(), workers)
+
+    def test_host_lookup(self):
+        d = self.start_daemon(self.silent_peer() + PERMIT + self.USER + """
+	device mavis6 {
+		address = 127.0.0.6
+		mavis backend = yes
+	}
+""")
+        workers = d.workers()
+        start = time.monotonic()
+        with d.connect(source="127.0.0.6", key="hostkey", timeout=10.0) as c:
+            # the device is not known without the lookup: the callback of the timeout closes the connection
+            with self.assertRaises(tacacs.Closed):
+                c.pap("alice", "alicepw")
+        self.assertGreater(time.monotonic() - start, 0.9, "no lookup")
+        self.assert_same_worker(d, workers, b"HOST")
+
+    def test_dacl_download(self):
+        d = self.start_daemon(f"""
+	include = "{os.path.join(SOURCE, "tac_plus-ng", "sample", "radius-dict.cfg")}"
+""" + self.silent_peer() + BACKEND + PERMIT + f"""
+	device radius-nas {{
+		address = {DACL_NAS}
+		radius.key = {DACL_SECRET}
+	}}
+""", udp=True)
+        workers = d.workers()
+        event = b"aaa:event=acl-download"
+        # the callback of the timeout rejects the download
+        r = self.radius(DACL_SECRET, daemon=d, source=DACL_NAS).access_request(
+            "#ACSACL#demoacl-00000000", "", message_authenticator=True,
+            attributes=[(VENDOR_SPECIFIC, struct.pack("!IBB", CISCO_VENDOR, 1, len(event) + 2) + event)])
+        self.assertEqual(r.code_name, "Access-Reject", r)
+        self.assert_same_worker(d, workers, b"DACL")

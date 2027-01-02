@@ -353,6 +353,12 @@ char *su_ntoa(sockaddr_union *sa, char *dst, size_t cnt)
     return NULL;
 }
 
+char *su_ntoa_log(sockaddr_union *sa, char *dst, size_t cnt)
+{
+    char *s = su_ntoa(sa, dst, cnt);
+    return s ? s : "(unknown)";
+}
+
 int su_pton_p(sockaddr_union *su, char *src, uint16_t port)
 {
     size_t l = strlen(src);
