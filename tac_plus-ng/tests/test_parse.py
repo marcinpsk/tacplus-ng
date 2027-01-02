@@ -1140,6 +1140,7 @@ class IncludeFileSize(unittest.TestCase):
         with tempfile.NamedTemporaryFile() as big:
             big.truncate(2 ** 31)
             code, out = self.parse(big.name)
+        self.assertEqual(code, 0, out)
         self.assertIn("Couldn't open %s: File too large" % big.name, out)
 
 
