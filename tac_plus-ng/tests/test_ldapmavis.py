@@ -1088,17 +1088,24 @@ class DropPeer:
             self.sock = socket.socket(socket.AF_UNIX)
             self.sock.bind(path)
             self.sock.listen()
+            # OpenBSD: shutdown() does not wake an accept() of an AF_UNIX listener, so accept() checks stopped each 0.2 s
+            self.sock.settimeout(0.2)
             self.url = "ldapi://" + urllib.parse.quote(path, safe="")
         else:
             self.sock = socket.create_server(("127.0.0.1", 0))
             self.url = f"ldap://127.0.0.1:{self.sock.getsockname()[1]}"
         self.binds = []
+        self.stopped = threading.Event()
         self.thread = accept_thread(self.accept)
 
     def accept(self):
         while True:
             try:
                 conn, _ = self.sock.accept()
+            except TimeoutError:
+                if self.stopped.is_set():
+                    return
+                continue
             except OSError:
                 return
             threading.Thread(target=self.serve, args=(conn,), name="peer", daemon=True).start()
@@ -1145,6 +1152,7 @@ class DropPeer:
             conn.close()
 
     def stop(self):
+        self.stopped.set()
         stop_listener(self.sock, self.thread)
 
 
