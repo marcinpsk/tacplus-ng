@@ -900,6 +900,7 @@ expire FTP = 0</screen>
 	concurrent authentications. Backends for <literal>radmavis-mt</literal> are
 	<literal>pammavis-mt</literal> (PAM), <literal>radmavis-mt</literal> (RADIUS) and
 	<literal>ldapmavis-mt</literal> (LDAP).</para>
+        <para><literal>ldapmavis-mt</literal> loads libldap and the MAVIS library into one process. Thus libldap must use the same TLS library as the one that you give with <literal>--with-ssl-lib</literal>. On some systems, the packaged libldap links a different TLS library (for example, on OpenBSD the package uses LibreSSL). On such a system, build OpenLDAP against the same OpenSSL, and give its directories to <literal>configure</literal> with <literal>--with-ldap-include</literal> and <literal>--with-ldap-lib</literal>. <literal>configure</literal> has no option for the directory of liblber: it looks for liblber with <literal>pkg-config</literal> first. Thus also add the <literal>lib/pkgconfig</literal> directory of that OpenLDAP build to <literal>PKG_CONFIG_PATH</literal>. If libldap uses a different TLS library, <literal>ldapmavis-mt</literal> can stop at the start.</para>
         <para>Using <literal>external-mt</literal> primarily makes sense for blocking
 	backends, in particular if the latter would wait for interaction on a secondary channel, e.g. for a push notification validation.</para>
         <screen xml:space="preserve">    mavis module = external-mt {
