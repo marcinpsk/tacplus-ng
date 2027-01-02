@@ -1605,7 +1605,8 @@ class TlsDefaultCiphers(TlsTestCase):
         """OpenSSL 3.0 and later have ECDHE-ECDSA-AES128-SHA in their default list; the daemon does not."""
         with self.assertRaises(ssl.SSLError) as cm:
             self.radsec12("ECDHE-ECDSA-AES128-SHA")
-        self.assertEqual(cm.exception.reason, "SSLV3_ALERT_HANDSHAKE_FAILURE", cm.exception)
+        # the name of reason 1040 in the OpenSSL of the client: OpenSSL 4 calls it TLS_ALERT_HANDSHAKE_FAILURE
+        self.assertIn(cm.exception.reason, ("SSLV3_ALERT_HANDSHAKE_FAILURE", "TLS_ALERT_HANDSHAKE_FAILURE"), cm.exception)
 
 
 class TlsMinVersionSniCase(TlsTestCase):
