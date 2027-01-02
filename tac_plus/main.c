@@ -170,6 +170,7 @@ static void periodics(struct context *ctx, int cur __attribute__((unused)))
     io_sched_renew_proc(ctx->io, ctx, (void *) periodics);
     process_signals();
     io_child_reap();
+    logs_probe_pipes();
 
     if (!die_when_idle && config.suicide && (config.suicide < io_now.tv_sec)) {
 	report(NULL, LOG_INFO, ~0, "Retire timeout is up. Told parent about this.");

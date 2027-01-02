@@ -717,6 +717,7 @@ void log_flush(rb_tree_t *);
 void log_write_separator(rb_tree_t *);
 void log_add(rb_tree_t **, char *, tac_realm *);
 int logs_flushed(void);
+void logs_probe_pipes(void);
 int compare_log(const void *, const void *);
 
 /* dump.c */

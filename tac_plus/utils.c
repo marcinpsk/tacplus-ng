@@ -601,6 +601,19 @@ static void log_flush_sync(struct logfile *lf)
     logwrite_sync(lf->ctx, lf->ctx->fd);
 }
 
+// Try one write to each pipe with queued records: some kernels (OpenBSD) report no write event when the reader of a full pipe is gone.
+void logs_probe_pipes(void)
+{
+    rb_node_t *rbn, *rbnext;
+    for (rbn = RB_first(config.logfiles); rbn; rbn = rbnext) {
+	struct logfile *lf = RB_payload(rbn, struct logfile *);
+	rbnext = RB_next(rbn);
+	// logwrite() can free lf->ctx; lf stays in the tree
+	if (lf->flag_pipe && lf->ctx && lf->ctx->fd > -1 && lf->ctx->buf && !lf->ctx->logwrite_retry_scheduled)
+	    logwrite(lf->ctx, lf->ctx->fd);
+    }
+}
+
 int logs_flushed(void)
 {
     rb_node_t *rbn, *rbnext;
