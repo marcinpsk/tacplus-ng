@@ -1323,6 +1323,7 @@ void fill_tls_data(mem_t *mem, struct tls_data *tls_data, X509 *cert, int san_to
 	if (cert && (san = X509_get_ext_d2i(cert, NID_subject_alt_name, NULL, NULL))) {
 	    int san_count = sk_GENERAL_NAME_num(san);
 	    tls_data->tls_peer_cert_san = mem_alloc(mem, san_count * sizeof(char *));
+	    tls_data->tls_peer_cert_san_count = 0;
 	    for (int i = 0; i < san_count; i++) {
 		GENERAL_NAME *val = sk_GENERAL_NAME_value(san, i);
 #if OPENSSL_VERSION_NUMBER < 0x40100000
@@ -1566,6 +1567,7 @@ static void accept_control_tls(struct context *ctx, int cur)
 		    int current_cn_len = 0;
 		    int san_count = sk_GENERAL_NAME_num(san);
 		    ctx->tls_data->tls_peer_cert_san = mem_alloc(ctx->mem, san_count * sizeof(char *));
+		    ctx->tls_data->tls_peer_cert_san_count = 0;
 		    for (int i = 0; i < san_count; i++) {
 			GENERAL_NAME *val = sk_GENERAL_NAME_value(san, i);
 #if OPENSSL_VERSION_NUMBER < 0x40100000
