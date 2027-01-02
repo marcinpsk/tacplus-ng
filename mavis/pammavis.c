@@ -119,31 +119,6 @@ static int check_auth(char *user, char *pass, int chpass, const char **pamerr, s
     return res;
 }
 
-// a line of stdin with its LF, at *line (*size bytes); a longer line moves to a larger buffer, and the old one is erased
-static ssize_t read_line(char **line, size_t *size)
-{
-    size_t len = 0;
-    while (1) {
-	if (len + 2 > *size) {
-	    size_t n = *size ? 2 * *size : 256;
-	    char *l = Xcalloc(1, n);
-	    if (*line) {
-		memcpy(l, *line, len);
-		memwipe(*line, *size);
-		free(*line);
-	    }
-	    *line = l, *size = n;
-	}
-	// a read per byte: no buffer keeps a copy of the request
-	if (Read(0, *line + len, 1) < 1)
-	    break;
-	if ((*line)[len++] == '\n')
-	    break;
-    }
-    (*line)[len] = 0;
-    return (ssize_t) len;
-}
-
 // the size of GIDS with the NUL; the manual names it
 #define GIDS_LEN 2048
 
@@ -271,7 +246,7 @@ int main(int argc, char **argv)
     char *line = NULL;
     size_t size = 0;
     ssize_t len;
-    while ((len = read_line(&line, &size)) > 0) {
+    while ((len = read_line_wiped(0, &line, &size)) > 0) {
 	if (!strcmp(line, "=\n")) {
 	    // the answer replaces the request: it has the pairs of the request that the answer keeps
 	    int result = answer(ac);

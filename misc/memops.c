@@ -22,6 +22,7 @@
 #define MAP_CONCEAL 0
 #endif
 #include "misc/memops.h"
+#include "misc/io.h"
 #include "mavis/log.h"
 
 int vsnprintf_buf(char **out, char *buf, size_t buf_len, const char *fmt, va_list ap)
@@ -48,6 +49,30 @@ int vsnprintf_buf(char **out, char *buf, size_t buf_len, const char *fmt, va_lis
     }
     *out = t;
     return len2;
+}
+
+ssize_t read_line_wiped(int fd, char **line, size_t *size)
+{
+    size_t len = 0;
+    while (1) {
+	if (len + 2 > *size) {
+	    size_t n = *size ? 2 * *size : 256;
+	    char *l = Xcalloc(1, n);
+	    if (*line) {
+		memcpy(l, *line, len);
+		memwipe(*line, *size);
+		free(*line);
+	    }
+	    *line = l, *size = n;
+	}
+	// a read per byte: no buffer keeps a copy of the request
+	if (Read(fd, *line + len, 1) < 1)
+	    break;
+	if ((*line)[len++] == '\n')
+	    break;
+    }
+    (*line)[len] = 0;
+    return (ssize_t) len;
 }
 
 // the one place that ends the process when the system has no memory

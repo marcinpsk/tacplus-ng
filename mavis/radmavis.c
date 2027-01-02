@@ -89,7 +89,8 @@ static void set_rc(rc_handle *rh, char *a, char *v)
 int main(int argc, char **argv)
 {
     rc_handle *rh = NULL;
-    char buf[4096], *user = NULL, *pass = NULL;
+    char msg[4096], *buf = NULL, *mavis_val = NULL, *user = NULL, *pass = NULL;
+    size_t buf_size = 0;
     int mfa = 0;
     enum { TACT_RADIUS, TACT_CHPW, TACT_OTHER } tact = TACT_RADIUS;
     VALUE_PAIR *send = NULL, *received = NULL;
@@ -199,14 +200,22 @@ int main(int argc, char **argv)
 	return ERROR_RC;
     }
 
-    // stdin without a buffer (a read per byte) keeps no copy of a request; the stdout buffer is erased after each answer
-    size_t out_size = 8192;
+    // a read per byte keeps no copy of a request; the stdout buffer is erased after each answer
+    size_t out_size = 8192, val_size = 0;
     char *out = Xcalloc(1, out_size);
-    setvbuf(stdin, NULL, _IONBF, 0);
     setvbuf(stdout, out, _IOFBF, out_size);
-    while (fgets(buf, sizeof(buf), stdin)) {
+    // a line of any length: a client can send a user name or a password of up to 65530 bytes
+    while (read_line_wiped(0, &buf, &buf_size) > 0) {
 	int mavis_attr;
-	char mavis_val[4096];
+	if (val_size < buf_size) {
+	    // mavis_val has the size of buf; the old buffer is erased
+	    if (mavis_val) {
+		memwipe(mavis_val, val_size);
+		free(mavis_val);
+	    }
+	    val_size = buf_size;
+	    mavis_val = Xcalloc(1, val_size);
+	}
 	if (2 == sscanf(buf, "%d%[^\n]\n", &mavis_attr, mavis_val) && *mavis_val) {
 	    // the password goes back with the answer, unless an MFA request succeeds
 	    if (mavis_attr != AV_A_PASSWORD)
@@ -250,23 +259,23 @@ int main(int argc, char **argv)
 		service = PW_AUTHENTICATE_ONLY;
 		rc_avpair_add(rh, &send, PW_SERVICE_TYPE, &service, -1, 0);
 #ifdef WITH_RADCLI
-		*buf = 0;
+		*msg = 0;
 #else
-		strcpy(buf, "-");	// freeradius-client clears it for a reply that passes the check, and adds "\n" to each message
+		strcpy(msg, "-");	// freeradius-client clears it for a reply that passes the check, and adds "\n" to each message
 #endif
-		result = rc_auth(rh, 0, send, &received, buf);
+		result = rc_auth(rh, 0, send, &received, msg);
 #ifndef WITH_RADCLI
-		if (!strcmp(buf, "-"))
-		    *buf = 0;
+		if (!strcmp(msg, "-"))
+		    *msg = 0;
 		else if (result != OK_RC && result != REJECT_RC)
 		    result = BADRESP_RC;	// a server sent a challenge: the TIMEOUT_RC of the next server is no backend failure
 #endif
-		if (*buf) {
+		if (*msg) {
 		    // a LF would end the line of the answer; the reader turns a CR back into a LF, as for radmavis-mt
-		    for (char *t = buf; *t; t++)
+		    for (char *t = msg; *t; t++)
 			if (*t == '\n')
 			    *t = '\r';
-		    printf("%d %s\n", AV_A_COMMENT, buf);
+		    printf("%d %s\n", AV_A_COMMENT, msg);
 		}
 		if (received && !mfa && (group_attribute_name || group_attribute > -1)) {
 		    // check for group attributes
@@ -330,8 +339,8 @@ int main(int argc, char **argv)
 	  next:
 	    fflush(stdout);
 	    memwipe(out, out_size);
-	    memwipe(buf, sizeof(buf));
-	    memwipe(mavis_val, sizeof(mavis_val));
+	    memwipe(buf, buf_size);
+	    memwipe(mavis_val, val_size);
 
 	    avpair_free_wiped(send);
 	    rc_avpair_free(received);
