@@ -44,6 +44,19 @@ class BuildTree(unittest.TestCase):
         with open(out) as f:
             return dict(line.rstrip("\n").split("=", 1) for line in f if "=" in line and not line.startswith("#"))
 
+    def pkg_config(self, top, pkg, libs, cflags):
+        """The environment of a pkg-config that gives pkg the -L options libs and the -I options cflags."""
+        bin_dir = os.path.join(top, "bin")
+        os.makedirs(bin_dir)
+        # the other packages go to the real pkg-config: a PCRE2 that only pkg-config finds stays found
+        real = shutil.which("pkg-config")
+        other = f'exec {shlex.quote(real)} "$@"' if real else "exit 1"
+        with open(os.path.join(bin_dir, "pkg-config"), "w") as f:
+            f.write(f'#!/bin/sh\ncase "$1 $2" in\n"--exists {pkg}") exit 0 ;;\n"--libs-only-L {pkg}") echo "{libs}" ;;\n'
+                    f'"--cflags-only-I {pkg}") echo "{cflags}" ;;\n*) {other} ;;\nesac\n')
+        os.chmod(os.path.join(bin_dir, "pkg-config"), 0o755)
+        return dict(os.environ, PATH=bin_dir + os.pathsep + os.environ["PATH"])
+
     def options(self, top, *args, env=None):
         """The compiler and linker options (-I, -L, rpath, -D) that configure writes, in any variable."""
         return [w for value in self.configure(top, *args, env=env).values() for w in value.split() if w.startswith("-")]
@@ -121,18 +134,8 @@ class Configure(BuildTree):
     def test_pkg_config_with_more_than_one_directory(self):
         """pkg-config gives two -L and two -I: each directory gets its -L and rpath, the system ones none."""
         top = self.tree()
-        bin_dir = os.path.join(top, "bin")
-        os.makedirs(bin_dir)
-        # the other packages go to the real pkg-config: a PCRE2 that only pkg-config finds stays found
-        real = shutil.which("pkg-config")
-        other = f'exec {shlex.quote(real)} "$@"' if real else "exit 1"
-        with open(os.path.join(bin_dir, "pkg-config"), "w") as f:
-            f.write('#!/bin/sh\ncase "$1 $2" in\n"--exists zlib") exit 0 ;;\n'
-                    '"--libs-only-L zlib") echo "-L/usr/lib -L/opt/tactest-sdk/lib" ;;\n'
-                    '"--cflags-only-I zlib") echo "-I/usr/include -I/opt/tactest-sdk/include" ;;\n'
-                    f"*) {other} ;;\nesac\n")
-        os.chmod(os.path.join(bin_dir, "pkg-config"), 0o755)
-        words = self.options(top, "tac_plus-ng", env=dict(os.environ, PATH=bin_dir + os.pathsep + os.environ["PATH"]))
+        env = self.pkg_config(top, "zlib", "-L/usr/lib -L/opt/tactest-sdk/lib", "-I/usr/include -I/opt/tactest-sdk/include")
+        words = self.options(top, "tac_plus-ng", env=env)
         self.assertIn("-L/opt/tactest-sdk/lib", words)
         self.assertIn("-I/opt/tactest-sdk/include", words)
         # the rpath
@@ -223,16 +226,8 @@ class Configure(BuildTree):
         os.makedirs(found)
         with open(os.path.join(found, "ldap.h"), "w") as f:
             f.write("typedef struct ldap LDAP;\nint ldap_connect(LDAP *);\n")
-        bin_dir = os.path.join(top, "bin")
-        os.makedirs(bin_dir)
-        real = shutil.which("pkg-config")
-        other = f'exec {shlex.quote(real)} "$@"' if real else "exit 1"
-        with open(os.path.join(bin_dir, "pkg-config"), "w") as f:
-            f.write(f'#!/bin/sh\ncase "$1 $2" in\n"--exists libcares") exit 0 ;;\n"--libs-only-L libcares") ;;\n'
-                    f'"--cflags-only-I libcares") echo "-I{found}" ;;\n*) {other} ;;\nesac\n')
-        os.chmod(os.path.join(bin_dir, "pkg-config"), 0o755)
         v = self.configure(top, f"--with-cc={CC}", f"--with-ldap-include={inc}", f"--with-ldap-lib={lib}", "mavis",
-                           env=dict(os.environ, PATH=bin_dir + os.pathsep + os.environ["PATH"]))
+                           env=self.pkg_config(top, "libcares", "", f"-I{found}"))
         self.assertIn("-DWITH_LDAP", v["DEF"].split())
         words = v["INC"].split()
         self.assertLess(words.index(f"-I{inc}"), words.index(f"-I{found}"), v["INC"])
@@ -384,6 +379,44 @@ class MavisIncludes(BuildTree):
         subprocess.run([CC, "-shared", "-fPIC", "-o", os.path.join(lib, "libldap.so"), os.path.join(lib, "ldap.c")],
                        check=True, timeout=300)
         return inc, lib
+
+    @unittest.skipUnless(CC, "no gcc or clang")
+    def test_ldapmavis_mt_uses_the_given_liblber(self):
+        """liblber comes from --with-lber-*, else from the directories of --with-ldap-*, not from pkg-config."""
+        top = self.tree()
+        ldap_inc, ldap_lib = self.ldap(top)
+        lber_inc, lber_lib = os.path.join(top, "tactest-lber", "include"), os.path.join(top, "tactest-lber", "lib")
+        found_inc, found_lib = os.path.join(top, "tactest-found", "include"), os.path.join(top, "tactest-found", "lib")
+        for inc, lib in ((ldap_inc, ldap_lib), (lber_inc, lber_lib), (found_inc, found_lib)):
+            os.makedirs(inc, exist_ok=True)
+            os.makedirs(lib, exist_ok=True)
+            open(os.path.join(inc, "lber.h"), "w").close()
+            open(os.path.join(lib, "liblber.so"), "w").close()
+        env = self.pkg_config(top, "lber", f"-L{found_lib}", f"-I{found_inc}")
+        for lber, want_inc, want_lib in (((), ldap_inc, ldap_lib),
+                                         ((f"--with-lber-include={lber_inc}", f"--with-lber-lib={lber_lib}"),
+                                          lber_inc, lber_lib)):
+            with self.subTest(lber=lber):
+                shutil.rmtree(os.path.join(top, "build"), ignore_errors=True)
+                v = self.configure(top, f"--with-cc={CC}", f"--with-ldap-include={ldap_inc}",
+                                   f"--with-ldap-lib={ldap_lib}", *lber, "mavis", env=env)
+                (mk,) = (f for f in glob.glob(os.path.join(top, "build", "Makefile.inc.*")) if not f.endswith(".bak"))
+                od = os.path.join(top, "build", os.path.basename(mk).removeprefix("Makefile.inc."), "mavis")
+                os.makedirs(od)
+                open(os.path.join(od, "token.h"), "w").close()
+                # the sources of libmavis are not in the tree: -o keeps make from building it
+                p = subprocess.run([MAKE, "-r", "-n", "-f", os.path.join(top, "mavis", "Makefile.obj"), "-C", od,
+                                    "-o", v["SHLIB_PRE"] + "mavis" + v["SHLIB_EXT"], "BASE=" + top,
+                                    "ldapmavis-mt" + v.get("EXEC_EXT", "")],
+                                   capture_output=True, text=True, timeout=300, check=False)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                (compile_line,) = (shlex.split(line) for line in p.stdout.splitlines() if "-o ldapmavis-mt.o " in line)
+                (link_line,) = (shlex.split(line) for line in p.stdout.splitlines() if "-o ldapmavis-mt " in line)
+                self.assertIn(f"-I{want_inc}", compile_line)
+                self.assertNotIn(f"-I{found_inc}", compile_line)
+                self.assertIn(f"-L{want_lib}", link_line)
+                self.assertNotIn(f"-L{found_lib}", link_line)
+                self.assertIn("-llber", link_line)
 
     @unittest.skipUnless(CC, "no gcc or clang")
     def test_backends_compile_with_their_include_directories(self):

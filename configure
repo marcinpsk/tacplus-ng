@@ -91,7 +91,7 @@ my @ALLDIRS = qw(mavis spawnd mavisd tac_plus tac_plus-ng tactester ftpd tcprela
 my $DIRS_DEFAULT = join(" ", @DIRS_DEFAULT);
 my $ALLDIRS = join(" ", @ALLDIRS);
 
-my @options = qw(pcre2 ssl zlib freeradius_client pam execinfo sctp curl ares crypto ldap radcli doc);
+my @options = qw(pcre2 ssl zlib freeradius_client pam execinfo sctp curl ares crypto ldap lber radcli doc);
 my %COMMENT;
 
 my $sbin = "sbin";
@@ -153,6 +153,10 @@ $COMMENT{"execinfo"} =
 
 $COMMENT{"ldap"} =
 "This will add \"ldapmavis-mt\" to the build, a pthread() enabled LDAP backend.
+";
+
+$COMMENT{"lber"} =
+"\"ldapmavis-mt\" also needs liblber, which comes with OpenLDAP. The ldap option implies this one, with the same directories.
 ";
 
 $COMMENT{"doc"} =
@@ -422,6 +426,13 @@ if (exists $A{"--with-ssl-lib"} && !defined $A{"--with-crypto"}) {
 	$A{"--with-crypto"} = 1;
 	$A{"--with-crypto-lib"} = $A{"--with-ssl-lib"};
 	$A{"--with-crypto-include"} = $A{"--with-ssl-include"};
+}
+
+# liblber comes with libldap: without a lber option, use the directories of the ldap option
+if (exists $A{"--with-ldap-lib"} && !defined $A{"--with-lber"}) {
+	$A{"--with-lber"} = 1;
+	$A{"--with-lber-lib"} = $A{"--with-ldap-lib"};
+	$A{"--with-lber-include"} = $A{"--with-ldap-include"};
 }
 
 foreach $a (@options) {
