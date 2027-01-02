@@ -558,7 +558,7 @@ void spawnd_parse_decls(struct sym *sym)
 	    while (sym->code != S_closebra && sym->code != S_eof) {
 		switch (sym->code) {
 		case S_exec:{
-			char tmp[1024];
+			char tmp[MAX_INPUT_LINE_LEN];
 			sym_get(sym);
 			parse(sym, S_equal);
 			ostypef(sym->buf, tmp, sizeof(tmp));

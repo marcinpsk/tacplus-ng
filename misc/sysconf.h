@@ -477,6 +477,7 @@
 # define random_bytes(buf, len) (arc4random_buf((buf), (len)), 0)
 #else
 # include <stddef.h>
+# include <errno.h>
 # include <fcntl.h>
 # include <unistd.h>
 static inline int random_bytes(void *buf, size_t len)
@@ -489,8 +490,13 @@ static inline int random_bytes(void *buf, size_t len)
     if (fd < 0)
 	return -1;
     ssize_t n = read(fd, buf, len);
+    // the errno of the read, not of getentropy() or close(); EIO for a short read
+    int e = n < 0 ? errno : EIO;
     close(fd);
-    return n == (ssize_t) len ? 0 : -1;
+    if (n == (ssize_t) len)
+	return 0;
+    errno = e;
+    return -1;
 }
 #endif
 /*******************************************************************************
