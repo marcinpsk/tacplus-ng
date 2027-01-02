@@ -28,6 +28,7 @@ from tactest import (
     SOURCE,
     DaemonTestCase,
     features,
+    ipv6_available,
     needs_loopback_net,
     radius,
     tactester,
@@ -1138,6 +1139,22 @@ id = tactester {
             server.settimeout(5)
             _, source = server.recvfrom(4096)
         self.assertEqual(source, (self.ADDRESS, port))
+
+    def test_request_without_a_source_address(self):
+        """Without "source address" the system picks the source: tactester bound an AF_UNSPEC address."""
+        for family, address in ((socket.AF_INET, self.ADDRESS), (socket.AF_INET6, "::1")):
+            with self.subTest(address=address):
+                if family == socket.AF_INET6 and not ipv6_available():
+                    self.skipTest("no IPv6 loopback")
+                with socket.socket(family, socket.SOCK_DGRAM) as server, tempfile.TemporaryDirectory() as tmp:
+                    server.bind((address, 0))
+                    client = self.CLIENT.replace("@ADDRESS@", address if family == socket.AF_INET else "\"[::1]\"")
+                    self.assertEqual(run_tactester(self, tmp, address, server.getsockname()[1], "-m", "authc", "-u",
+                                                   "alice", "-p", "alicepw", client=client.replace("@SOURCE@", ""),
+                                                   server="u"), ["authc nak"])
+                    server.settimeout(5)
+                    _, source = server.recvfrom(4096)
+                self.assertEqual(source[0], address)
 
     def test_source_port_needs_a_source_address(self):
         with tempfile.TemporaryDirectory() as tmp:
