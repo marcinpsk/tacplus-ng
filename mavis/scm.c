@@ -252,6 +252,8 @@ int scm_recv_msg(int sock, struct scm_data_accept *sd, size_t sd_len, int *fd)
 	return -1;
     }
     if (0 < res) {
+	if ((size_t) res < sd_len)	// a shorter message (an older spawnd, tactrace.pl) leaves no bytes of the last one
+	    memset((char *) sd + res, 0, sd_len - (size_t) res);
 	if (sd->type == SCM_ACCEPT || sd->type == SCM_UDPDATA) {
 	    struct cmsghdr *chdr = CMSG_FIRSTHDR(&msg);
 	    if (chdr)

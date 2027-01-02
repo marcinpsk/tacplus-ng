@@ -474,6 +474,28 @@ def path_listener_answers(test, path):
         test.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
 
 
+def staging(path):
+    """The staging directory of the path listener path, and the name that spawnd binds in it (the kernel keeps that name)."""
+    directory, name = os.path.split(path)
+    staging_dir = os.path.join(directory, "." + name + ".spawnd")
+    return staging_dir, os.path.join(staging_dir, "s")
+
+
+ACL_USER_OBJ, ACL_GROUP_OBJ, ACL_GROUP, ACL_MASK, ACL_OTHER = 0x01, 0x04, 0x08, 0x10, 0x20  # linux/posix_acl_xattr.h
+
+
+def set_default_acl(test, directory, *entries):
+    """The default ACL of directory: (tag, permissions, id) entries in the order of their tags, id -1 for the entries
+    without an id. Skips where the file system has no ACLs."""
+    value = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", tag, perm, i & 0xffffffff) for tag, perm, i in entries)
+    try:
+        os.setxattr(directory, "system.posix_acl_default", value)
+    except OSError as e:
+        if e.errno in (errno.ENOTSUP, errno.EOPNOTSUPP):
+            test.skipTest("the file system of %s has no ACLs" % directory)
+        raise
+
+
 def path_sockets(pid, path):
     """The socket inodes of the listening Unix sockets of pid on path (/proc/<pid>/net/unix)."""
     mine = socket_inodes(pid)
@@ -582,8 +604,8 @@ class ReloadKeepsListeners(DaemonTestCase):
         path_listener_answers(self, path)
 
     def path_socket(self, d, path):
-        """The socket inode of the listening Unix socket of spawnd on path."""
-        found = path_sockets(d.pid, path)
+        """The socket inode of the listening Unix socket of spawnd on path (the kernel shows its staging name)."""
+        found = path_sockets(d.pid, staging(path)[1])
         self.assertEqual(len(found), 1, "listening sockets of spawnd on %s: %r" % (path, found))
         return found[0]
 
@@ -2673,7 +2695,7 @@ class ListenerAtTheStart(DaemonTestCase):
 
     @unittest.skipUnless(LINUX, "Daemon.workers() reads /proc")
     def test_path_listener_binds_and_answers(self):
-        """Without "userid", "groupid" and "mode", the socket has the ids of a new file and the mode of the umask 022."""
+        """Without "userid", "groupid" and "mode", the socket has the ids of a new file and the default mode 0755."""
         path, listener = self.path_listener()
         d, _ = self.spawn("port = 0", extra=listener)
         self.assertIsNone(d.proc.poll(), self.text(d.stderr_path))
@@ -2710,7 +2732,7 @@ class ListenerAtTheStart(DaemonTestCase):
                 pass
         # 0666: root without CAP_DAC_OVERRIDE can connect to a socket of another user
         path, listener = self.path_listener("userid = %d groupid = %d mode = 0666" % (uid, gid))
-        # as root without CAP_FOWNER (the systemd unit): chmod() must come before lchown() to another user
+        # as root without CAP_FOWNER (the systemd unit): spawnd must not change the mode after lchown() to another user
         drop = uid != os.geteuid() and has_caps(3, 8)  # CAP_FOWNER, and CAP_SETPCAP to drop it
         d, _ = self.spawn("port = 0", extra=listener, preexec_fn=drop_cap_fowner if drop else None)
         self.assertIsNone(d.proc.poll(), self.text(d.stderr_path))
@@ -2759,10 +2781,7 @@ class ListenerAtTheStart(DaemonTestCase):
 
     @unittest.skipUnless(LINUX, "Daemon.workers() reads /proc; the wrapper links libdl")
     def test_exit_when_chown_of_a_path_fails(self):
-        """A user or a group that spawnd cannot give the socket: spawnd removes it and exits, as for a failed bind.
-
-        With "bind retry delay", spawnd runs on without the listener and tries again.
-        """
+        """A user or a group that spawnd cannot give the socket: spawnd removes it and exits, as for a failed bind."""
         line = "chown of %%s failed: (%s|%s)\n" % (os.strerror(errno.EPERM), os.strerror(errno.EINVAL))
         for which in ("userid", "groupid"):
             with self.subTest(which=which):
@@ -2773,37 +2792,67 @@ class ListenerAtTheStart(DaemonTestCase):
                 self.assert_exit(d)
                 self.assertRegex(self.text(d.stderr_path), line % re.escape(path))
                 self.assertFalse(os.path.lexists(path), "spawnd left the socket on the path")
-        option, env = self.refused_id("groupid")
-        path, listener = self.path_listener(option + " bind retry delay = 1")
-        d, _ = self.spawn("port = 0", extra=listener, env=env, asan_options=":verify_asan_link_order=0")
-        self.assertIsNone(d.proc.poll(), self.text(d.stderr_path))
-        self.assertRegex(self.text(d.stderr_path), line % re.escape(path))
+                self.assertFalse(os.path.lexists(staging(path)[0]), "spawnd left its staging directory")
 
-        def marker():
-            """A file on the path, made while no socket of a retry is there."""
-            try:
-                os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL))
-                return True
-            except FileExistsError:
-                return False
+    def file_on_the_path(self, options, retry=False):
+        """A regular file on the path of a listener whose lchown() fails (SOCKET_CALL_FAILS), and spawnd started:
+        (the path, its inode, spawnd, the SOCKET_CALL_LOG file)."""
+        lib = self.wrapper(SOCKET_CALL_FAILS)
+        log = os.path.join(os.path.dirname(lib), "calls")
+        path, listener = self.path_listener("groupid = %d %s" % (os.getegid(), options))
+        with open(path, "w") as f:
+            f.write("a file of another program\n")
+        inode = os.lstat(path).st_ino
+        # a gcc build: the wrapper comes before libasan
+        d, _ = self.spawn("port = 0", extra=listener, env={"LD_PRELOAD": lib, "SOCKET_CALL_FAILS": "chown", "SOCKET_CALL_LOG": log},
+                          asan_options=":verify_asan_link_order=0", check=retry)
+        return path, inode, d, log
+
+    def assert_same_file(self, path, inode):
+        self.assertTrue(os.path.lexists(path), "spawnd removed the file on the path")
+        st = os.lstat(path)
+        self.assertTrue(stat.S_ISREG(st.st_mode), "the path is no regular file now")
+        self.assertEqual(st.st_ino, inode)
+        self.assertEqual(self.text(path), "a file of another program\n")
+
+    @unittest.skipUnless(LINUX, "Daemon.workers() reads /proc; the wrapper links libdl")
+    def test_failed_bind_keeps_the_file_on_the_path(self):
+        """A bind that fails (here lchown()) does not change the path: spawnd replaces a file only with a complete socket.
+
+        Before, spawnd removed the file before bind(), also when the bind failed then.
+        """
+        path, inode, d, _ = self.file_on_the_path("")
+        self.assert_exit(d)
+        self.assertIn("chown of %s failed: %s\n" % (path, os.strerror(errno.EPERM)), self.text(d.stderr_path))
+        self.assert_same_file(path, inode)
+        self.assertFalse(os.path.lexists(staging(path)[0]), "spawnd left its staging directory")
+
+    @unittest.skipUnless(LINUX, "Daemon.workers() reads /proc; the wrapper links libdl")
+    def test_failed_retries_keep_the_file_on_the_path(self):
+        """With "bind retry delay", spawnd runs on and tries again; each failed retry removes its staging directory and
+        closes its socket, and the file on the path stays."""
+        path, inode, d, log = self.file_on_the_path("bind retry delay = 1", retry=True)
+        self.assertIsNone(d.proc.poll(), self.text(d.stderr_path))
+        self.assertIn("chown of %s failed: %s\n" % (path, os.strerror(errno.EPERM)), self.text(d.stderr_path))
 
         def fds():
             return len(os.listdir("/proc/%d/fd" % d.pid))
 
-        # a retry removes the file before bind(); the second marker needs the socket of that retry removed, and its
-        # removal needs one more retry (a bound socket ends the retries)
-        for cycle in range(2):
-            wait_for(self, marker, "the socket of a retry stays on the path", timeout=5)
-            wait_for(self, lambda: not os.path.lexists(path), "spawnd did not try the listener again", timeout=5)
-            if not cycle:
-                first = min(fds() for _ in range(5))  # a retry holds its socket for a moment
+        def retries():
+            return self.text(log).split().count("chown") if os.path.exists(log) else 0
+
+        wait_for(self, lambda: retries() >= 1, "spawnd did not call lchown()", timeout=5)
+        first = min(fds() for _ in range(5))  # a retry holds its socket for a moment
+        wait_for(self, lambda: retries() >= 4, "spawnd did not try the listener again", timeout=5)
         wait_for(self, lambda: fds() <= first, "a retry kept its socket open", timeout=2)
+        wait_for(self, lambda: not os.path.lexists(staging(path)[0]), "a retry kept its staging directory", timeout=2)
+        self.assert_same_file(path, inode)
         self.assertIsNone(d.proc.poll(), self.text(d.stderr_path))
 
     @unittest.skipUnless(LINUX, "Daemon.workers() reads /proc; the wrapper links libdl")
     def test_path_listener_without_ids_calls_no_chown(self):
         """Without "userid" and "groupid", spawnd calls no chown() or lchown() (SOCKET_CALL_LOG gets a line for each).
-        The chmod() of "mode" shows that the wrapper is in use."""
+        The bind() line shows that the wrapper is in use. "mode" needs no chmod(): the umask of bind() gives it."""
         path, listener = self.path_listener("mode = 0600")
         lib = self.wrapper(SOCKET_CALL_FAILS)
         log = os.path.join(os.path.dirname(lib), "calls")
@@ -2811,19 +2860,7 @@ class ListenerAtTheStart(DaemonTestCase):
                           env={"LD_PRELOAD": lib, "SOCKET_CALL_LOG": log})
         self.assertIsNone(d.proc.poll(), self.text(d.stderr_path))
         self.assertTrue(stat.S_ISSOCK(os.lstat(path).st_mode))
-        self.assertEqual(self.text(log).split(), ["chmod"], "the socket calls of spawnd")
-
-    @unittest.skipUnless(LINUX, "Daemon.workers() reads /proc; the wrapper links libdl")
-    def test_exit_when_chmod_of_a_path_fails(self):
-        """chmod() of its own socket does not fail for spawnd here: SOCKET_CALL_FAILS makes it fail, as for chown()."""
-        lib = self.wrapper(SOCKET_CALL_FAILS)
-        path, listener = self.path_listener("mode = 0600")
-        # a gcc build: the wrapper comes before libasan
-        d, _ = self.spawn("port = 0", extra=listener, env={"LD_PRELOAD": lib, "SOCKET_CALL_FAILS": "chmod"},
-                          asan_options=":verify_asan_link_order=0", check=False)
-        self.assert_exit(d)
-        self.assertIn("chmod of %s failed: %s\n" % (path, os.strerror(errno.EPERM)), self.text(d.stderr_path))
-        self.assertFalse(os.path.lexists(path), "spawnd left the socket on the path")
+        self.assertEqual(self.text(log).split(), ["bind"], "the socket calls of spawnd")
 
     @unittest.skipUnless(LINUX, "Daemon.workers() reads /proc")
     def test_unix_peer_is_no_device(self):
@@ -2887,6 +2924,251 @@ class ListenerAtTheStart(DaemonTestCase):
         wait_for(self, lambda: any(path.encode() in m for m in log.messages), lambda: "no line for %s in %r" % (path, log.messages))
         self.assertEqual([m for m in log.messages if b"SO_REUSEPORT" in m], [])
 
+    @unittest.skipUnless(LINUX, "Daemon.workers() reads /proc")
+    def test_path_listener_mode_zero(self):
+        """"mode = 0000" gives the socket mode 0000. Before, spawnd took the value 0 as "no mode", and the umask gave 0755."""
+        path, listener = self.path_listener("mode = 0000")
+        d, _ = self.spawn("port = 0", extra=listener)
+        self.assertIsNone(d.proc.poll(), self.text(d.stderr_path))
+        st = os.lstat(path)
+        self.assertTrue(stat.S_ISSOCK(st.st_mode))
+        self.assertEqual(stat.S_IMODE(st.st_mode), 0)
+
+    @unittest.skipUnless(LINUX, "Daemon.workers() reads /proc; the wrapper links libdl")
+    def test_symbolic_link_on_the_bound_name(self):
+        """A symbolic link takes the place of the socket right after bind(): spawnd changes no mode of another file.
+
+        Before, chmod() of the path followed the link and gave its target the mode of the listener.
+        """
+        path, listener = self.path_listener("mode = 0666")
+        directory = os.path.dirname(path)
+        target, moved = os.path.join(directory, "target"), os.path.join(directory, "moved")
+        with open(target, "w"):
+            pass
+        os.chmod(target, 0o644)
+        lib = self.wrapper(SWAP_BOUND)
+        # a gcc build: the wrapper comes before libasan
+        d, _ = self.spawn("port = 0", extra=listener, env={"LD_PRELOAD": lib, "SWAP_DIR": directory + "/", "SWAP_TARGET": target,
+                                                           "SWAP_MOVED": moved}, asan_options=":verify_asan_link_order=0", check=False)
+        self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o644, "spawnd changed the mode of the target of the link")
+        self.assertTrue(os.path.lexists(moved), "the wrapper did not act")
+        self.assert_exit(d)
+        self.assertIn("chmod of %s failed: not a socket\n" % path, self.text(d.stderr_path))
+        self.assertFalse(os.path.lexists(path))
+        self.assertFalse(os.path.lexists(staging(path)[0]), "spawnd left its staging directory (and the link in it)")
+
+    @unittest.skipUnless(LINUX, "Daemon.workers() reads /proc; the wrapper links libdl")
+    def test_mode_after_a_umask_change(self):
+        """The mode does not come from the umask of the process: a retry after the umask went to 0 gives 0755.
+
+        Before, ftpd (umask 0) made a socket with mode 0777 in a retry. The wrapper fails the first bind() and sets the
+        umask of spawnd to 0 when spawnd closes that socket.
+        """
+        path, listener = self.path_listener("bind retry delay = 1")
+        lib = self.wrapper(UMASK_AFTER_A_FAILED_BIND)
+        # a gcc build: the wrapper comes before libasan
+        d, _ = self.spawn("port = 0", extra=listener, env={"LD_PRELOAD": lib}, asan_options=":verify_asan_link_order=0")
+        self.assertIn("bind to %s failed: %s\n" % (path, os.strerror(errno.EADDRINUSE)), self.text(d.stderr_path))
+        wait_for(self, lambda: os.path.lexists(path), "the retry did not bind " + path, timeout=5)
+        with open("/proc/%d/status" % d.pid) as f:
+            self.assertIn("Umask:\t0000\n", f.read())
+        self.assertEqual(stat.S_IMODE(os.lstat(path).st_mode), 0o755)
+        self.answers(path)
+
+    def default_acl_listener(self, options, *acl):
+        """A path listener in a directory with the default ACL acl (skips without ACLs): the path and the listener."""
+        path, listener = self.path_listener(options)
+        set_default_acl(self, os.path.dirname(path), *acl)
+        return path, listener
+
+    # u::rwx g::rwx o::---: a new file gets no bit of "other"
+    NO_OTHER = ((ACL_USER_OBJ, 7, -1), (ACL_GROUP_OBJ, 7, -1), (ACL_OTHER, 0, -1))
+
+    @unittest.skipUnless(LINUX, "Daemon.workers() reads /proc; system.posix_acl_default")
+    def test_default_acl_that_removes_bits(self):
+        """A default ACL of the directory that removes bits of the mode is a failed bind: no socket with another mode.
+
+        Before, chmod() after bind() gave the exact mode; a socket of another mode must not be served.
+        """
+        path, listener = self.default_acl_listener("mode = 0666", *self.NO_OTHER)
+        d, _ = self.spawn("port = 0", extra=listener, check=False)
+        self.assert_exit(d)
+        self.assertIn("chmod of %s failed: the mode is 0660, not 0666\n" % path, self.text(d.stderr_path))
+        self.assertFalse(os.path.lexists(path))
+        self.assertFalse(os.path.lexists(staging(path)[0]), "spawnd left its staging directory")
+
+    @unittest.skipUnless(LINUX, "Daemon.workers() reads /proc; system.posix_acl_access is of Linux")
+    def test_default_acl_with_a_named_entry(self):
+        """A default ACL with a named entry gives the socket an access ACL that its mode does not show: a failed bind.
+
+        Before, spawnd served the socket, and the ACL gave access that "mode", "userid" and "groupid" do not give.
+        """
+        acl = ((ACL_USER_OBJ, 7, -1), (ACL_GROUP_OBJ, 7, -1), (ACL_GROUP, 7, os.getegid()), (ACL_MASK, 7, -1), (ACL_OTHER, 7, -1))
+        path, listener = self.default_acl_listener("mode = 0660", *acl)
+        d, _ = self.spawn("port = 0", extra=listener, check=False)
+        self.assert_exit(d)
+        self.assertIn("chmod of %s failed: the socket has an access ACL\n" % path, self.text(d.stderr_path))
+        self.assertFalse(os.path.lexists(path))
+
+    @unittest.skipUnless(LINUX, "Daemon.workers() reads /proc; system.posix_acl_default")
+    def test_default_acl_with_bind_retry_delay(self):
+        """With "bind retry delay", spawnd runs on without the listener while the mode is wrong, and no retry leaves a
+        file on the path. When the default ACL is gone, a retry binds the socket with the exact mode."""
+        path, listener = self.default_acl_listener("mode = 0666 bind retry delay = 1", *self.NO_OTHER)
+        d, _ = self.spawn("port = 0", extra=listener)
+        self.assertIsNone(d.proc.poll(), self.text(d.stderr_path))
+        self.assertIn("chmod of %s failed: the mode is 0660, not 0666\n" % path, self.text(d.stderr_path))
+        deadline = time.monotonic() + 2.5  # two retries
+        while time.monotonic() < deadline:
+            self.assertFalse(os.path.lexists(path), "a retry left a file on the path")
+            select.select([], [], [], 0.01)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s, self.assertRaises(FileNotFoundError):
+            s.connect(path)
+        os.removexattr(os.path.dirname(path), "system.posix_acl_default")
+        wait_for(self, lambda: os.path.lexists(path), "no retry bound the path without the default ACL", timeout=5)
+        self.assertEqual(stat.S_IMODE(os.lstat(path).st_mode), 0o666)
+        self.answers(path)
+
+    @unittest.skipUnless(LINUX, "Daemon.workers() reads /proc; the wrapper links libdl")
+    def test_exit_when_chown_has_no_effect(self):
+        """lchown() that returns 0 but gives the socket no group (SOCKET_CALL_SKIPS) is a failed bind.
+
+        Before, spawnd served the socket with another group.
+        """
+        path, _ = self.path_listener()
+        have = self.new_file_ids(os.path.dirname(path))[1]  # a setgid directory gives its group
+        gid = 4242 if have != 4242 else 4243
+        listener = '\tlisten { path = "%s" haproxy = yes groupid = %d }\n' % (path, gid)
+        lib = self.wrapper(SOCKET_CALL_FAILS)
+        # a gcc build: the wrapper comes before libasan
+        d, _ = self.spawn("port = 0", extra=listener, env={"LD_PRELOAD": lib, "SOCKET_CALL_SKIPS": "chown"},
+                          asan_options=":verify_asan_link_order=0", check=False)
+        self.assert_exit(d)
+        self.assertIn("chown of %s failed: the group is %d, not %d\n" % (path, have, gid), self.text(d.stderr_path))
+        self.assertFalse(os.path.lexists(path))
+
+    def staging_record(self, options=""):
+        """A regular file on the path of a listener, spawnd started with STAGING_RECORD: the path and the records."""
+        path, listener = self.path_listener(options)
+        with open(path, "w") as f:
+            f.write("a file of another program\n")
+        lib = self.wrapper(STAGING_RECORD)
+        log = os.path.join(os.path.dirname(lib), "record")
+        # a gcc build: the wrapper comes before libasan
+        d, _ = self.spawn("port = 0", extra=listener, env={"LD_PRELOAD": lib, "STAGING_PATH": path, "STAGING_LOG": log},
+                          asan_options=":verify_asan_link_order=0")
+        self.assertIsNone(d.proc.poll(), self.text(d.stderr_path))
+        with open(log) as f:
+            return path, [line.rstrip("\n").split("\t") for line in f]
+
+    @unittest.skipUnless(LINUX, "Daemon.workers() reads /proc; the wrapper links libdl")
+    def test_path_listener_binds_in_a_staging_directory(self):
+        """spawnd binds the socket in a new directory that only its user can search, and the path keeps its file until
+        the socket is complete. Before, spawnd removed the file and bound the socket on the path, where another user
+        could connect before lchown() and listen()."""
+        path, records = self.staging_record("mode = 0660")
+        binds = [r[1:] for r in records if r[0] == "bind"]
+        self.assertEqual(binds, [[staging(path)[1], "file", "700", str(os.geteuid())]],
+                         "bind(): the name, what the path was, the mode and the owner of the directory of the name")
+        st = os.lstat(path)
+        self.assertTrue(stat.S_ISSOCK(st.st_mode))
+        self.assertEqual(stat.S_IMODE(st.st_mode), 0o660)
+        self.assertFalse(os.path.lexists(staging(path)[0]), "spawnd left its staging directory")
+        self.answers(path)
+
+    @unittest.skipUnless(LINUX, "Daemon.workers() reads /proc; the wrapper links libdl")
+    def test_path_listener_listens_before_the_rename(self):
+        """The socket listens before it gets the path: no client finds a socket on the path that does not listen."""
+        path, records = self.staging_record()
+        renames = [r[1:] for r in records if r[0] == "rename" and r[2] == path]
+        self.assertEqual(len(renames), 1, records)
+        self.assertEqual(renames[0][0], staging(path)[1])
+        self.assertTrue(int(renames[0][2], 16) & 0x10000, "the socket does not listen before the rename (flags %s)" % renames[0][2])
+
+    # the connection log gives the server address and port of each connection
+    REJECT_POLICY = POLICY + """
+	log connection {
+		destination = "$tmp/connection.log"
+		connection format = "$${msgid}$${FS}$${server.address}$${FS}$${server.port}"
+	}
+	connection log = connection
+"""
+
+    @unittest.skipUnless(LINUX, "Daemon.workers() reads /proc")
+    def test_server_address_of_a_path_listener(self):
+        """${server.address} of a connection of a path listener is the path (the kernel gives the staging name)."""
+        for option, header in (("", b""), ("haproxy = yes", proxy_v2("192.0.2.7", "127.0.0.1"))):
+            with self.subTest(option=option):
+                path, _ = self.path_listener()
+                d, _ = self.spawn("port = 0", extra='\tlisten { path = "%s" %s }\n' % (path, option), policy=self.REJECT_POLICY)
+                self.assertIsNone(d.proc.poll(), self.text(d.stderr_path))
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    s.connect(path)
+                    c = Connection(("127.0.0.1", 0), "tactest", sock=s, timeout=10.0)
+                    c.tls, c.key = False, b"tactest"  # sock= is for TLS sockets; this one is plain
+                    with self.assertRaises((Closed, ConnectionError)):  # no device for the peer
+                        s.sendall(header)
+                        c.pap("alice", "alicepw")
+                d.wait_log("connection", "CONN-REJECT\t%s\t0\n" % path)
+
+    @needs_syslog
+    @unittest.skipUnless(LINUX, "Daemon.workers() reads /proc")
+    def test_staging_directory_of_an_earlier_bind_is_removed(self):
+        """A staging directory that a crash left (with a closed socket in it) does not stop the bind; spawnd removes it."""
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        path, listener = self.path_listener()
+        staging_dir, name = staging(path)
+        os.mkdir(staging_dir, 0o700)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.bind(name)
+        d, _ = self.spawn("port = 0", extra=listener)
+        self.assertIsNone(d.proc.poll(), self.text(d.stderr_path))
+        self.assertFalse(os.path.lexists(staging_dir), "spawnd left the staging directory")
+        self.answers(path)
+        wait_for(self, lambda: any(("removed the staging directory %s of an earlier bind" % staging_dir).encode() in m
+                                   for m in log.messages), lambda: "no line in %r" % log.messages)
+
+    @unittest.skipUnless(LINUX, "Daemon.workers() reads /proc")
+    def test_file_on_the_staging_name_stops_the_bind(self):
+        """Another file with the name of the staging directory is not removed: the bind fails."""
+        path, listener = self.path_listener()
+        staging_dir = staging(path)[0]
+        with open(staging_dir, "w") as f:
+            f.write("a file of another program\n")
+        d, _ = self.spawn("port = 0", extra=listener, check=False)
+        self.assert_exit(d)
+        self.assertIn("bind to %s failed: %s\n" % (path, os.strerror(errno.ENOTDIR)), self.text(d.stderr_path))
+        self.assertEqual(self.text(staging_dir), "a file of another program\n")
+        self.assertFalse(os.path.lexists(path))
+
+    def test_symbolic_link_on_the_staging_name_stops_the_bind(self):
+        """A symbolic link to a directory on the name of the staging directory: spawnd removes nothing through it."""
+        path, listener = self.path_listener()
+        target = os.path.join(os.path.dirname(path), "target")
+        os.mkdir(target)
+        with open(os.path.join(target, "s"), "w") as f:
+            f.write("a file of another program\n")
+        os.symlink(target, staging(path)[0])
+        d, _ = self.spawn("port = 0", extra=listener, check=False)
+        self.assert_exit(d)
+        self.assertIn("bind to %s failed: %s\n" % (path, os.strerror(errno.ENOTDIR)), self.text(d.stderr_path))
+        self.assertEqual(self.text(os.path.join(target, "s")), "a file of another program\n")
+        self.assertTrue(os.path.islink(staging(path)[0]))
+
+    @unittest.skipUnless(LINUX, "Daemon.workers() reads /proc")
+    def test_directory_without_write_access(self):
+        """A directory that spawnd cannot write to: the bind fails with the error of the first call that needs it."""
+        if has_caps(1):  # CAP_DAC_OVERRIDE
+            self.skipTest("the test user writes to each directory")
+        path, listener = self.path_listener()
+        os.chmod(os.path.dirname(path), 0o500)
+        self.addCleanup(os.chmod, os.path.dirname(path), 0o700)
+        d, _ = self.spawn("port = 0", extra=listener, check=False)
+        self.assert_exit(d)
+        self.assertIn("bind to %s failed: %s\n" % (path, os.strerror(errno.EACCES)), self.text(d.stderr_path))
+
     def long_path_listener(self, options=""):
         """A path of more than 45 bytes (INET6_ADDRSTRLEN) in a directory that does not exist yet, and its listener."""
         path, _ = self.path_listener()
@@ -2900,8 +3182,9 @@ class ListenerAtTheStart(DaemonTestCase):
         self.assertEqual(sum(line.encode() in m for m in messages), 1, "%r in %r" % (line, messages))
 
     def assert_failed_once(self, log, path, start=0):
-        """One failed bind of path after message start: the line of the error and the line of the path."""
-        self.assert_once(log, "bind (", start)
+        """One failed bind of path after message start: the line of the error (the directory of path is missing, so
+        mkdir() of the staging directory fails) and the line of the path."""
+        self.assert_once(log, "mkdir(%s)" % staging(path)[0], start)
         self.assert_once(log, "bind to %s failed" % path, start)
 
     def wait_syslog(self, log, line, start=0):
@@ -2912,8 +3195,8 @@ class ListenerAtTheStart(DaemonTestCase):
         self.assert_once(log, line, start)
 
     def wait_path_listening(self, d, path):
-        """The line of the bind comes before listen()."""
-        wait_for(self, lambda: path_sockets(d.pid, path), "spawnd does not listen on " + path)
+        """The socket of path listens (the kernel shows its staging name)."""
+        wait_for(self, lambda: path_sockets(d.pid, staging(path)[1]), "spawnd does not listen on " + path)
 
     @needs_syslog
     @unittest.skipUnless(LINUX, "Daemon.workers() reads /proc")
@@ -2959,6 +3242,97 @@ class ListenerAtTheStart(DaemonTestCase):
         self.wait_syslog(log, bound, start)
         self.assert_failed_once(log, path, start)
         self.wait_path_listening(d, path)  # no login: it would fill the user limit and close the listeners again
+
+    @needs_syslog
+    @unittest.skipUnless(LINUX, "Daemon.workers() reads /proc; the wrapper links libdl")
+    def test_chown_failure_after_a_bind_failure_is_logged(self):
+        """A failed lchown() gets its line also after a failed bind: the "log once" flag of bind() does not hide it."""
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        option, env = self.refused_id("groupid")
+        path, listener = self.long_path_listener(option + " bind retry delay = 1")
+        d, _ = self.spawn("port = 0", extra=listener, env=env, asan_options=":verify_asan_link_order=0")
+        self.wait_syslog(log, "bind to %s failed. Will retry every 1 seconds." % path)
+        os.mkdir(os.path.dirname(path))
+        wait_for(self, lambda: any(("chown(%s)" % path).encode() in m for m in log.messages),
+                 lambda: "no chown line in %r" % log.messages)
+        self.assertIsNone(d.proc.poll(), self.text(d.stderr_path))
+
+
+ACCEPT_CONFIG = """\
+id = spawnd { listen { port = 4949 } }
+id = tac_plus-ng {
+	log connection {
+		destination = "%s"
+		connection format = "${msgid}${FS}${server.address}${FS}${server.port}"
+	}
+	connection log = connection
+}
+"""
+
+
+@unittest.skipUnless(LINUX, "descriptor passing as spawnd does it on Linux")
+class AcceptMessageWithoutPath(DaemonTestCase):
+    """A worker takes the path of SCM_ACCEPT, and the socket name for a message without a path (an older spawnd,
+    tactrace.pl), also after a message with a path. The test takes the place of spawnd."""
+
+    CONFIG = None
+    SCM_ACCEPT = 6  # mavis/scm.h
+    # struct scm_data_accept: type, tls_versions, aaa_protocol, flags, realm[16], socktype, protocol, and then path[108]
+    WITHOUT_PATH = "iIiI16sii"
+
+    def test_message_without_a_path_after_one_with_a_path(self):
+        tmp = tempfile.mkdtemp(prefix="tactest-accept-", dir="/tmp")  # sun_path has 108 bytes
+        self.addCleanup(shutil.rmtree, tmp)
+        log = os.path.join(tmp, "connection.log")
+        cfg = os.path.join(tmp, "tac.cfg")
+        with open(cfg, "w") as f:
+            f.write(ACCEPT_CONFIG % log)
+        sockets = []
+        for name in ("one", "two"):
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.addCleanup(s.close)
+            s.bind(os.path.join(tmp, name))
+            s.listen()
+            sockets.append(s)
+        ctl, ctl_worker = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+        with open(os.path.join(tmp, "stderr.log"), "wb") as err:
+            proc = subprocess.Popen([binary(), cfg, "tac_plus-ng"], stdin=ctl_worker, stdout=subprocess.DEVNULL, stderr=err,
+                                    env=sanitizer_env(tmp))
+        ctl_worker.close()
+
+        def stop():
+            ctl.close()  # end of file: the worker exits
+            try:
+                proc.wait(10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        self.addCleanup(stop)
+
+        def rejected(listener, message, server):
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+                c.connect(listener.getsockname())
+                accepted, _ = listener.accept()
+                with accepted:
+                    ctl.sendmsg([message], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("i", accepted.fileno()))])
+                c.settimeout(10.0)
+                with contextlib.suppress(ConnectionError):
+                    self.assertEqual(c.recv(1), b"", "the worker did not reject the peer (no device)")
+            line = "CONN-REJECT\t%s\t0\n" % server
+
+            def text():
+                with open(log, errors="replace") as f:
+                    return f.read()
+            wait_for(self, lambda: os.path.exists(log) and line in text(), lambda: "%r not in %r" % (line, text()))
+
+        with_path = struct.pack(self.WITHOUT_PATH + "108s", self.SCM_ACCEPT, 0, 0, 0, b"", socket.SOCK_STREAM, 0, b"/run/tac.sock")
+        rejected(sockets[0], with_path, "/run/tac.sock")
+        without_path = struct.pack(self.WITHOUT_PATH, self.SCM_ACCEPT, 0, 0, 0, b"", socket.SOCK_STREAM, 0)
+        rejected(sockets[1], without_path, sockets[1].getsockname())
+        self.assertIsNone(proc.poll(), "the worker exited")
+        self.assertEqual([n for n in os.listdir(tmp) if n.startswith(("asan", "ubsan"))], [], "sanitizer reports")
 
 
 SCM_DONE, SCM_KEEPALIVE, SCM_DYING, SCM_MAX = 0, 1, 3, 5  # enum scm_token in mavis/scm.h
@@ -3201,7 +3575,8 @@ pid_t fork(void)
 """
 
 # LD_PRELOAD: chmod(), or chown() and lchown() (SOCKET_CALL_FAILS = chmod or chown) of a socket fail with EPERM;
-# SOCKET_CALL_LOG gets the name of each such call of a socket
+# chown() and lchown() of a socket return 0 and change nothing with SOCKET_CALL_SKIPS = chown;
+# SOCKET_CALL_LOG gets the name of each such call of a socket, and "bind" for each bind() of a Unix socket
 SOCKET_CALL_FAILS = r"""
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -3209,48 +3584,189 @@ SOCKET_CALL_FAILS = r"""
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+static void log_call(const char *call)
+{
+    const char *log = getenv("SOCKET_CALL_LOG");
+    FILE *f = log ? fopen(log, "a") : NULL;
+    if (f) {
+        fprintf(f, "%s\n", call);
+        fclose(f);
+    }
+}
+
+// 1: fail with EPERM, 2: return 0 without the call
 static int fails(const char *call, const char *path)
 {
-    const char *which = getenv("SOCKET_CALL_FAILS"), *log = getenv("SOCKET_CALL_LOG");
+    const char *which = getenv("SOCKET_CALL_FAILS"), *skips = getenv("SOCKET_CALL_SKIPS");
     struct stat st;
     if (lstat(path, &st) || !S_ISSOCK(st.st_mode))
         return 0;
-    if (log) {
-        FILE *f = fopen(log, "a");
-        if (f) {
-            fprintf(f, "%s\n", call);
-            fclose(f);
-        }
-    }
+    log_call(call);
     if (which && !strcmp(which, call)) {
         errno = EPERM;
         return 1;
     }
-    return 0;
+    return (skips && !strcmp(skips, call)) ? 2 : 0;
+}
+
+int bind(int fd, const struct sockaddr *sa, socklen_t len)
+{
+    int r = ((int (*)(int, const struct sockaddr *, socklen_t)) dlsym(RTLD_NEXT, "bind"))(fd, sa, len);
+    if (!r && sa->sa_family == AF_UNIX)
+        log_call("bind");
+    return r;
 }
 
 int chmod(const char *path, mode_t mode)
 {
-    if (fails("chmod", path))
+    if (fails("chmod", path) == 1)
         return -1;
     return ((int (*)(const char *, mode_t)) dlsym(RTLD_NEXT, "chmod"))(path, mode);
 }
 
 int lchown(const char *path, uid_t uid, gid_t gid)
 {
-    if (fails("chown", path))
-        return -1;
+    int f = fails("chown", path);
+    if (f)
+        return f == 1 ? -1 : 0;
     return ((int (*)(const char *, uid_t, gid_t)) dlsym(RTLD_NEXT, "lchown"))(path, uid, gid);
 }
 
 int chown(const char *path, uid_t uid, gid_t gid)
 {
-    if (fails("chown", path))
-        return -1;
+    int f = fails("chown", path);
+    if (f)
+        return f == 1 ? -1 : 0;
     return ((int (*)(const char *, uid_t, gid_t)) dlsym(RTLD_NEXT, "chown"))(path, uid, gid);
+}
+"""
+
+# LD_PRELOAD: after the first bind() of a Unix socket whose name starts with SWAP_DIR, the socket moves to SWAP_MOVED and a
+# symbolic link to SWAP_TARGET takes its name
+SWAP_BOUND = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+int bind(int fd, const struct sockaddr *sa, socklen_t len)
+{
+    static int done;
+    int r = ((int (*)(int, const struct sockaddr *, socklen_t)) dlsym(RTLD_NEXT, "bind"))(fd, sa, len);
+    int e = errno;
+    const char *dir = getenv("SWAP_DIR"), *name = ((const struct sockaddr_un *) sa)->sun_path;
+    if (!r && !done && sa->sa_family == AF_UNIX && dir && !strncmp(name, dir, strlen(dir))) {
+        done = 1;
+        if (rename(name, getenv("SWAP_MOVED")) || symlink(getenv("SWAP_TARGET"), name))
+            perror("swap");
+    }
+    errno = e;
+    return r;
+}
+"""
+
+# LD_PRELOAD: the first bind() of a Unix socket fails with EADDRINUSE, and the close() of that socket sets the umask to 0
+UMASK_AFTER_A_FAILED_BIND = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static int failed = -1, done;
+
+int bind(int fd, const struct sockaddr *sa, socklen_t len)
+{
+    if (!done && sa->sa_family == AF_UNIX) {
+        done = 1;
+        failed = fd;
+        errno = EADDRINUSE;
+        return -1;
+    }
+    return ((int (*)(int, const struct sockaddr *, socklen_t)) dlsym(RTLD_NEXT, "bind"))(fd, sa, len);
+}
+
+int close(int fd)
+{
+    if (fd > -1 && fd == failed) {
+        failed = -1;
+        umask(0);
+    }
+    return ((int (*)(int)) dlsym(RTLD_NEXT, "close"))(fd);
+}
+"""
+
+# LD_PRELOAD: after each bind() of a Unix socket, STAGING_LOG gets "bind", the bound name, what lstat() finds on
+# STAGING_PATH, and the mode and the owner of the directory of the bound name; before each rename(), "rename", its two
+# names, and the flags of the /proc/self/net/unix line of the first name (fields separated by tabs)
+STAGING_RECORD = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <libgen.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+
+static void record(const char *format, ...)
+{
+    const char *log = getenv("STAGING_LOG");
+    FILE *f = log ? fopen(log, "a") : NULL;
+    if (f) {
+        va_list ap;
+        va_start(ap, format);
+        vfprintf(f, format, ap);
+        va_end(ap);
+        fclose(f);
+    }
+}
+
+int bind(int fd, const struct sockaddr *sa, socklen_t len)
+{
+    int r = ((int (*)(int, const struct sockaddr *, socklen_t)) dlsym(RTLD_NEXT, "bind"))(fd, sa, len);
+    int e = errno;
+    const char *path = getenv("STAGING_PATH");
+    if (!r && sa->sa_family == AF_UNIX && path) {
+        char name[sizeof(((struct sockaddr_un *) 0)->sun_path) + 1] = "", dir[sizeof(name)];
+        memcpy(name, ((const struct sockaddr_un *) sa)->sun_path, sizeof(name) - 1);
+        memcpy(dir, name, sizeof(dir));
+        struct stat st, d = { 0 };
+        const char *kind = lstat(path, &st) ? "missing" : S_ISSOCK(st.st_mode) ? "socket" : S_ISREG(st.st_mode) ? "file" : "other";
+        stat(dirname(dir), &d);
+        record("bind\t%s\t%s\t%o\t%u\n", name, kind, (unsigned) (d.st_mode & 07777), (unsigned) d.st_uid);
+    }
+    errno = e;
+    return r;
+}
+
+int rename(const char *from, const char *to)
+{
+    char line[512], flags[32] = "-";
+    FILE *f = getenv("STAGING_PATH") ? fopen("/proc/self/net/unix", "r") : NULL;
+    while (f && fgets(line, sizeof(line), f)) {
+        char name[256] = "", fl[32] = "";
+        if (sscanf(line, "%*s %*s %*s %31s %*s %*s %*s %255s", fl, name) == 2 && !strcmp(name, from))
+            snprintf(flags, sizeof(flags), "%s", fl);
+    }
+    if (f) {
+        fclose(f);
+        record("rename\t%s\t%s\t%s\n", from, to, flags);
+    }
+    return ((int (*)(const char *, const char *)) dlsym(RTLD_NEXT, "rename"))(from, to);
 }
 """
 

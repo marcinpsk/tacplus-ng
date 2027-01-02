@@ -1674,11 +1674,15 @@ void parse_groupid(struct sym *sym, gid_t *gid)
 
 void parse_umask(struct sym *sym, mode_t *m)
 {
-    u_int i;
+    u_int i = 0;
+    char *c;
     sym_get(sym);
     parse(sym, S_equal);
-    if (1 != sscanf(sym->buf, "%o", &i))
-	parse_error(sym, "Unrecognized file node creation mask '%s'", sym->buf);
+    // octal digits only; stop above 0777, so that no value wraps around
+    for (c = sym->buf; *c >= '0' && *c <= '7' && i <= 0777; c++)
+	i = i * 8 + (u_int) (*c - '0');
+    if (c == sym->buf || *c || i > 0777)
+	parse_error(sym, "Unrecognized file node creation mask '%s' (an octal number from 0 to 0777)", sym->buf);
     sym_get(sym);
     *m = (mode_t) i;
 }

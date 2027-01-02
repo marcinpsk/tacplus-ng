@@ -184,6 +184,10 @@ void spawnd_listener_data(struct spawnd_context *ctx, enum scm_token type, struc
     memcpy(sd->realm, ctx->tag, SCM_REALM_SIZE);
     sd->socktype = ctx->socktype;
     sd->protocol = ctx->protocol;
+#ifdef AF_UNIX
+    if (ctx->sa.sa.sa_family == AF_UNIX)	// the kernel gives the workers the staging name of the socket
+	memcpy(sd->path, ctx->sa.sun.sun_path, sizeof(sd->path));
+#endif
 }
 
 static int listener_index(struct spawnd_context *ctx)

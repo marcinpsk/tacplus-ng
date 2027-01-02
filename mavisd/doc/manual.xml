@@ -132,7 +132,8 @@ permit 192.168.0.5/32</screen>
           </listitem>
           <listitem>
             <para><literal>mode =</literal> Mode</para>
-            <para>Permissions for socket creation.</para>
+            <para>Permissions for socket creation: an octal number from 0
+            to 0777. Other values are a configuration error.</para>
           </listitem>
         </itemizedlist>
         <para>Communication via PF_UNIX sockets may only work if the host

@@ -37,6 +37,7 @@ struct scm_data_accept {
     char realm[SCM_REALM_SIZE];
     int socktype;		// SOCK_STREAM, SOCK_SEQPACKET; SOCK_DGRAM
     int protocol;		// AF_INET, AF_INET6, ...
+    char path[sizeof(((struct sockaddr_un *) 0)->sun_path)];	// of a path listener, else ""; an older spawnd sends no path
 };
 
 // To the first worker after the start of spawnd, one for each listener: the worker checks the listeners against its configuration

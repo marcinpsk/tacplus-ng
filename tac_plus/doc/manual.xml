@@ -808,7 +808,9 @@ host = router.example.com {
               <literal>umask = </literal>
               <emphasis>mode</emphasis>
             </para>
-            <para>This sets the file creation mode mask. Example:</para>
+            <para>This sets the file creation mode mask: an octal number
+            from 0 to 0777. Other values are a configuration error.
+            Example:</para>
             <screen xml:space="preserve">umask = 0640</screen>
           </listitem>
           <listitem>

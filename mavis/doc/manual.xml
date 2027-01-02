@@ -1789,6 +1789,9 @@ id = ftpd {
                 <literal>mode =</literal>
                 <emphasis>Mode</emphasis>
               </para>
+              <para>The mode of new files: an octal number from 0 to 0777.
+              The default is 0600. Other values are a configuration
+              error.</para>
             </listitem>
             <listitem>
               <para><literal>path</literal> ( <literal>in</literal> |

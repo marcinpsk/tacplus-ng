@@ -1586,7 +1586,7 @@ separator = "\t"
             <literal>umask =</literal>
             <emphasis>mode</emphasis>
           </para>
-          <para>This sets the file mode of new log files. It is a mode, not a mask: <literal>umask = 0640</literal> gives files with mode 0640. The process umask of 022 also applies: it removes write access for the group and the other users. A directory that the daemon makes for a log file gets the same mode, plus search access where the mode gives read access. The mode applies only to new files: the daemon does not change the mode of a file that exists.</para>
+          <para>This sets the file mode of new log files. It is a mode, not a mask: <literal>umask = 0640</literal> gives files with mode 0640. The value is an octal number from 0 to 0777. Other values are a configuration error. The process umask of 022 also applies: it removes write access for the group and the other users. A directory that the daemon makes for a log file gets the same mode, plus search access where the mode gives read access. The mode applies only to new files: the daemon does not change the mode of a file that exists.</para>
           <para>Default: <literal>0644</literal>. With this mode each local user that can get to the log directory can read the logs. The logs can hold user names, device addresses and commands, so set a stricter mode, for example:</para>
           <screen xml:space="preserve">umask = 0640</screen>
         </listitem>

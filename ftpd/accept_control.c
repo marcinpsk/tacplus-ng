@@ -121,6 +121,13 @@ void accept_control_raw(int s, struct scm_data_accept *sd)
 	Debug((DEBUG_NET, "- %s: getsockname failure\n", __func__));
 	return;
     }
+#ifdef AF_UNIX
+    if (ctx->sa_c_local.sa.sa_family == AF_UNIX && sd->path[0]) {	// the kernel gives the staging name of a path listener
+	size_t len = strnlen(sd->path, sizeof(ctx->sa_c_local.sun.sun_path) - 1);
+	memcpy(ctx->sa_c_local.sun.sun_path, sd->path, len);
+	ctx->sa_c_local.sun.sun_path[len] = 0;
+    }
+#endif
     su_ptoh(&ctx->sa_c_remote, &ctx->in6_remote);
     su_ptoh(&ctx->sa_c_local, &ctx->in6_local);
 
