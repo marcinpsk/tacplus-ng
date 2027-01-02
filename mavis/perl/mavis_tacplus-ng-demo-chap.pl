@@ -58,11 +58,11 @@ while ($in = <>) {
 	}
 	if (!defined $V[AV_A_CHALLENGE]){
 		$V[AV_A_USER_RESPONSE] = "Challenge/Response not set.";
-		goto fatal;
+		goto fail;
 	}
 	if (uc $V[AV_A_CHALLENGE] !~ /^([0-9a-fA-F]{2}) ([0-9a-fA-F]+) ([0-9a-fA-F]+)$/) {
 		$V[AV_A_USER_RESPONSE] = "Challenge/Response invalid.";
-		goto fatal;
+		goto fail;
 	}
 	my $password = "demo"; # FIXME
 
@@ -85,10 +85,6 @@ down:
 	$V[AV_A_RESULT] = AV_V_RESULT_NOTFOUND;
 	$result = MAVIS_DOWN;
 	goto bye;
-
-fatal:
-	$result = MAVIS_FINAL;
-	$V[AV_A_RESULT] = AV_V_RESULT_ERROR;
 
 bye:
 

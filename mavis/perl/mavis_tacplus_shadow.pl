@@ -131,7 +131,7 @@ sub run_mkpasswd($) {
 		POSIX::close $parent1;
 		POSIX::dup2($child0, 0);
 		POSIX::dup2($child1, 1);
-		exec $mkpasswd, "--stdin", @mkpasswdmethod;
+		exec($mkpasswd, "--stdin", @mkpasswdmethod) or POSIX::_exit(127);	# after a failed exec, the child must not read requests
 	}
 	POSIX::close $child0;
 	POSIX::close $child1;
@@ -315,6 +315,12 @@ while ($in = <>) {
 		my $encpw = new_password_hash ($V[AV_A_PASSWORD_NEW]);
 		if ($encpw =~ /^\$2/ && length($V[AV_A_PASSWORD_NEW]) > 72) {	# bcrypt reads only the first 72 bytes
 			$V[AV_A_USER_RESPONSE] = "Password must not be longer than 72 bytes.";
+			goto fail;
+		}
+		# DES reads only the first 8 bytes, bigcrypt (libxcrypt, for a DES setting of more than 13 characters) 128
+		my $max = $encpw =~ m{^[./0-9A-Za-z]{13}$} ? 8 : $encpw =~ m{^[./0-9A-Za-z]{13}(?:[./0-9A-Za-z]{11})+$} ? 128 : 0;
+		if ($max && length($V[AV_A_PASSWORD_NEW]) > $max) {
+			$V[AV_A_USER_RESPONSE] = "Password must not be longer than $max bytes.";
 			goto fail;
 		}
 		# no hash, or one that this script cannot check: libxcrypt fails for 512 bytes or more, MKPASSWD can use other hashes

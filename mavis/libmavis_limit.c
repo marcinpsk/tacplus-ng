@@ -176,7 +176,7 @@ static int mavis_parse_in(mavis_ctx * mcx, struct sym *sym)
 	    mavis_module_parse_action(mcx, sym);
 	    continue;
 	default:
-	    parse_error_expect(sym, S_script, S_purge, S_expire, S_action, S_closebra, S_unknown);
+	    parse_error_expect(sym, S_script, S_purge, S_blacklist, S_action, S_closebra, S_unknown);
 	}
     }
 }

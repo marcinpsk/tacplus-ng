@@ -395,6 +395,40 @@ class CertSubjectsWithCr(MavisTestCase):
                 self.assertEqual(second.get("RESULT"), "ACK", second)
 
 
+class CertSubjectOfTheUser(MavisTestCase):
+    """userdb "cert subject =" and the certsubj field of asciiftp are the subject that auth with "authmode = cert"
+    compares with the client certificate."""
+
+    def check(self, backend):
+        for subject, result, comment in (("/CN=alice", "ACK", None), ("/CN=bob", "NAK", "certificate mismatch")):
+            with self.subTest(subject=subject):
+                modules = (f'\tmavis module = auth {{\n\t\tauthmode = cert required\n'
+                           f'\t\tscript in {{ set $CERTSUBJ = "{subject}" }}\n\t}}\n' + backend)
+                (answer,) = self.answers(modules)
+                self.assertEqual((answer.get("RESULT"), answer.get("COMMENT"), answer.get("CERTSUBJ")),
+                                 (result, comment, subject), answer)
+
+    def test_userdb(self):
+        self.check("\tmavis module = userdb {\n\t\tuser = alice {\n\t\t\tpassword = clear alicepw\n"
+                   '\t\t\tcert subject = "/CN=alice"\n\t\t}\n\t}\n')
+
+    def test_asciiftp(self):
+        users = self.scratch_file("users", "alice:alicepw:4242:4242:real:/:/:/CN=alice\n")
+        self.check(f'\tmavis module = asciiftp {{\n\t\tfile = "{users}"\n\t}}\n')
+
+
+class LimitParseError(MavisTestCase):
+    """limit: the parse error for an unknown keyword names the keywords of the module."""
+
+    def test_unknown_keyword(self):
+        cfg = self.scratch_file("limit.cfg", "id = test {\n\tmavis module = limit {\n\t\texpire = 1\n\t}\n}\n")
+        p = subprocess.run([os.path.join(prefix(), "bin", "mavistest"), "-P", cfg, "test", "FTP", "alice"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60, env=sanitizer_env(), check=False)
+        stderr = p.stderr.decode(errors="replace")
+        self.assertEqual(p.returncode, 78, stderr)
+        self.assertIn("Expected 'action', 'blacklist', 'purge', 'script' or '}', but got 'expire'", stderr)
+
+
 class CacheKeepsNoFailure(MavisTestCase):
     """cache: only an answer with DBPASSWORD and no result is kept, so a later request gets the same answer."""
 

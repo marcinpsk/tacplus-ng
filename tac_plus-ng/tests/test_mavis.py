@@ -810,6 +810,34 @@ class TacinfoCacheUserTimeout(DaemonTestCase):
                     self.assertIn("user cache timeout must be 0 or more seconds, or none", out)
 
 
+class MavistestUserCacheTimeout(DaemonTestCase):
+    """mavistest sets the time before each request, so the "user cache timeout" of tacinfo_cache works there too."""
+
+    CONFIG = None
+
+    def mavistest(self, cache, result):
+        """An INFO request for alice; the back-end answers result with the group <result>group. The answer lines."""
+        cfg = self.scratch_file("mavistest-%s.cfg" % result, f"""id = test {{
+	mavis module = tacinfo_cache {{ directory = "{cache}" user cache timeout = 60 }}
+	mavis module = null {{ script in = {{ set $RESULT = {result} set $TACMEMBER = "{result}group" return }} }}
+}}
+""")
+        p = subprocess.run([os.path.join(prefix(), "bin", "mavistest"), cfg, "test", "TACPLUS", "alice"],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60,
+                           env=sanitizer_env(), check=False)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return p.stderr.decode().split("Output attribute-value-pairs:")[-1]
+
+    def test_old_answer_goes_to_the_backend(self):
+        cache = tempfile.mkdtemp(prefix="tacinfo-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, cache)
+        self.assertRegex(self.mavistest(cache, "ACK"), r"\nTACMEMBER +ACKgroup\n")
+        (path,) = glob.glob(os.path.join(cache, "*", "*"))
+        then = time.time() - 90
+        os.utime(path, (then, then))
+        self.assertRegex(self.mavistest(cache, "NFD"), r"\nTACMEMBER +NFDgroup\n")
+
+
 def with_syslog(test):
     """Run test in the namespace of syslog_outside(), with the Syslog of the test as an argument."""
     @needs_syslog

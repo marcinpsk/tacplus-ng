@@ -5,7 +5,7 @@ Each back-end is one row of BACKENDS. A row names the credential types
 without a password) that the back-end checks, the ones it
 refuses, and the lookups (INFO, CHAL, MAB, HOST, DACL) that it answers.
 Most rows check AUTH; the CHAP, MFA and HOST demos check or answer only
-that one type. The real
+that one type, and the mavis_demo-mt.pl skeleton checks and answers none. The real
 back-end runs in tac_plus-ng with the stub back-end as the next module,
 and the journal of the stub shows the result that the back-end gave on:
 
@@ -234,13 +234,19 @@ def radius_problem(path):
     return problem
 
 
-def demo_perl_module(name):
+def demo_perl_module(name, kind="external"):
     """A Perl demo back-end, run from the source tree (most are not installed); the database profiles need the dictionary."""
     def module(case, script):
-        return (f'\tinclude = "{test_radmavis.DICTIONARY}"\n\tmavis module = external {{\n{script}'
+        return (f'\tinclude = "{test_radmavis.DICTIONARY}"\n\tmavis module = {kind} {{\n{script}'
                 f'\t\texec = "{test_ldapmavis.PERL}" "perl" "-I{os.path.join(SOURCE, "mavis", "perl")}" "-MMavis" '
                 f'"{os.path.join(SOURCE, "mavis", "perl", name)}"\n\t}}\n')
     return module
+
+
+def perl_threads_problem():
+    probe = subprocess.run([test_ldapmavis.PERL, "-Mthreads", "-e", "1"], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=30, check=False)
+    return f"{test_ldapmavis.PERL} has no threads" if probe.returncode else None
 
 
 def demo_python_module(name):
@@ -322,6 +328,9 @@ BACKENDS = (
             user=MFA_DEMO_USER, password="firstpw", wait=20, problem=lambda: None),
     Backend("mavis_tacplus-ng-demo-host.pl", demo_perl_module("mavis_tacplus-ng-demo-host.pl"), NONE, frozenset({"HOST"}),
             user="demo", host_key="demo", problem=lambda: None),
+    # the skeleton of the external-mt module: it gives each request on
+    Backend("mavis_demo-mt.pl", demo_perl_module("mavis_demo-mt.pl", "external-mt"), NONE, NONE, user="demo",
+            problem=perl_threads_problem),
     Backend("radmavis-mt", radius_module(test_radmavis.RADMAVIS_MT, "external-mt"), frozenset({"AUTH", "MFA"}), NONE,
             refuses=CHPW_REFUSED, user="bob", password="bobpw", unknown_nak=True, problem=radius_problem(test_radmavis.RADMAVIS_MT)),
     Backend("radmavis", radius_module(test_radmavis.RADMAVIS, "external"), frozenset({"AUTH", "MFA"}), NONE,
@@ -628,6 +637,13 @@ class Matrix:
             ((_, r, _),) = self.send(tactype, [self.user], self.row.password, stub=False)
             self.assertEqual(r.status_name, "PASS", r)
             return
+        if not self.row.checks and not self.row.lookups:  # the skeleton: the next module decides
+            d = self.start(REQUESTS["AUTH"][0])
+            Stub(d).set(users={self.user: {"password": "stubpw"}})
+            for pw, status in (("stubpw", "PASS"), (WRONG, "FAIL")):
+                with self.subTest(password=pw), d.connect() as c:
+                    self.assertEqual(c.pap(self.user, pw).status_name, status)
+            return
         if not self.row.checks:
             if not LOOPBACK_NET:
                 self.skipTest("not all 127.0.0.0/8 addresses of the tests are local (see needs_loopback_net)")
@@ -753,6 +769,22 @@ for _row in BACKENDS:
     _name = "Matrix_" + "".join(ch if ch.isalnum() else "_" for ch in _row.name)
     globals()[_name] = type(_name, (Matrix, DaemonTestCase), {"ROW": _row, "__doc__": _row.name})
 del _row, _name
+
+
+class ChapDemoChallenge(unittest.TestCase):
+    """mavis_tacplus-ng-demo-chap.pl answers NAK, not ERROR, to a CHAP request without a valid CHALLENGE: the challenge
+    is client input. do_chap() sends no such request, so the test writes the requests to the script itself."""
+
+    def test_missing_or_invalid_challenge(self):
+        script = os.path.join(SOURCE, "mavis", "perl", "mavis_tacplus-ng-demo-chap.pl")
+        for name, challenge in (("missing", None), ("empty", "01  " + "00" * 16), ("not hex", "01 zz 00")):
+            with self.subTest(challenge=name):
+                request = "0 TACPLUS\n4 demo\n49 CHAP\n" + (f"51 {challenge}\n" if challenge is not None else "") + "=\n"
+                p = subprocess.run([test_ldapmavis.PERL, "-I" + os.path.join(SOURCE, "mavis", "perl"), script],
+                                   input=request.encode(), stdout=subprocess.PIPE, timeout=30, check=True)
+                lines = p.stdout.decode().splitlines()
+                answer = dict(line.split(" ", 1) for line in lines if " " in line)
+                self.assertEqual((answer.get("6"), lines[-1]), ("NAK", "=0"), lines)
 
 
 class RejectAfterAnEarlierNotFound(DaemonTestCase):

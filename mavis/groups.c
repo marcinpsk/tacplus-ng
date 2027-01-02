@@ -25,27 +25,6 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
 #define NGROUPS 100
 #endif
 
-char *groups_list2ascii(size_t size, gid_t * list, char *buf, size_t buflen)
-{
-    char *t = buf;
-
-    DebugIn(DEBUG_PROC);
-
-    if (size > NGROUPS_MAX)
-	size = NGROUPS_MAX;
-
-    for (u_int i = 0; i < size; i++) {
-	int len;
-	if (i)
-	    *t++ = ',';
-	len = snprintf(t, (size_t) (buf + buflen - t), "%lu", (u_long) list[i]);
-	if (len < buf + buflen - t)
-	    t += len;
-    }
-    DebugOut(DEBUG_PROC);
-    return buf;
-}
-
 void groups_ascii2list(char *alist, int *size, gid_t * list)
 {
     char *t;
