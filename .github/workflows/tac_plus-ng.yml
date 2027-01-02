@@ -89,6 +89,10 @@ env:
   # of the release tarball, from python.org
   PYTHON_VERSION: 3.15.3
   PYTHON_SHA256: c2ff884704a084b8c9ef7b63f4ab2f1c533901fad36be52cfac6835be8e6baf6
+  # libldap and liblber of the openbsd job, with the OpenSSL 4 of the job; the SHA-256 of the release tarball, whose
+  # SHA3-512 matches the .sha3-512 file of openldap.org
+  OPENLDAP_VERSION: 2.6.16
+  OPENLDAP_SHA256: 8d8452bc3f56aa7a392c62dd377733f83d1314eed6c52fe44028439a3bb4df18
   UBUNTU_PACKAGES: build-essential clang llvm perl libpcre2-dev libssl-dev libcrypt-dev python3 openssl libpam0g-dev libldap-dev libradcli-dev libc-ares-dev slapd libnet-ldap-perl libio-socket-ssl-perl libauthen-radius-perl iproute2 strace ldap-utils python3-ldap3 python3-pytest-xdist
 
 jobs:
@@ -503,13 +507,15 @@ jobs:
       - run: |
           echo "OPENSSL_PREFIX=$RUNNER_TEMP/openssl-$OPENSSL_VERSION-prefix" >> "$GITHUB_ENV"
           echo "PYTHON_PREFIX=$RUNNER_TEMP/python-$PYTHON_VERSION-prefix" >> "$GITHUB_ENV"
+          echo "OPENLDAP_PREFIX=$RUNNER_TEMP/openldap-$OPENLDAP_VERSION-prefix" >> "$GITHUB_ENV"
       - id: deps-cache
         uses: actions/cache/restore@v6
         with:
           path: |
             ${{ env.OPENSSL_PREFIX }}
             ${{ env.PYTHON_PREFIX }}
-          key: openbsd-${{ env.OPENBSD_RELEASE }}-openssl-${{ env.OPENSSL_VERSION }}-${{ env.OPENSSL_SHA256 }}-python-${{ env.PYTHON_VERSION }}-${{ env.PYTHON_SHA256 }}
+            ${{ env.OPENLDAP_PREFIX }}
+          key: openbsd-${{ env.OPENBSD_RELEASE }}-openssl-${{ env.OPENSSL_VERSION }}-${{ env.OPENSSL_SHA256 }}-python-${{ env.PYTHON_VERSION }}-${{ env.PYTHON_SHA256 }}-openldap-${{ env.OPENLDAP_VERSION }}-${{ env.OPENLDAP_SHA256 }}
       # the VM builds them
       - if: steps.deps-cache.outputs.cache-hit != 'true'
         working-directory: ${{ runner.temp }}
@@ -518,17 +524,19 @@ jobs:
           echo "$OPENSSL_SHA256  openssl-$OPENSSL_VERSION.tar.gz" | sha256sum -c
           curl -fsSLO --retry 3 --retry-all-errors "https://www.python.org/ftp/python/$PYTHON_VERSION/Python-$PYTHON_VERSION.tgz"
           echo "$PYTHON_SHA256  Python-$PYTHON_VERSION.tgz" | sha256sum -c
+          curl -fsSLO --retry 3 --retry-all-errors "https://www.openldap.org/software/download/OpenLDAP/openldap-release/openldap-$OPENLDAP_VERSION.tgz"
+          echo "$OPENLDAP_SHA256  openldap-$OPENLDAP_VERSION.tgz" | sha256sum -c
       - uses: vmactions/openbsd-vm@f1ca8bc8ecc5b6ef7218e5b914836e067e1546d3 # v1.4.9
         with:
           release: ${{ env.OPENBSD_RELEASE }}
           cpu: 4
           mem: 8192
-          envs: TACTEST_TIMEOUT OPENSSL_PREFIX OPENSSL_VERSION PYTHON_PREFIX PYTHON_VERSION
+          envs: TACTEST_TIMEOUT OPENSSL_PREFIX OPENSSL_VERSION PYTHON_PREFIX PYTHON_VERSION OPENLDAP_PREFIX OPENLDAP_VERSION
           # only radcli 2 is packaged: radmavis-mt (radcli 1) is not built and its tests skip
-          # the packages have OpenSSL 4.0, not 4.1; the python3 package links LibreSSL
+          # the packages have OpenSSL 4.0, not 4.1; the python3 and openldap-client packages link LibreSSL
           prepare: |
             set -e
-            pkg_add -I gmake pcre2 libffi openldap-client-- libcares
+            pkg_add -I gmake pcre2 libffi libcares
             tac_plus-ng/tests/ci-bsd prepare
           run: tac_plus-ng/tests/ci-bsd run
       - if: steps.deps-cache.outputs.cache-hit != 'true'
@@ -537,6 +545,7 @@ jobs:
           path: |
             ${{ env.OPENSSL_PREFIX }}
             ${{ env.PYTHON_PREFIX }}
+            ${{ env.OPENLDAP_PREFIX }}
           key: ${{ steps.deps-cache.outputs.cache-primary-key }}
       # the tests of these backends, of tac_plus and of the DNS code skip if the build left them out
       - run: ls build/*/tests-prefix/sbin/ldapmavis-mt build/*/tests-prefix/sbin/tac_plus
