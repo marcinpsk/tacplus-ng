@@ -336,13 +336,14 @@ class SClientSocket:
     s_client exits and the reader sees EOF. MSG_PEEK is emulated with a
     buffer.
 
-    DTLS: s_client binds source_port, by default the next one of the test
+    commands: s_client reads command letters in what we send (for example
+    "K" for a key update); -quiet implies -ign_eof, which turns them off. DTLS: s_client binds source_port, by default the next one of the test
     ports. close() ends s_client without a close_notify, and the daemon
     ignores a new handshake from the address and port of a session it still
     has (RFC 7360 5.1.1): a port of the ephemeral range can come again.
     """
 
-    def __init__(self, addr, options, timeout=5.0, source_port=None):
+    def __init__(self, addr, options, timeout=5.0, source_port=None, commands=False):
         host, port = addr[0], addr[1]
 
         def address(port):
@@ -355,7 +356,7 @@ class SClientSocket:
         self.peeked = b""
         self.err = tempfile.TemporaryFile()
         self.proc = subprocess.Popen(["openssl", "s_client", "-connect", address(port)] + options
-                                     + ["-quiet", "-nocommands"],
+                                     + ["-quiet"] + (["-no_ign_eof"] if commands else ["-nocommands"]),
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.err,
                                      start_new_session=True)
         self.out = self.proc.stdout.fileno()
@@ -422,10 +423,11 @@ class DtlsSocket(SClientSocket):
     -timeout lets s_client send a lost handshake message again.
     """
 
-    def __init__(self, addr, ca, cert, timeout=5.0, version="-dtls1_2", cipher=None, options=(), source_port=None):
+    def __init__(self, addr, ca, cert, timeout=5.0, version="-dtls1_2", cipher=None, options=(), source_port=None,
+                 commands=False):
         super().__init__(addr, [version, "-timeout", "-CAfile", ca, "-verify_return_error",
                                 "-cert", cert[0], "-key", cert[1]] + (["-cipher", cipher] if cipher else [])
-                         + list(options), timeout, source_port)
+                         + list(options), timeout, source_port, commands)
 
     def recv(self, n, flags=0):
         data = super().recv(n, flags)

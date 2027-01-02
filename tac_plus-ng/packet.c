@@ -1211,22 +1211,17 @@ static void attach_in(tac_session *session, struct context *ctx)
 }
 
 #ifdef WITH_SSL
-// OpenSSL holds more data of the client: no event of the socket comes for it
-static int tls_holds_data(struct context *ctx)
-{
-    return ctx->tls && (SSL_has_pending(ctx->tls) || (ctx->rbio && BIO_ctrl_pending(ctx->rbio)));
-}
-
-// DTLS: the next datagram only when OpenSSL holds no data; else it waits in the socket for its event
+// DTLS: the next datagram only when OpenSSL read the one before; else it waits in the socket for its event
 static void update_bio_when_empty(struct context *ctx)
 {
-    if (!tls_holds_data(ctx))
+    if (!ctx->rbio || !BIO_ctrl_pending(ctx->rbio))
 	update_bio(ctx, NULL);
 }
 
+// OpenSSL holds more data of the client: no event of the socket comes for it
 static int tls_pending(struct context *ctx)
 {
-    return !ctx->dying && tls_holds_data(ctx);
+    return ctx->tls && !ctx->dying && (SSL_has_pending(ctx->tls) || (ctx->rbio && BIO_ctrl_pending(ctx->rbio)));
 }
 
 // the timer of tls_read_next(): the input callback of the socket reads the data, as for an event
@@ -2125,6 +2120,9 @@ static ssize_t write_ex(int fd, const void *buf, size_t count, enum io_status *s
 static int may_close(struct context *ctx)
 {
     return ctx->host->cleanup_when_idle == TRISTATE_YES && !inject_pending(ctx) && !RB_first(ctx->sessions)
+#ifdef WITH_SSL
+	&& !tls_pending(ctx)
+#endif
 	&& (!ctx->single_connection_flag || (die_when_idle && !RB_first(ctx->shellctxcache)))
 	&& ctx->eap_hold_until < io_now.tv_sec;
 }

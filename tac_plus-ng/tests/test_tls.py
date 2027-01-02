@@ -1420,6 +1420,22 @@ class RadiusOverTls(TlsTestCase):
                              [(i, "Access-Accept") for i in range(1, count + 1)])
 
 
+class RadiusOverTlsMayClose(TlsTestCase):
+    """RADIUS over TLS to a device with "single-connection may-close = yes"."""
+
+    LISTEN = {"tls": "tls = yes"}
+    BODY = TLS_REALM + DEVICES.replace('welcome banner = "certnas\\n"',
+                                       'welcome banner = "certnas\\n"\n\t\tsingle-connection may-close = yes') + RADSEC
+
+    def test_requests_in_one_record_all_get_a_reply(self):
+        """The connection has no open request after each reply, but OpenSSL holds the next one: it stays open."""
+        self.assertIn("may-close", self.BODY)
+        c = self.radius("radsec", listener="tls", tls=self.context("certnas"), timeout=5.0)
+        c.send_raw(alice_access_requests(c.secret, 3))
+        replies = radius_replies(c, 3)
+        self.assertEqual([(r.identifier, r.code_name) for r in replies], [(i, "Access-Accept") for i in (1, 2, 3)])
+
+
 # RADIUS/1.1 has no Message-Authenticator attribute: new_rad_pak() adds
 # none, so a reply may use all 4076 attribute bytes after the 20-byte header.
 # Fifteen Cisco-AVPairs with a 247-byte value are 15 * 255 bytes; a 16th with
@@ -2652,6 +2668,17 @@ class RadiusOverDtlsAnyVersion(RadiusOverDtls):
         if not tls.dtls_client_available("-dtls1_3"):
             raise unittest.SkipTest("openssl s_client has no -dtls1_3")
         super().setUpClass()
+
+    def test_request_after_a_key_update_of_the_client_gets_a_reply(self):
+        """The client asks for a key update: OpenSSL keeps the next request until the ACK of the client for the key
+        update of the daemon. SSL_has_pending() is 1 then, but the read needs the datagram of the ACK."""
+        sock = tls.DtlsSocket((self.daemon.address, self.daemon.ports["dtls"]), self.ca.cert, self.certs["certnas"],
+                              timeout=5.0, version="-dtls1_3", commands=True)
+        c = self.radius("radius/dtls", listener="dtls", sock=sock, timeout=5.0)
+        self.assertEqual(c.access_request("alice", "alicepw").code_name, "Access-Accept")    # after the handshake
+        sock.sendall(b"K\n")       # KeyUpdate with update_requested
+        time.sleep(0.5)
+        self.assertEqual(c.access_request("alice", "alicepw").code_name, "Access-Accept")
 
     def hello13(self, version="-dtls1_3", groups="X25519"):
         """A small first ClientHello: one key share."""
