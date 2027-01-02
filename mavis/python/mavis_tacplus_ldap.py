@@ -478,6 +478,12 @@ def translate_ldap_error(conn):
 		return "Permission denied."
 	return "Permission denied (" + message.replace("\n", "") + ")."
 
+# translate_ldap_error() of LDAP result 49 without a server message (AD: data 52e)
+def wrong_password_message():
+	if LDAP_SERVER_TYPE == "microsoft":
+		return "Permission denied: " + ad_error_codes["52e"]
+	return "Permission denied."
+
 
 # RFC 4517 3.3.13: a fraction is of the last unit; the zone is Z or +HH[MM] / -HH[MM]
 GENERALIZED_TIME = re.compile(rb"([0-9]{4})([0-9]{2})([0-9]{2})([0-9]{2})(?:([0-9]{2})([0-9]{2})?)?"
@@ -612,7 +618,7 @@ Please set the LDAP_USER and LDAP_PASSWD environment variables.', file=sys.stder
 				"loginShell", "homeDirectory", "sshPublicKey", "krbPasswordExpiration",
 				"uid", LDAP_TACMEMBER])
 		if len(conn.entries) == 0:
-			D.write(MAVIS_DOWN, AV_V_RESULT_NOTFOUND, None)
+			D.write(MAVIS_DOWN, AV_V_RESULT_NOTFOUND, wrong_password_message() if D.is_tacplus_authc else None)
 			continue
 		elif len(conn.entries) != 1:
 			D.write(MAVIS_FINAL, AV_V_RESULT_FAIL, "User name not unique.")

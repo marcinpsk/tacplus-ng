@@ -44,10 +44,12 @@ import urllib.parse
 from typing import ClassVar
 
 from tactest import (LINUX, PARSE_ERROR_FIRST_LINE, DaemonTestCase, Stub, concurrently, config, cpu_bound,
-                     cpu_bound_connection, detect, ipv6_available, portspace, prefix, program, tls)
+                     cpu_bound_connection, detect, ipv6_available, needs_loopback_net, portspace, prefix, program,
+                     radius, tls)
 from tactest.daemon import (CPU_BUDGET, REPLY_TIMEOUT, candidate_ports, cpu_seconds, features, free_port, line_end,
                             sanitizer_env, sanitizers, socket_inodes)
 from test_core_files import check_backends, known_limits
+from test_radius import DICTIONARY, NAS, SECRET
 from test_tac_plus import MAVIS_BACKEND, TAC_PLUS
 
 SLAPD = shutil.which("slapd") or "/usr/sbin/slapd"
@@ -94,6 +96,16 @@ COMMA_GROUP = 'cn=a\\,b,ou=groups,' + BASE
 BLOCKED_GROUP = 'cn=c\\,d,ou=groups,' + BASE
 ESCAPED_GROUP = 'cn=e\\,f,ou=groups,' + BASE
 # memberOf as in Active Directory (OpenLDAP has it only with the memberof overlay), sshPublicKey as in openssh-lpk
+# a RADIUS client for the tests that log in with RADIUS PAP too
+RADIUS_DEVICE = f"""
+	include = "{DICTIONARY}"
+	device radius-nas {{
+		address = {NAS}
+		key = tactest
+		radius.key = {SECRET}
+	}}
+"""
+
 EXTRA_SCHEMA = """\
 attributetype ( 1.2.840.113556.1.2.102 NAME 'memberOf' SUP distinguishedName )
 attributetype ( 1.3.6.1.4.1.24552.500.1.1.1.13 NAME 'sshPublicKey' EQUALITY octetStringMatch
@@ -1738,6 +1750,8 @@ class LdapHarness:
     TELLS_EXPIRY = True
     # the reply message after the LDAP server refused the bind of the user (result 49)
     REFUSED_BIND_MESSAGE = None
+    # the back-end answers FAIL (final) for an unknown user, not NFD to the next module
+    UNKNOWN_FAILS = False
     # module lines for concurrent logins in cpu_bound_connection(): the logins start no more back-end processes
     # (external-mt has one back-end process)
     FIXED_CHILDS = ""
@@ -2027,6 +2041,128 @@ class LdapTests(LdapHarness):
         _, d = self.start()
         with d.connect() as c:
             self.assertEqual(c.pap("mallory", "alicepw").status_name, "FAIL")
+
+    def wrong_password_answers(self, d, user, chpw=True):
+        """(status, message) of a TACACS+ PAP login of user with a wrong password, (statuses, message) of a password
+        change with a wrong old password (chpw), and (code, Reply-Message) of a RADIUS PAP login (RADIUS_DEVICE)."""
+        with d.connect(timeout=15.0) as c:
+            r = c.pap(user, "wrong")
+            answers = [(r.status_name, r.server_msg)]
+        if chpw:
+            with d.connect(timeout=15.0) as c:
+                r = c.ascii_login(user, "", data=["wrong", "newpw", "newpw"])
+                answers.append((r.statuses, r.server_msg))
+        client = self.radius(SECRET, daemon=d, source=NAS, tcp=True)
+        rep = client.access_request(user, "wrong", message_authenticator=True)
+        return answers + [(rep.code_name, rep.get(radius.REPLY_MESSAGE))]
+
+    @needs_loopback_net
+    def test_unknown_user_gets_the_answer_of_a_wrong_password(self):
+        """An unknown user gets the status and message of a known user with a wrong password: TACACS+ PAP, a
+        password change and RADIUS PAP."""
+        _, d = self.start(settings=RADIUS_DEVICE)
+        known = self.wrong_password_answers(d, "carol")
+        self.assertEqual(known[0], ("FAIL", self.REFUSED_BIND_MESSAGE), known)
+        self.assertEqual(self.wrong_password_answers(d, "mallory"), known)
+
+    def start_chain(self, before="", extra="", after=""):
+        """slapd and the daemon with the modules before, the back-end (module lines extra) and the modules after."""
+        slapd = self.slapd()
+        env = {"LDAP_USER": READER, "LDAP_PASSWD": "readerpw", "LDAP_SKIP_STARTTLS": "1"}
+        module = before + self.module(slapd.url, setenv(env) + extra) + after
+        return slapd, self.start_daemon(POLICY.substitute(module=module, staff=STAFF, base=BASE, last=WIDE - 1))
+
+    def test_user_of_the_next_module(self):
+        """A user that only the next module knows logs in, and the answer has no message of this back-end."""
+        if self.UNKNOWN_FAILS:
+            self.skipTest("the back-end answers FAIL for an unknown user: the next module does not get the request")
+        _, d = self.start_chain(after=Stub.module(childs=(1, 1)))
+        stub = Stub(d)
+        stub.set(users={"zed": {"password": "zedpw"}})
+        with d.connect() as c:
+            r = c.pap("zed", "zedpw")
+        self.assertEqual((r.status_name, r.server_msg), ("PASS", ""), r)
+        self.assertEqual([(e["in_result"], e["in_user_response"]) for e in stub.requests() if e["type"] == "AUTH"],
+                         [("NFD", None)])
+
+    def test_unknown_user_with_action_not_found_reject(self):
+        """"action not-found = reject": the login of an unknown user fails with the message of a wrong password, and
+        the next module does not get the request."""
+        _, d = self.start_chain(extra="\t\taction not-found = reject\n", after=Stub.module(childs=(1, 1)))
+        stub = Stub(d)
+        stub.set(users={"zed": {"password": "zedpw"}})
+        with d.connect() as c:
+            r = c.pap("zed", "zedpw")
+        self.assertEqual((r.status_name, r.server_msg), ("FAIL", self.REFUSED_BIND_MESSAGE), r)
+        self.assertEqual(stub.requests(), [])
+
+    def test_tacauth_limit_counts_an_unknown_user(self):
+        """tacauth_limit before the back-end: an unknown user gets the message of a wrong password. With "action
+        not-found = reject" the module counts that failed login as the one of a wrong password: the next login gets
+        the ban."""
+        for reject in (False, True):
+            with self.subTest(reject=reject):
+                directory = tempfile.mkdtemp(prefix="tacauth-", dir="/tmp")
+                self.addCleanup(shutil.rmtree, directory)
+                limit = (f'\tmavis module = tacauth_limit {{\n\t\tdirectory = "{directory}"\n'
+                         '\t\tblacklist count = 1\n\t}\n')
+                _, d = self.start_chain(before=limit, extra="\t\taction not-found = reject\n" if reject else "")
+                for user in ("carol", "mallory"):
+                    with d.connect() as c:
+                        r = c.pap(user, "wrong")
+                    self.assertEqual((r.status_name, r.server_msg), ("FAIL", self.REFUSED_BIND_MESSAGE), (user, r))
+                    if reject:
+                        with d.connect() as c:
+                            r = c.pap(user, "wrong")
+                        self.assertEqual(r.status_name, "FAIL", (user, r))
+                        self.assertIn("banned", r.server_msg, user)
+
+    def test_tacinfo_cache_before_the_back_end(self):
+        """tacinfo_cache before the back-end: an unknown user gets the message of a wrong password."""
+        directory = tempfile.mkdtemp(prefix="tacinfo-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, directory)
+        _, d = self.start_chain(before=f'\tmavis module = tacinfo_cache {{ directory = "{directory}" }}\n')
+        for user in ("carol", "mallory"):
+            with d.connect() as c:
+                r = c.pap(user, "wrong")
+            self.assertEqual((r.status_name, r.server_msg), ("FAIL", self.REFUSED_BIND_MESSAGE), (user, r))
+
+    def test_unknown_user_before_a_module_without_an_answer(self):
+        """A module after the back-end that gives the request on without an answer: the message of a wrong password
+        stays."""
+        _, d = self.start_chain(after="\tmavis module = null { }\n")
+        with d.connect() as c:
+            r = c.pap("mallory", "wrong")
+        self.assertEqual((r.status_name, r.server_msg), ("FAIL", self.REFUSED_BIND_MESSAGE), r)
+
+    def test_earlier_nfd_message(self):
+        """An NFD with a message from a module before the back-end: the login of a user of the back-end has no such
+        message."""
+        # "$$": a literal "$" in the configuration of the daemon
+        script = ('\tmavis module = null {\n\t\tscript in {\n\t\t\tset $$RESULT = NFD\n'
+                  '\t\t\tset $$USER_RESPONSE = "old"\n\t\t}\n\t}\n')
+        _, d = self.start_chain(before=script)
+        with d.connect() as c:
+            r = c.pap("alice", "alicepw")
+        self.assertEqual(r.status_name, "PASS", r)
+        self.assertNotIn("old", r.server_msg)
+
+    @needs_loopback_net
+    def test_ad_unknown_user_gets_the_answer_of_a_wrong_password(self):
+        """AD: an unknown user gets the status and message of a wrong password (data 52e): TACACS+ and RADIUS PAP."""
+        peer = AdPeer()
+        self.addCleanup(peer.stop)
+        peer.down = False
+        peer.answers = {b"mallory": ((), b"\0")}
+        peer.bind_errors = {b"wrong": AdPeer.MUST_CHANGE.replace(b"data 773", b"data 52e")}
+        # no LDAP_FILTER: the back-end finds the users by sAMAccountName
+        module = re.sub(r"\t\tsetenv LDAP_FILTER = .*\n", "", self.module(peer.url, setenv(
+            {"LDAP_USER": READER, "LDAP_PASSWD": "readerpw", "LDAP_SKIP_STARTTLS": "1"})))
+        d = self.start_daemon(RADIUS_DEVICE + POLICY.substitute(module=module, staff=STAFF, base=BASE, last=WIDE - 1))
+        known = self.wrong_password_answers(d, "alice", chpw=False)
+        self.assertEqual(known[0][0], "FAIL", known)
+        self.assertIn("Invalid credentials.", known[0][1])
+        self.assertEqual(self.wrong_password_answers(d, "mallory", chpw=False), known)
 
     def assert_connections_closed(self, slapd, d, logins=10):
         """logins of unknown users through d leave no connection to slapd open."""
@@ -3348,10 +3484,31 @@ class LdapMt(LdapPasswordStateTests, SameServerPasswordChangeTests, LdapComplete
     SECOND_CONNECTION_AFTER = f"uid=pia,ou=people,{BASE}"
     TELLS_EXPIRY = False
     REFUSED_BIND_MESSAGE = "Permission denied (Invalid credentials).\n"
+    UNKNOWN_FAILS = True
     LITERAL_STAR_USER = "PASS"
     NO_CHECK = (("LDAP_OPT_X_TLS_REQUIRE_CERT", "LDAP_OPT_X_TLS_NEVER"),)
     # StartTLS is mandatory by default; None keeps the LDAP_SKIP_STARTTLS=1 of start() away
     STARTTLS: ClassVar = {"LDAP_SKIP_STARTTLS": None}
+
+    def test_wrong_password_before_the_next_module(self):
+        """A wrong password goes to the next module (FAIL, MAVIS_DOWN): its ACK has no message of this back-end. An
+        unknown user gets FAIL at once. With no answer of the next module, the message of a wrong password stays."""
+        _, d = self.start_chain(after=Stub.module(childs=(1, 1)))
+        stub = Stub(d)
+        stub.set(users={"carol": {"password": "wrong"}})
+        with d.connect() as c:
+            r = c.pap("carol", "wrong")
+        self.assertEqual((r.status_name, r.server_msg), ("PASS", ""), r)
+        self.assertEqual([(e["in_result"], e["in_user_response"]) for e in stub.requests("AUTH")], [("NAK", None)])
+        # an unknown user: FAIL with the same message, and the next module does not get the request
+        with d.connect() as c:
+            r = c.pap("mallory", "wrong")
+        self.assertEqual((r.status_name, r.server_msg), ("FAIL", self.REFUSED_BIND_MESSAGE), r)
+        self.assertEqual(len(stub.requests("AUTH")), 1)
+        _, d = self.start_chain(after="\tmavis module = null { }\n")
+        with d.connect() as c:
+            r = c.pap("carol", "wrong")
+        self.assertEqual((r.status_name, r.server_msg), ("FAIL", self.REFUSED_BIND_MESSAGE), r)
 
     @staticmethod
     def TRUST(cafile):
@@ -4931,6 +5088,10 @@ class LdapPerl(ExternalAsk, LdapPasswordStateTests, SameServerPasswordChangeTest
         for password, status in (("carolpw", "PASS"), ("newpw", "FAIL")):
             with self.subTest(password=password), d.connect() as c:
                 self.assertEqual(c.pap("carol", password).status_name, status)
+        # an unknown user gets the same answer
+        with d.connect() as c:
+            r = c.ascii_login("mallory", "", data=["wrong", "newpw", "newpw"])
+        self.assertEqual((r.statuses[-1], r.server_msg), ("FAIL", "Password change is unsupported.\n"), r)
 
 
 @unittest.skipUnless(os.access(SLAPD, os.X_OK), "no OpenLDAP slapd")
