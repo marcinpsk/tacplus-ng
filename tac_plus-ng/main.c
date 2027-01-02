@@ -556,6 +556,7 @@ static int context_end(struct context *ctx)
 #ifdef WITH_SSL
     if (ctx->tls) {
 	update_bio(ctx, NULL);	// recv_udp() gives the datagrams of other clients back to spawnd
+	io_sched_drop(ctx->io, ctx->tls);	// tls_read_next()
 	SSL_shutdown(ctx->tls);
 	SSL_free(ctx->tls);
 	ctx->tls = NULL;
