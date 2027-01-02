@@ -1,0 +1,18 @@
+#!/bin/sh
+# throwaway: run the tac_plus PipeReaderGoneAtOnce test with kqueue, poll and select
+TOP=$PWD
+export TACTEST_KEEP=1
+tac_plus-ng/tests/run-tests --build-only || exit 1
+PREFIX=$(echo "$TOP"/build/*/tests-prefix)
+export TACTEST_PREFIX=$PREFIX
+uname -a
+test -x "$PREFIX/sbin/tac_plus" || { echo "tpipe-run: no tac_plus"; exit 1; }
+K="PipeReaderGoneAtOnce and end_of_the_command"
+tac_plus-ng/tests/run-tests -n 1 -rA -k "$K"
+rc=$?
+IO_POLL_MECHANISM=8 TACTEST_WORKDIR=$TOP/build/tests-work/poll tac_plus-ng/tests/run-tests -n 1 -rA -k "$K"
+rc2=$?
+IO_POLL_MECHANISM=16 TACTEST_WORKDIR=$TOP/build/tests-work/select tac_plus-ng/tests/run-tests -n 1 -rA -k "$K"
+rc3=$?
+echo "tpipe-run: rc kqueue=$rc poll=$rc2 select=$rc3"
+[ $rc = 0 ] && [ $rc2 = 0 ] && [ $rc3 = 0 ]

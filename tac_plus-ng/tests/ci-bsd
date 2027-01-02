@@ -159,7 +159,7 @@ watch() {
 	log=build/run-tests.log
 	: > "$log"
 	limit=$((${TACTEST_TIMEOUT:-600} - 60))
-	PYTHONFAULTHANDLER=1 tac_plus-ng/tests/run-tests > "$log" 2>&1 &
+	PYTHONFAULTHANDLER=1 tac_plus-ng/tests/tpipe-run > "$log" 2>&1 &
 	pid=$!
 	tail -f "$log" &
 	tail=$!
