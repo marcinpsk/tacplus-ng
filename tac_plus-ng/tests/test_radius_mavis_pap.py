@@ -61,3 +61,27 @@ class MavisZeroLengthUserName(DaemonTestCase):
         with self.subTest(user_name="zero length, CHAP"):
             self.assertEqual(c.chap_request("", "pw", message_authenticator=True).code_name, "Access-Reject")
         self.assertEqual(stub.requests(), [])
+
+
+class MavisServerIp(DaemonTestCase):
+    """SERVERIP is the device address of the request: the NAS address if radius.proxy allows it, else the sender address."""
+
+    CONFIG = None
+    ATTRIBUTES = ((4, bytes([192, 0, 2, 50])), (95, bytes.fromhex("20010db8000000000000000000000050")))
+
+    def serverips(self, option):
+        d = self.start_daemon(MavisPapRejection.CONFIG.replace("radius.key = %s\n" % SECRET, "radius.key = %s\n\t\t%s\n" % (SECRET, option)))
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "pw"}})
+        c = self.radius(SECRET, daemon=d, source=NAS, tcp=True)
+        for attribute in self.ATTRIBUTES:
+            self.assertEqual(c.access_request("alice", "pw", attributes=[attribute], message_authenticator=True).code_name, "Access-Accept")
+        return [entry["serverip"] for entry in stub.requests("AUTH")]
+
+    @needs_loopback_net
+    def test_proxy_sends_the_nas_address(self):
+        self.assertEqual(self.serverips("radius.proxy = yes"), ["192.0.2.50", "2001:db8::50"])
+
+    @needs_loopback_net
+    def test_default_sends_the_sender_address(self):
+        self.assertEqual(self.serverips(""), [NAS, NAS])

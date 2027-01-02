@@ -3506,8 +3506,8 @@ static char *user_profile_key(tac_session *session, size_t *key_len)
     char rewritten = session->username_rewritten;
     str_t rewritten_s = { .txt = &rewritten, .len = 1 };
     str_t *f[] = { &session->user->key.name, &session->username, &session->username_orig, &session->nac_addr_ascii, &session->port,
-	&rewritten_s, &session->nac_dns_name, &session->ctx->device_dns_name, &host, &priv_lvl, &session->service, &session->protocol,
-	or_none(session->type), or_none(session->authen_action), or_none(session->authen_type), or_none(session->authen_service),
+	&rewritten_s, &session->nac_dns_name, session_device_dns_name(session), session_device_addr_ascii(session), &host, &priv_lvl,
+	&session->service, &session->protocol, or_none(session->type), or_none(session->authen_action), or_none(session->authen_type), or_none(session->authen_service),
 	or_none(session->authen_method)
 #ifdef WITH_SSL
 	, session->tls_data ? &session->tls_data->tls_peer_cert_issuer : &no_tls,
@@ -6994,7 +6994,7 @@ static int tac_script_cond_eval(tac_session *session, struct mavis_cond *m, enum
 		res = v6_contains(&((struct in6_cidr *) (m->s.rhs))->addr, ((struct in6_cidr *) (m->s.rhs))->mask, &session->nac_address);
 	    break;
 	case S_nas:
-	    res = v6_contains(&((struct in6_cidr *) (m->s.rhs))->addr, ((struct in6_cidr *) (m->s.rhs))->mask, &session->ctx->device_addr);
+	    res = v6_contains(&((struct in6_cidr *) (m->s.rhs))->addr, ((struct in6_cidr *) (m->s.rhs))->mask, session_device_addr(session));
 	    break;
 	default:
 	    return cond_no_path(session, m);
@@ -7007,7 +7007,7 @@ static int tac_script_cond_eval(tac_session *session, struct mavis_cond *m, enum
     case S_net:
 	if (m->s.token == S_nas) {
 	    tac_net *net = (tac_net *) (m->s.rhs);
-	    struct in6_addr addr = session->ctx->device_addr;
+	    struct in6_addr addr = *session_device_addr(session);
 	    check_aggregate(session->ctx->realm, &addr, S_net);
 	    res = radix_lookup(net->nettree, &addr, NULL) ? -1 : 0;
 	} else if (m->s.token != S_nac && m->s.token != S_client && m->s.token != S_clientname)
@@ -7168,7 +7168,7 @@ static int tac_script_cond_eval(tac_session *session, struct mavis_cond *m, enum
 	case S_nas:
 	case S_device:
 	case S_deviceaddress:
-	    v = &session->ctx->device_addr_ascii;
+	    v = session_device_addr_ascii(session);
 	    break;
 	case S_aaa_protocol:
 	    v = &codestring[session->ctx->aaa_protocol];
@@ -7179,10 +7179,12 @@ static int tac_script_cond_eval(tac_session *session, struct mavis_cond *m, enum
 		v = &session->nac_dns_name;
 	    break;
 	case S_devicedns:
-	case S_nasname:
-	    if (session->ctx->device_dns_name.txt && *session->ctx->device_dns_name.txt)
-		v = &session->ctx->device_dns_name;
-	    break;
+	case S_nasname:{
+		str_t *name = session_device_dns_name(session);
+		if (name->txt && *name->txt)
+		    v = name;
+		break;
+	    }
 	case S_deviceport:
 	case S_port:
 	    v = &session->port;

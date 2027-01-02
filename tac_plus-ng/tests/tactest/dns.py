@@ -32,12 +32,13 @@ class Server:
     """A UDP server on (address, port) that answers every query with the PTR name; port 0 picks a free port.
 
     device binds the socket to a network device (SO_BINDTODEVICE), e.g. a VRF. SO_REUSEADDR lets
-    a second server use the same address and port in another VRF. queries counts what it got.
+    a second server use the same address and port in another VRF. queries counts what it got, questions
+    keeps the question of each query.
     answers: a PTR name for some questions (name, type, class) instead of name.
     """
 
     def __init__(self, name, address="127.0.0.1", port=0, device=None, answers=None):
-        self.name, self.answers, self.queries = name, answers or {}, 0
+        self.name, self.answers, self.queries, self.questions = name, answers or {}, 0, []
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         if device:
             self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, device.encode())
@@ -52,6 +53,7 @@ class Server:
             if select.select([self.sock], [], [], 0.1)[0]:
                 query, peer = self.sock.recvfrom(4096)
                 self.queries += 1
+                self.questions.append(question(query))
                 self.sock.sendto(ptr_reply(query, self.answers.get(question(query), self.name)), peer)
 
     def close(self):

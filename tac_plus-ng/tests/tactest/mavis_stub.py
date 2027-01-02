@@ -103,7 +103,8 @@ user, realm, result, caller_cap (null when absent), in_result (the result
 that the request had from an earlier module, or null), in_member (the
 TACMEMBER that it had, or null), custom (the values of CUSTOM_0 to
 CUSTOM_3, each null when absent), certdata (the certificate data,
-AV_A_CERTDATA, or null). Never the password.
+AV_A_CERTDATA, or null), serverip (the device address, AV_A_SERVERIP, or
+null). Never the password.
 """
 
 import hashlib
@@ -263,7 +264,7 @@ def serve(libdir):
                  "caller_cap": av.get(M.AV_A_CALLER_CAP), "in_result": av.get(M.AV_A_RESULT),
                  "in_member": av.get(M.AV_A_TACMEMBER),
                  "custom": [av.get(a) for a in (M.AV_A_CUSTOM_0, M.AV_A_CUSTOM_1, M.AV_A_CUSTOM_2, M.AV_A_CUSTOM_3)],
-                 "certdata": av.get(M.AV_A_CERTDATA)}
+                 "certdata": av.get(M.AV_A_CERTDATA), "serverip": av.get(M.AV_A_SERVERIP)}
         if new_ok is not None:
             entry["new_password"] = new_ok
         if state.get("env"):

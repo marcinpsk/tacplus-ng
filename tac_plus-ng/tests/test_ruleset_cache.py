@@ -49,7 +49,7 @@ RADIUS = f"""
 		radius.proxy = yes
 	}}
 	device other {{
-		address = 192.0.2.50
+		address = 192.0.2.0/24
 		tag = far
 	}}
 	user alice {{
@@ -370,8 +370,8 @@ class RadiusField(DaemonTestCase):
 
     CONFIG = None
 
-    def client(self, script):
-        d = self.start_daemon(RADIUS % script)
+    def client(self, script, top=""):
+        d = self.start_daemon(top + RADIUS % script)
         return self.radius(SECRET, daemon=d, source=NAS, tcp=True)
 
     def access(self, client, attributes=()):
@@ -387,6 +387,20 @@ class RadiusField(DaemonTestCase):
         client = self.client("if (device.tag == far) deny profile = ok permit")
         self.assertEqual(self.access(client), "Access-Accept")
         self.assertEqual(self.access(client, [(NAS_IP_ADDRESS, bytes([192, 0, 2, 50]))]), "Access-Reject")
+
+    def test_device_address(self):
+        """Two NAS addresses of one device: radius.proxy = yes makes each the device address of its request."""
+        for condition in ("device.address == 192.0.2.50", "device.address =~ /^192[.]0[.]2[.]50$$/", "device == near"):
+            with self.subTest(condition=condition):
+                client = self.client(permit_if(condition), top="\tnet near { address = 192.0.2.50 }\n")
+                self.assertEqual(self.access(client, [(NAS_IP_ADDRESS, bytes([192, 0, 2, 50]))]), "Access-Accept")
+                self.assertEqual(self.access(client, [(NAS_IP_ADDRESS, bytes([192, 0, 2, 51]))]), "Access-Reject")
+
+    def test_device_dns_name(self):
+        top = "\tdns preload address 192.0.2.50 = a.example\n\tdns preload address 192.0.2.51 = b.example\n"
+        client = self.client(permit_if("device.dnsname == a.example"), top=top)
+        self.assertEqual(self.access(client, [(NAS_IP_ADDRESS, bytes([192, 0, 2, 50]))]), "Access-Accept")
+        self.assertEqual(self.access(client, [(NAS_IP_ADDRESS, bytes([192, 0, 2, 51]))]), "Access-Reject")
 
     def test_string_attribute(self):
         client = self.client(permit_if("radius[Called-Station-Id] == aa"))

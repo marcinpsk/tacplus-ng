@@ -705,6 +705,7 @@ device router.example.com {
             <listitem>
               <para><literal>dns reverse-lookup</literal> [ <literal>nac</literal> | <literal>nas</literal> ] <literal> = </literal> ( <literal>yes</literal> | <literal>no</literal> )</para>
               <para>This will perform a DNS reverse lookup on the NAC address, the NAS address or (if unspecified) both.</para>
+              <para>The NAS address lookup is for the address of the device that sent the request. For a device address that <literal>radius.proxy</literal> takes from a RADIUS attribute, the daemon sends no DNS query (see <literal>radius.proxy</literal>).</para>
               <para>The names in <literal>client.dnsname</literal> and <literal>device.dnsname</literal> come from the PTR record of the address, or from <literal>dns preload</literal>. The daemon does not look up the address of the name to confirm the PTR record. The owner of the reverse DNS zone of an address can set any name for it. Thus a condition on these names alone does not identify a client or a device. Use the address conditions for access decisions: <literal>device</literal>, and <literal>client</literal> if you trust the device to report the client address.</para>
             </listitem>
             <listitem>
@@ -982,11 +983,11 @@ device router.example.com {
                 </row>
                 <row>
                   <entry><literal>${device.address}</literal>, <literal>${nas}</literal> [deprecated]</entry>
-                  <entry>Device IP address</entry>
+                  <entry>Device IP address. For a RADIUS request, see <literal>radius.proxy</literal>.</entry>
                 </row>
                 <row>
                   <entry><literal>${device.dnsname}</literal>, <literal>${nas-name}</literal> [deprecated]</entry>
-                  <entry>Device DNS reverse mapping</entry>
+                  <entry>Device DNS reverse mapping of <literal>${device.address}</literal></entry>
                 </row>
                 <row>
                   <entry><literal>${device.name}</literal>, <literal>${host}</literal> [deprecated]</entry>
@@ -1227,7 +1228,7 @@ device router.example.com {
                   <entry>
                     <literal>${peer.address}</literal>
                   </entry>
-                  <entry>Communication peer IP address</entry>
+                  <entry>Communication peer IP address. It does not change with <literal>radius.proxy</literal>.</entry>
                 </row>
                 <row>
                   <entry>
@@ -2853,6 +2854,8 @@ backend backendtacplus
         Examples are <literal>mavis_tacplus_radius.pl</literal> with the <literal>Authen::Radius</literal> Perl module and a RADIUS server
         that has a policy for each NAS (the script then sends an IPv4 device address as <literal>NAS-IP-Address</literal>),
         and a script back-end that reads the device address.
+        For a RADIUS request from a device with <literal>radius.proxy = yes</literal>, a <literal>NAS-IP-Address</literal> or
+        <literal>NAS-IPv6-Address</literal> attribute can give the device address (see <literal>radius.proxy</literal>).
         For such a back-end, set <literal>mavis cache timeout = 0</literal> in all realms that use the back-end, also in a child realm
         that sets its own <literal>mavis cache timeout</literal>.
         Else, in the cache period, a device can get the answer that another device got at the last login of the user, for example another profile.
@@ -3067,9 +3070,9 @@ tacacs-server host 192.168.0.1 single-connection key your key here</screen>
         <listitem>
           <para><literal>radius.proxy =</literal> ( <literal>yes</literal> | <literal>no</literal> )</para>
           <para>Lets a RADIUS request from this device select another device. Defaults to <literal>no</literal>. A child device inherits this setting from its parent device. You can also set it in realm context. A device without the setting gets it through its chain of parent devices, and the chain ends at the realm of its top device. A child realm inherits the realm setting.</para>
-          <para>With <literal>yes</literal>, the <literal>NAS-IP-Address</literal> or <literal>NAS-IPv6-Address</literal> attribute of a RADIUS request can select another device: if the address differs from the address of the sender and the device lookup of the realm (after the <literal>aggregate device</literal> ranges) finds a device for it, that device becomes the device of the request. Else the device that sent the request stays the device of the request. Conditions that match a device by name or by tag (for example in a ruleset), the script of that device for RADIUS accounting, and <literal>${device}</literal> in the logs use the selected device. Conditions on <literal>device.address</literal>, conditions that compare the device with a named network, and the device script for authentication still use the device that sent the request or its address. The selection does not change how the daemon checks the request and signs the reply. Set <literal>yes</literal> only for a device that sends requests for other devices, for example a RADIUS proxy.</para>
-          <para>With <literal>no</literal>, the device that sent the request stays the device of the request. The attribute still sets the device address in the logs (<literal>${device.address}</literal>). When the attribute address differs from the address of the sender, the <literal>PACKET</literal> debug output shows that this address did not select a device.</para>
-          <para>Upgrade step: earlier versions let each device select another device with <literal>NAS-IP-Address</literal>. After the upgrade, add <literal>radius.proxy = yes</literal> to the device of each RADIUS proxy that sends requests for other devices.</para>
+          <para>With <literal>yes</literal>, the <literal>NAS-IP-Address</literal> or <literal>NAS-IPv6-Address</literal> attribute of a RADIUS request gives the device address of the request, if the address differs from the address of the sender. If the request has both attributes, <literal>NAS-IP-Address</literal> applies. Each use of the device address then uses this address: conditions on <literal>device.address</literal>, conditions that compare the device with an address or a named network, <literal>${device.address}</literal> in the logs, and the device address in MAVIS queries that send one (<literal>SERVERIP</literal>). The device DNS name (<literal>device.dnsname</literal>, <literal>${device.dnsname}</literal>) is the name of this address. The daemon gets this name only from <literal>dns preload</literal> and from earlier reverse lookups that it keeps. It sends no DNS query for this address. If the device lookup of the realm (after the <literal>aggregate device</literal> ranges) finds a device for the address, that device becomes the device of the request. Else the device that sent the request stays the device of the request. Conditions that match a device by name or by tag (for example in a ruleset), the script of that device for RADIUS accounting, and <literal>${device}</literal> in the logs use the selected device. The device script for authentication still uses the device that sent the request. <literal>${peer.address}</literal> in the logs and the address at the start of each daemon message (debug output and errors) do not change: they are the addresses of the connection. The selection does not change how the daemon checks the request and signs the reply. Set <literal>yes</literal> only for a device that sends requests for other devices, for example a RADIUS proxy.</para>
+          <para>With <literal>no</literal>, the device that sent the request stays the device of the request, and the address of the sender stays the device address. The attribute does not change the device address: the device conditions, <literal>${device.address}</literal>, <literal>${device.dnsname}</literal> and <literal>SERVERIP</literal> use the address of the sender. The attribute itself stays a RADIUS attribute of the request: a <literal>radius[NAS-IP-Address]</literal> condition and <literal>${args}</literal> in a RADIUS log show it. When the attribute address differs from the address of the sender, the <literal>PACKET</literal> debug output shows that this address did not select a device.</para>
+          <para>Upgrade step: earlier versions let each device select another device with <literal>NAS-IP-Address</literal>, and the attribute set <literal>${device.address}</literal> in the logs. After the upgrade, add <literal>radius.proxy = yes</literal> to the device of each RADIUS proxy that sends requests for other devices. For the other devices, <literal>${device.address}</literal> shows the address of the sender.</para>
         </listitem>
         <listitem>
           <para>
@@ -4074,7 +4077,7 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"</screen>
                   <literal>== != =~ !~</literal>
                 </entry>
                 <entry>Device (host) address</entry>
-                <entry/>
+                <entry>For a RADIUS request, see <literal>radius.proxy</literal>.</entry>
               </row>
               <row>
                 <entry>
@@ -4084,7 +4087,7 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"</screen>
                   <literal>== != =~ !~</literal>
                 </entry>
                 <entry>Device (host) DNS PTR record</entry>
-                <entry/>
+                <entry>The name of the <literal>device.address</literal> address</entry>
               </row>
               <row>
                 <entry>
