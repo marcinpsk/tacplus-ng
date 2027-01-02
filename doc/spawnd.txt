@@ -2,7 +2,7 @@ spawnd
 
 Marc Huber
 
-   $Id: 3b3456aa1a4334e5ff1555a5340cc43e891b1cfd $
+   $Id: c546092721ac475ce4eb1dbf1e8044d25b4d8652 $
      __________________________________________________________
 
    Table of Contents
@@ -91,14 +91,16 @@ spawnd [ -b | -f ] [ -p pidfile-name ] [ -P ] [ -d level ] configuration
 
    At its start, spawnd exits with status 75 (EX_TEMPFAIL) if it
    cannot bind a listener that has no bind retry delay. This
-   applies to a failed bind(2) or listen(2) call and to a VRF that
-   spawnd cannot set. spawnd exits before it starts a server
-   process. A listener with a bind retry delay does not cause an
-   exit: spawnd starts and tries the listener again. To start
-   without a listener whose address can be missing at start, give
-   that listener a bind retry delay. In the background, spawnd
-   binds its listeners after it forks, so the exit status does not
-   get to the command that started it. Syslog gets the error.
+   applies to a failed bind(2) or listen(2) call, to a VRF that
+   spawnd cannot set, and to a user, group or mode that spawnd
+   cannot set on the socket of a path. spawnd exits before it
+   starts a server process. A listener with a bind retry delay
+   does not cause an exit: spawnd starts and tries the listener
+   again. To start without a listener whose address can be missing
+   at start, give that listener a bind retry delay. In the
+   background, spawnd binds its listeners after it forks, so the
+   exit status does not get to the command that started it. Syslog
+   gets the error.
 
    After a SIGHUP, the new image does not exit for a listener that
    it cannot bind. It keeps the listeners of the old image and
@@ -111,13 +113,15 @@ spawnd [ -b | -f ] [ -p pidfile-name ] [ -P ] [ -d level ] configuration
    each listener whose bind(2) or listen(2) call fails at its
    start, for example bind to [127.0.0.1]:49 failed: Address
    already in use or listen on [127.0.0.1]:49 failed: Address
-   already in use. At the first start, before it exits, it also
-   writes listener [127.0.0.1]:49 is not bound and has no "bind
-   retry delay". Exiting. The new image after a SIGHUP writes the
-   failed calls too. spawnd does not write these lines in the
-   background or when it runs from inetd (inetd gives the listener
-   as standard error too). The retries of bind retry delay write
-   no line.
+   already in use. For a user, group or mode of a path that it
+   cannot set, the line is chown of /run/tac.sock failed:
+   Operation not permitted (or chmod of). At the first start,
+   before it exits, it also writes listener [127.0.0.1]:49 is not
+   bound and has no "bind retry delay". Exiting. The new image
+   after a SIGHUP writes the failed calls too. spawnd does not
+   write these lines in the background or when it runs from inetd
+   (inetd gives the listener as standard error too). The retries
+   of bind retry delay write no line.
 
    For each listener that it binds, spawnd logs one line to syslog
    with its syslog severity (default INFO), for example bind to
@@ -206,6 +210,10 @@ id = ftpd { }
        This directive may appear multiple times. Matches are tried
        in order. IPv6 ACLs are supported. Default is to accept
        everything.
+       The peer of a listener with path has no IP address, so an
+       ACL cannot apply to it. A configuration with an ACL and a
+       listener with path is a configuration error. Control the
+       access to the path with mode, userid and groupid.
        Example:
 permit 127.0.0.1/8
 deny 192.168.5.0/8
@@ -296,12 +304,34 @@ acl accept ::1
           + path = Path
             This directive specifies the path to the UNIX domain
             socket.
+            spawnd removes the file on the path before it binds
+            the socket. Right after the bind, it sets the mode,
+            and then the user and the group of the socket. If it
+            cannot set them, it closes and removes the socket.
+            This is the same as a bind(2) failure: with bind retry
+            delay, spawnd tries again after the delay. Without it,
+            spawnd exits with status 75 at the start. The peer of
+            a listener with path has no IP address, so no host or
+            device of the server matches it, and tac_plus rejects
+            it also with a key of the realm. A listener with path
+            takes only type = STREAM, and the path must not be
+            empty. A socket that spawnd keeps across a SIGHUP
+            keeps its user, group and mode. A change of these
+            needs a restart of spawnd. Make sure that only the
+            user of spawnd can write to the directory of the path.
           + mode = Mode
             This sets the file creation mode.
           + userid = UserID
-            This specifies the user ID for socket creation.
+            This specifies the user ID for socket creation. A user
+            name also sets the group of that user. A groupid after
+            it sets a different group.
           + groupid = GroupID
             This specifies the group ID for socket creation.
+            Without userid and groupid, the socket gets the user
+            of spawnd and the group that the system gives a new
+            file in the directory. A user or a group with the ID
+            4294967295 is a configuration error: chown(2) takes
+            this ID as "no change".
           + sticky cache period = Seconds
             This option tells the daemon to try to forward all
             connections from a particular source address to the
