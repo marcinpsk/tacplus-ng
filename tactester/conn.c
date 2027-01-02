@@ -529,7 +529,8 @@ int conn_connect(struct conn *conn)
 	return -1;
     }
 
-    if (su_bind(conn->fd, &conn->su_local)) {
+    // without "source address", connect() picks the source address
+    if (conn->su_local.sa.sa_family != AF_UNSPEC && su_bind(conn->fd, &conn->su_local)) {
 	return conn_connect_fail(conn);
     }
 
