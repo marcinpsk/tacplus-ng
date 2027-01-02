@@ -9575,7 +9575,7 @@ class InterimReturn(DaemonTestCase):
     """ "return" in "script interim" keeps the answer away from the module, also when it comes back later.
 
     The external module delivers its answer through Mavis_send(), and there
-    "return" went on to mavis_recv_out(). Mavis_recv() already skips it.
+    "return" went on to mavis_recv_out().
     """
 
     CONFIG = None

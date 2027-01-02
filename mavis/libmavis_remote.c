@@ -681,8 +681,6 @@ static int mavis_recv_in(mavis_ctx * mcx, av_ctx ** ac, void *app_ctx)
 	RB_delete_but_keep_data(mcx->outgoing, r);
 	free(qp);
 	result = mavis_send_answer(mcx, ac);
-	if (result == MAVIS_FINAL)
-	    result = MAVIS_FINAL_DEFERRED;
     }
 
     DebugOut(DEBUG_MAVIS);

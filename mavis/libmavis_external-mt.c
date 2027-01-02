@@ -810,8 +810,6 @@ static int mavis_recv_in(mavis_ctx *mcx, av_ctx **ac, void *app_ctx)
 	if (rs)
 	    RB_delete(mcx->by_serial, rs);
 	res = mavis_send_answer(mcx, ac);
-	if (res == MAVIS_FINAL)
-	    res = MAVIS_FINAL_DEFERRED;
 	free(qp);
     }
 

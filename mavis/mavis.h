@@ -44,7 +44,6 @@
 #define MAVIS_DEFERRED	1	/* response deferred */
 #define MAVIS_IGNORE	2	/* ignore response */
 #define MAVIS_TIMEOUT	3	/* query timed out */
-#define MAVIS_FINAL_DEFERRED	4	/* final response, but don't run scripts twice */
 
 /* Internal interface: */
 #define MAVIS_DOWN	16	/* pass request to lower module */
@@ -333,6 +332,12 @@ void av_response_drop(av_ctx *);
 // an answer in a new context takes over what belongs to its request: callback, context, hidden USER_RESPONSE
 void av_inherit(av_ctx *, av_ctx *);
 char *av_get(av_ctx *, int);
+// RESULT of an answer; an answer without RESULT is NFD, as at the end of the chain (mavis_send())
+static __inline__ char *av_result(av_ctx *ac)
+{
+    char *r = av_get(ac, AV_A_RESULT);
+    return r ? r : AV_V_RESULT_NOTFOUND;
+}
 void av_set(av_ctx *, int, char *);
 void av_setf(av_ctx *, int, char *, ...)
     __attribute__((format(printf, 3, 4)));

@@ -242,8 +242,8 @@ int mavis_recv(mavis_ctx *mcx, av_ctx **ac, void *app_ctx)
 {
     DebugIn(DEBUG_MAVIS);
     int result = mcx->recv(mcx, ac, app_ctx);
-    if (result == MAVIS_FINAL_DEFERRED)
-	result = MAVIS_FINAL;
+    if (result == MAVIS_DOWN)	// no module has an answer for app_ctx
+	result = MAVIS_IGNORE;
     DebugOut(DEBUG_MAVIS);
     return result;
 }
