@@ -6118,6 +6118,114 @@ class EapClientBinding(EapTlsTestCase):
         self.assertEqual(again.code_name, "Access-Accept", again)
 
 
+NAS_IP_ADDRESS = 4
+# behind a RADIUS proxy: nas-a has two addresses, nas-b one, 192.0.2.99 is no device
+EAP_PROXY_DEVICES = """
+\tdevice nas-a {
+\t\taddress = 192.0.2.10, 192.0.2.11
+\t}
+\tdevice nas-b {
+\t\taddress = 192.0.2.20
+\t}
+"""
+
+
+class _NasIpClient:
+    """A RADIUS client that sends this NAS-IP-Address in each Access-Request, in place of the one in the request."""
+
+    def __init__(self, client, address):
+        self.client = client
+        self.address = bytes(int(octet) for octet in address.split("."))
+
+    def exchange(self, request, **kw):
+        request.attributes = [(t, v) for t, v in request.attributes if t != NAS_IP_ADDRESS]
+        request.attributes.append((NAS_IP_ADDRESS, self.address))
+        return self.client.exchange(request, **kw)
+
+
+class EapProxyDeviceBinding(EapInitialDuplicateHelpers, EapTlsTestCase):
+    """With radius.proxy, an EAP State also belongs to the device that NAS-IP-Address selects."""
+
+    POLICY = eap_policy(users=EAP_USERS + EAP_PROXY_DEVICES, device="\t\tradius.proxy = yes\n")
+    completed = EapClientBinding.completed
+    eap_identifier = staticmethod(EapClientBinding.eap_identifier)
+    assert_failure = EapClientBinding.assert_failure
+    # another device, another address of the same device, no device
+    OTHER_NAS = ("192.0.2.20", "192.0.2.11", "192.0.2.99")
+
+    def assert_full_accept(self, reply, request):
+        self.assertEqual(reply.code_name, "Access-Accept", reply)
+        self.assertEqual(cisco_avpairs(reply), [b"shell:priv-lvl=15"])
+        for vendor_type in (MS_MPPE_RECV_KEY, MS_MPPE_SEND_KEY):
+            values = mppe_vsa_values(reply, vendor_type)
+            self.assertEqual(len(values), 1, reply)
+            self.assertEqual(len(mppe_decrypt(values[0], b"radsecret", request.authenticator)[0]), 32)
+
+    def test_state_with_another_nas_ip_is_rejected(self):
+        c = self.radius("radsecret")
+        for address in self.OTHER_NAS:
+            with self.subTest(nas=address):
+                ack = self.completed(_NasIpClient(c, "192.0.2.10"))
+                reply = self.exchange_checked(_NasIpClient(c, address), ack)
+                self.assert_failure(reply, self.eap_identifier(ack))
+                self.assertEqual(cisco_avpairs(reply), [])
+                self.assertEqual(mppe_vsa_values(reply, MS_MPPE_RECV_KEY), [])
+                self.assertEqual(mppe_vsa_values(reply, MS_MPPE_SEND_KEY), [])
+                # the same NAS-IP-Address still gets the cached Access-Accept
+                again = self.exchange_checked(_NasIpClient(c, "192.0.2.10"), ack)
+                self.assert_full_accept(again, ack)
+
+    def test_retransmission_with_the_same_nas_ip_gets_the_cached_accept(self):
+        c = _NasIpClient(self.radius("radsecret"), "192.0.2.10")
+        ack = self.completed(c)
+        self.assert_full_accept(self.exchange_checked(c, ack), ack)
+
+    def identity_request(self, address, authenticator):
+        eap = radius.eap_packet(radius.EAP_RESPONSE, 1, radius.EAP_TYPE_IDENTITY, b"cert-user")
+        return radius.Packet(radius.ACCESS_REQUEST, identifier=42, authenticator=authenticator,
+                             attributes=[(radius.USER_NAME, b"cert-user")] + radius.eap_attributes(eap) +
+                                        [(NAS_IP_ADDRESS, bytes(int(o) for o in address.split(".")))])
+
+    def test_retransmitted_initial_request_gets_the_same_first_reply(self):
+        """RFC 5080 2.2.2 for the same NAS-IP-Address."""
+        c = self.radius("radsecret")
+        r1, r2 = self.send_identical(c, self.identity_request("192.0.2.10", os.urandom(16)))
+        eap1 = self.assert_tls_start(r1)
+        self.assertEqual(eap1[1], self.assert_tls_start(r2)[1], "EAP identifier differs")
+        self.assertEqual(r1.get(radius.STATE), r2.get(radius.STATE), "State differs")
+        self.complete_handshake(_NasIpClient(c, "192.0.2.10"), r1.get(radius.STATE)[0], eap1[1])
+
+    def test_initial_request_with_another_nas_ip_is_no_duplicate(self):
+        c = self.radius("radsecret")
+        authenticator = os.urandom(16)
+        first = self.identity_request("192.0.2.10", authenticator)
+        c.send_raw(first.encode(c.secret, message_authenticator=True))
+        reply = self.recv_checked(c, first)
+        self.assert_tls_start(reply)
+        state1 = reply.get(radius.STATE)
+        for address in self.OTHER_NAS:
+            with self.subTest(nas=address):
+                other = self.identity_request(address, authenticator)
+                c.send_raw(other.encode(c.secret, message_authenticator=True))
+                reply = self.recv_checked(c, other)
+                self.assert_tls_start(reply)
+                self.assertNotEqual(reply.get(radius.STATE), state1)
+
+
+class EapNoProxyDeviceBinding(EapTlsTestCase):
+    """Without radius.proxy, NAS-IP-Address selects no device: the State stays with the sender."""
+
+    POLICY = eap_policy(users=EAP_USERS + EAP_PROXY_DEVICES)
+    completed = EapClientBinding.completed
+
+    def test_state_with_another_nas_ip_gets_the_cached_accept(self):
+        c = self.radius("radsecret")
+        ack = self.completed(_NasIpClient(c, "192.0.2.10"))
+        again = self.exchange_checked(_NasIpClient(c, "192.0.2.20"), ack)
+        self.assertEqual(again.code_name, "Access-Accept", again)
+        self.assertEqual(cisco_avpairs(again), [b"shell:priv-lvl=15"])
+
+
 @needs_crypto
 class EapCompletedGrace(EapTlsTestCase):
     """A completed EAP session lives for EAP_COMPLETED_GRACE, not eap_timeout."""

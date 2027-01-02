@@ -440,7 +440,7 @@ void mavis_lookup(tac_session *session, void (*f)(tac_session *), const char *co
     av_set(avc, AV_A_USER, session->username.txt);
     av_setf(avc, AV_A_TIMESTAMP, "%d", session->session_id);
     av_set(avc, AV_A_TACTYPE, (char *) type);
-    av_set(avc, AV_A_SERVERIP, session->ctx->device_addr_ascii.txt);
+    av_set(avc, AV_A_SERVERIP, session_device_addr_ascii(session)->txt);
     if (session->passwd_changeable)
 	av_set(avc, AV_A_CALLER_CAP, ":chpw:");
     if (session->nac_addr_valid)

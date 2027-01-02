@@ -563,6 +563,7 @@ typedef struct tac_session tac_session;
 
 struct radius_data {
     enum token type;
+    BISTATE(device_addr_set);	/* radius.proxy: NAS-IP-Address or NAS-IPv6-Address gives the device address below, see session_device_addr() */
     str_t device_dns_name;
     str_t device_addr_ascii;
     struct in6_addr device_addr;
@@ -1083,6 +1084,9 @@ int parse_dacl_fmt(struct sym *sym, tac_session * session, tac_realm * r, char *
 void parse_log(struct sym *, tac_realm *);
 char *eval_log_format(tac_session *, struct context *, struct logfile *, struct log_item *, time_t, size_t *);
 str_t *eval_log_format_privlvl(tac_session *, struct context *, struct logfile *);
+struct in6_addr *session_device_addr(tac_session *);
+str_t *session_device_addr_ascii(tac_session *);
+str_t *session_device_dns_name(tac_session *);
 struct log_item *parse_log_format_inline(char *, char *, int);
 
 tac_user *new_user(char *, enum token, tac_realm *);
@@ -1148,6 +1152,7 @@ struct revmap {
 
 void get_revmap_nac(tac_session *);
 void get_revmap_nas(tac_session *);
+void get_revmap_device(tac_session *);
 void add_revmap(tac_realm *, struct in6_addr *, char *, int, int);
 void free_reverse(void *, void *);
 void resume_session(tac_session *, int);

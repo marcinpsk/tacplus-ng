@@ -1739,8 +1739,6 @@ static void rad_set_fields(tac_session *session)
 {
     session->radius_data->key = session->ctx->key;
     session->radius_data->key_fixed = session->ctx->key_fixed;
-    session->radius_data->device_dns_name = session->ctx->device_dns_name;
-    session->radius_data->device_addr_ascii = session->ctx->device_addr_ascii;
     rad_get(session->radius_data->pak_in, session->mem, -1, RADIUS_A_USER_NAME, S_string_keyword, &session->username.txt, &session->username.len);
     // MAVIS and the cache use the name before a NUL
     str_set(&session->username, session->username.txt, session->username.len);
@@ -1776,25 +1774,38 @@ static void rad_set_fields(tac_session *session)
     if (!rad_get(session->radius_data->pak_in, session->mem, -1, RADIUS_A_SERVICE_TYPE, S_integer, &session->service_type, &service_type_len))
 	rad_dict_get_val(-1, RADIUS_A_SERVICE_TYPE, session->service_type, &session->service.txt, &session->service.len);
 
-    session->radius_data->device_addr = session->ctx->device_addr;
+    struct in6_addr nas_addr = session->ctx->device_addr;
 
-    if (!rad_get
-	(session->radius_data->pak_in, session->mem, -1, RADIUS_A_NAS_IP_ADDRESS, S_ipv4addr, ((char *) &session->radius_data->device_addr) + 12, NULL)) {
-	uint32_t *u32 = (uint32_t *) & session->radius_data->device_addr;
+    if (!rad_get(session->radius_data->pak_in, session->mem, -1, RADIUS_A_NAS_IP_ADDRESS, S_ipv4addr, ((char *) &nas_addr) + 12, NULL)) {
+	uint32_t *u32 = (uint32_t *) & nas_addr;
 	u32[0] = 0;
 	u32[1] = 0;
 	u32[2] = 0xffff;
 	u32[3] = ntohl(u32[3]);
-    } else if (!rad_get(session->radius_data->pak_in, session->mem, -1, RADIUS_A_NAS_IPV6_ADDRESS, S_ipv6addr, &session->radius_data->device_addr, NULL)) {
-	uint32_t *u32 = (uint32_t *) & session->radius_data->device_addr;
+    } else if (!rad_get(session->radius_data->pak_in, session->mem, -1, RADIUS_A_NAS_IPV6_ADDRESS, S_ipv6addr, &nas_addr, NULL)) {
+	uint32_t *u32 = (uint32_t *) & nas_addr;
 	for (int i = 0; i < 4; i++)
 	    u32[i] = ntohl(u32[i]);
     }
 
-    if (memcmp(&session->radius_data->device_addr, &session->ctx->device_addr, sizeof(session->ctx->device_addr))) {
+    if (memcmp(&nas_addr, &session->ctx->device_addr, sizeof(nas_addr))) {
+	char buf[256];
+	sockaddr_union su;
+	char *nas_addr_ascii = ((!su_htop(&su, &nas_addr, AF_INET) || !su_htop(&su, &nas_addr, AF_INET6))
+				&& su_ntoa(&su, buf, sizeof(buf))) ? buf : "<unknown>";
+	if (session->ctx->host->radius_proxy != TRISTATE_YES) {
+	    report(session, LOG_DEBUG, DEBUG_PACKET_FLAG, "device '%s' has no radius.proxy = yes: NAS address %s does not select a device",
+		   session->ctx->host->name.txt, nas_addr_ascii);
+	    return;
+	}
+	// the one device address of the session for each condition, log and MAVIS request
+	session->radius_data->device_addr_set = BISTATE_YES;
+	session->radius_data->device_addr = nas_addr;
+	str_set(&session->radius_data->device_addr_ascii, mem_strdup(session->mem, nas_addr_ascii), 0);
+	get_revmap_device(session);
 	radixtree_t *rxt = lookup_hosttree(session->ctx->realm);
-	if (rxt && session->ctx->host->radius_proxy == TRISTATE_YES) {
-	    struct in6_addr agg_addr = session->radius_data->device_addr;
+	if (rxt) {
+	    struct in6_addr agg_addr = nas_addr;
 	    check_aggregate(session->ctx->realm, &agg_addr, S_device);
 	    tac_host *h = radix_lookup(rxt, &agg_addr, NULL);
 	    if (h) {
@@ -1802,15 +1813,6 @@ static void rad_set_fields(tac_session *session)
 		session->host = h;
 	    }
 	}
-	str_set(&session->radius_data->device_dns_name, NULL, 0);
-	sockaddr_union su;
-	if (!su_htop(&su, &session->radius_data->device_addr, AF_INET) || !su_htop(&su, &session->radius_data->device_addr, AF_INET6)) {
-	    char buf[256];
-	    str_set(&session->radius_data->device_addr_ascii, mem_strdup(session->mem, su_ntoa(&su, buf, sizeof(buf)) ? buf : NULL), 0);
-	}
-	if (session->ctx->host->radius_proxy != TRISTATE_YES)
-	    report(session, LOG_DEBUG, DEBUG_PACKET_FLAG, "device '%s' has no radius.proxy = yes: NAS address %s does not select a device",
-		   session->ctx->host->name.txt, session->radius_data->device_addr_ascii.txt);
     }
 }
 

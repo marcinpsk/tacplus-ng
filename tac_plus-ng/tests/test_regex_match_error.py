@@ -632,7 +632,7 @@ class RadiusRewriteWithoutUserName(DaemonTestCase):
 
 @needs_loopback_net
 class RadiusLogRewriteError(DaemonTestCase):
-    """A log rewrite error of a RADIUS request names the device address of the other log lines (NAS-IP-Address)."""
+    """A log rewrite error of a RADIUS request names the device address of the other log lines (NAS-IP-Address with radius.proxy)."""
 
     UDP = True
     CONFIG = """
@@ -642,6 +642,7 @@ class RadiusLogRewriteError(DaemonTestCase):
 		address = 127.0.0.6
 		key = tactest
 		radius.key = radsecret
+		radius.proxy = yes
 	}
 	user bob {
 		password login = clear pw

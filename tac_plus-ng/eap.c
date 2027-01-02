@@ -2320,7 +2320,8 @@ static int eap_client_matches(const struct eap_session *es, tac_session *session
 {
     return eap_host_name_matches(es, session->ctx->host) &&
 	   es->transport == session->ctx->aaa_protocol &&
-	   !memcmp(&es->peer_addr, &session->ctx->device_addr, sizeof(es->peer_addr));
+	   !memcmp(&es->peer_addr, &session->ctx->device_addr, sizeof(es->peer_addr)) &&
+	   !memcmp(&es->device_addr, session_device_addr(session), sizeof(es->device_addr));	// this selects session->host too
 }
 
 static struct eap_session *eap_lookup(tac_session *session, const u_char *state, size_t state_len)
@@ -2417,6 +2418,7 @@ static struct eap_session *eap_new_session(tac_session *session)
 	e->host_name_len = session->ctx->host->name.len;
     }
     e->peer_addr = session->ctx->device_addr;
+    e->device_addr = *session_device_addr(session);
     e->transport = session->ctx->aaa_protocol;
     e->identifier = 1;
     eap_methods_init(r, &e->methods);

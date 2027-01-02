@@ -43,7 +43,7 @@ import time
 import unittest
 from unittest import mock
 
-from tactest import (LINUX, PARSE_ERROR_FIRST_LINE, SOURCE, DaemonTestCase, Stub, config, features, ipv6_available,
+from tactest import (LINUX, PARSE_ERROR_FIRST_LINE, SOURCE, DaemonTestCase, Stub, config, dns, features, ipv6_available,
                      local_address, needs_loopback_net, needs_tcp_diag, needs_udp_diag, needs_unix_diag, needs_wchan,
                      radius, tacacs, udp_diag_missing, wchan)
 from tactest.crypto import challenge_response, mschapv2_challenge_hash, nt_hash
@@ -2247,13 +2247,13 @@ class RadiusProxyDevice(DaemonTestCase):
         return d, found
 
     def test_default_keeps_the_sender(self):
-        """The attribute still gives ${device.address} in the log, as for an address of no device."""
+        """The debug output names the attribute address; ${device.address} in the log stays the sender address."""
         d, found = self.devices(self.SENDER % "" + self.POLICY + self.LOG, debug=32)
         self.assertEqual(found, [b"radius-nas", b"radius-nas"])
         for address in ("192.0.2.50", "2001:db8::50"):
             self.wait_log("stderr", "device 'radius-nas' has no radius.proxy = yes: NAS address %s does not select a device" % address,
                           daemon=d)
-            self.wait_log("nas", "RAD %s\n" % address, daemon=d)
+        self.assertNotIn("192.0.2.50", self.wait_log("nas", "RAD %s\n" % NAS, daemon=d))
 
     def test_no_keeps_the_sender(self):
         self.assertEqual(self.devices(self.SENDER % "radius.proxy = no" + self.POLICY)[1], [b"radius-nas", b"radius-nas"])
@@ -2273,6 +2273,173 @@ class RadiusProxyDevice(DaemonTestCase):
         body = "radius.proxy = yes\n\trealm radius {\n\t%s\n%s\t}\n" % (self.SENDER % "", self.POLICY)
         found = self.devices(body, listener="udp", listen={"udp": "protocol = UDP realm = radius"})[1]
         self.assertEqual(found, [b"other", b"other"])
+
+
+@needs_loopback_net
+class RadiusDeviceAddress(DaemonTestCase):
+    """A request has one device address: NAS-IP-Address or NAS-IPv6-Address if radius.proxy allows it, else the sender address.
+
+    The conditions on the device address, the device DNS name and the logs all use it; ${peer} stays the sender.
+    """
+
+    CONFIG = None
+    # each condition that holds adds its name to Reply-Message
+    CONDITIONS = (
+        ("address other", "device.address == 192.0.2.0/24"),
+        ("address other", "device.address == 2001:db8::/64"),
+        ("address sender", "device.address == 127.0.0.6"),
+        ("net other", "device == far"),
+        ("net sender", "device == near"),
+        ("regex other", "device.address =~ /^(192[.]0[.]2[.]50|2001:db8::50)$$/"),
+        ("regex sender", "device.address =~ /^127[.]0[.]0[.]6$$/"),
+        ("dns other", "device.dnsname =~ /^other[46][.]example$$/"),
+        ("dns sender", "device.dnsname == sender.example"),
+        ("name other", "device.name == other"),
+        ("name sender", "device.name == radius-nas"),
+    )
+    NAS_PORT_ID = 87
+    # the attribute, the device address and DNS name that it gives with radius.proxy = yes, and a NAS-Port-Id for the log line
+    ATTRIBUTES = ((RadiusProxyDevice.NAS_IP_ADDRESS, bytes([192, 0, 2, 50]), "192.0.2.50 other4.example", "v4"),
+                  (RadiusProxyDevice.NAS_IPV6_ADDRESS, bytes.fromhex("20010db8000000000000000000000050"), "2001:db8::50 other6.example",
+                   "v6"))
+    OTHER = [b"address other", b"net other", b"regex other", b"dns other", b"name other"]
+    SENDER = [b"address sender", b"net sender", b"regex sender", b"dns sender", b"name sender"]
+
+    def start(self, option, top=""):
+        script = "\n".join('\t\t\tif (%s) set radius[Reply-Message] = "%s"' % (c, n) for n, c in self.CONDITIONS)
+        return self.start_daemon(top + f"""
+	include = "{DICTIONARY}"
+	dns preload address {NAS} = sender.example
+	dns preload address 192.0.2.50 = other4.example
+	dns preload address 2001:db8::50 = other6.example
+	net near {{ address = {NAS} }}
+	net far {{
+		address = 192.0.2.0/24
+		address = 2001:db8::/64
+	}}
+	{RadiusProxyDevice.SENDER % option}
+	device other {{
+		address = 192.0.2.50, 2001:db8::50
+	}}
+	user alice {{
+		password login = clear alicepw
+		password pap = login
+	}}
+	log nas {{
+		destination = "$tmp/nas.log"
+		radius.access format = "RAD $${{device.address}} $${{device.dnsname}} $${{peer}} $${{port}}"
+		authentication format = "TAC $${{device.address}} $${{device.dnsname}} $${{peer}}"
+		radius.accounting format = "ACCT $${{device.address}} $${{device.dnsname}} $${{peer}} $${{port}}"
+	}}
+	radius.access log = nas
+	authentication log = nas
+	radius.accounting log = nas
+	profile admin {{
+		script {{
+{script}
+			permit
+		}}
+	}}
+	ruleset {{
+		rule {{ script {{ profile = admin permit }} }}
+	}}
+""", udp=True)
+
+    def messages(self, d, attribute, value, tag):
+        c = self.radius(SECRET, daemon=d, source=NAS)
+        r = c.access_request("alice", "alicepw", attributes=[(attribute, value), (self.NAS_PORT_ID, tag)],
+                             message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        return r.get(radius.REPLY_MESSAGE)
+
+    def test_proxy_uses_the_attribute(self):
+        d = self.start("radius.proxy = yes")
+        for attribute, value, device, tag in self.ATTRIBUTES:
+            with self.subTest(device=device):
+                self.assertEqual(self.messages(d, attribute, value, tag), self.OTHER)
+                self.wait_log("nas", "RAD %s %s %s\n" % (device, NAS, tag), daemon=d)
+
+    def test_proxy_both_attributes(self):
+        """With both attributes, NAS-IP-Address applies, before or after NAS-IPv6-Address, also if it is the sender address."""
+        d = self.start("radius.proxy = yes")
+        ipv4 = (RadiusProxyDevice.NAS_IP_ADDRESS, bytes([192, 0, 2, 50]))
+        ipv6 = (RadiusProxyDevice.NAS_IPV6_ADDRESS, bytes.fromhex("20010db8000100000000000000000099"))  # outside the IPv6 conditions
+        sender = (RadiusProxyDevice.NAS_IP_ADDRESS, bytes([127, 0, 0, 6]))
+        other6 = (RadiusProxyDevice.NAS_IPV6_ADDRESS, bytes.fromhex("20010db8000000000000000000000050"))
+        for tag, attributes, messages, device in (("v6v4", [ipv6, ipv4], self.OTHER, "192.0.2.50 other4.example"),
+                                                   ("v4v6", [ipv4, ipv6], self.OTHER, "192.0.2.50 other4.example"),
+                                                   ("sender", [other6, sender], self.SENDER, NAS + " sender.example")):
+            with self.subTest(order=tag):
+                c = self.radius(SECRET, daemon=d, source=NAS)
+                r = c.access_request("alice", "alicepw", attributes=attributes + [(self.NAS_PORT_ID, tag)], message_authenticator=True)
+                self.assertEqual(r.code_name, "Access-Accept", r)
+                self.assertEqual(r.get(radius.REPLY_MESSAGE), messages)
+                self.wait_log("nas", "RAD %s %s %s\n" % (device, NAS, tag), daemon=d)
+
+    def test_proxy_accounting(self):
+        d = self.start("radius.proxy = yes")
+        for attribute, value, device, tag in self.ATTRIBUTES:
+            with self.subTest(device=device):
+                c = self.radius(SECRET, daemon=d, source=NAS)
+                r = c.accounting_request(ACCT_START + [(attribute, value), (self.NAS_PORT_ID, tag)], message_authenticator=True)
+                self.assertEqual(r.code_name, "Accounting-Response", r)
+                self.wait_log("nas", "ACCT %s %s %s\n" % (device, NAS, tag), daemon=d)
+
+    def test_proxy_address_of_no_device(self):
+        """An address of no device and without a DNS name: the sender stays the device, the attribute gives the address."""
+        d = self.start("radius.proxy = yes")
+        self.assertEqual(self.messages(d, RadiusProxyDevice.NAS_IP_ADDRESS, bytes([192, 0, 2, 99]), "none"),
+                         [b"address other", b"net other", b"name sender"])
+        self.wait_log("nas", "RAD 192.0.2.99  %s none\n" % NAS, daemon=d)  # no DNS name, not the name of the sender
+
+    @unittest.skipUnless("ares" in features(), "the reverse lookup needs a build with c-ares")
+    def test_proxy_address_gets_a_kept_name_but_no_dns_query(self):
+        """With reverse lookups on, the attribute address sends no DNS query. A kept lookup gives its name.
+
+        A client address lookup follows each proxied request: the request waits for its answer, so the DNS server
+        has read each earlier query when the test counts them.
+        """
+        def ptr(last):
+            return ("%d.2.0.192.in-addr.arpa" % last, 12, 1)
+
+        def client_lookup(last, tag):
+            c = self.radius(SECRET, daemon=d, source=NAS)
+            r = c.access_request("alice", "alicepw", attributes=[(31, "192.0.2.%d" % last), (self.NAS_PORT_ID, tag)],
+                                 message_authenticator=True)
+            self.assertEqual(r.code_name, "Access-Accept", r)
+            self.wait_log("nas", "RAD %s sender.example %s %s\n" % (NAS, NAS, tag), daemon=d)
+            self.assertIn(ptr(last), server.questions)
+
+        server = dns.Server("ptr.example")
+        self.addCleanup(server.close)
+        d = self.start("radius.proxy = yes", '\tdns servers = "127.0.0.1:%d"\n\tdns reverse-lookup = yes\n\tdns timeout = 5\n' % server.addr[1])
+        self.assertEqual(self.messages(d, RadiusProxyDevice.NAS_IP_ADDRESS, bytes([192, 0, 2, 98]), "none"),
+                         [b"address other", b"net other", b"name sender"])
+        self.wait_log("nas", "RAD 192.0.2.98  %s none\n" % NAS, daemon=d)
+        client_lookup(99, "client")  # keeps the name of 192.0.2.99
+        self.assertNotIn(ptr(98), server.questions)
+        queries = server.questions.count(ptr(99))  # c-ares can send a query again
+        self.assertEqual(self.messages(d, RadiusProxyDevice.NAS_IP_ADDRESS, bytes([192, 0, 2, 99]), "kept"),
+                         [b"address other", b"net other", b"name sender"])
+        self.wait_log("nas", "RAD 192.0.2.99 ptr.example %s kept\n" % NAS, daemon=d)
+        client_lookup(97, "sync")
+        self.assertEqual(server.questions.count(ptr(99)), queries)
+
+    def test_default_uses_the_sender(self):
+        """Without radius.proxy = yes the attribute is in no condition and no log line."""
+        d = self.start("")
+        for attribute, value, device, tag in self.ATTRIBUTES:
+            with self.subTest(device=device):
+                self.assertEqual(self.messages(d, attribute, value, tag), self.SENDER)
+                log = self.wait_log("nas", "RAD %s sender.example %s %s\n" % (NAS, NAS, tag), daemon=d)
+                for text in ("192.0.2.50", "2001:db8::50", "other"):
+                    self.assertNotIn(text, log)
+
+    def test_tacacs_uses_the_connection(self):
+        """TACACS+ has no NAS address attribute: radius.proxy = yes changes nothing."""
+        d = self.start("radius.proxy = yes")
+        self.assertEqual(self.connect(d, source=NAS).pap("alice", "alicepw").status_name, "PASS")
+        self.wait_log("nas", "TAC %s sender.example %s\n" % (NAS, NAS), daemon=d)
 
 
 @needs_loopback_net

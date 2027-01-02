@@ -1467,10 +1467,31 @@ static str_t *eval_log_format_identity_source(tac_session *session, struct conte
     return NULL;
 }
 
+// the device address of a session: the NAS-IP-Address or NAS-IPv6-Address that radius.proxy allows, else the connection's
+static int session_has_device_addr(tac_session *session)
+{
+    return session->radius_data && session->radius_data->device_addr_set == BISTATE_YES;
+}
+
+struct in6_addr *session_device_addr(tac_session *session)
+{
+    return session_has_device_addr(session) ? &session->radius_data->device_addr : &session->ctx->device_addr;
+}
+
+str_t *session_device_addr_ascii(tac_session *session)
+{
+    return session_has_device_addr(session) ? &session->radius_data->device_addr_ascii : &session->ctx->device_addr_ascii;
+}
+
+str_t *session_device_dns_name(tac_session *session)
+{
+    return session_has_device_addr(session) ? &session->radius_data->device_dns_name : &session->ctx->device_dns_name;
+}
+
 static str_t *eval_log_format_nas(tac_session *session, struct context *ctx, struct logfile *lf __attribute__((unused)))
 {
-    if (session && session->radius_data && session->radius_data->device_addr_ascii.len)
-	return &session->radius_data->device_addr_ascii;
+    if (session && session->ctx)
+	return session_device_addr_ascii(session);
     if (ctx)
 	return &ctx->device_addr_ascii;
     return NULL;
@@ -1721,10 +1742,9 @@ static str_t *eval_log_format_server_address(tac_session *session __attribute__(
 
 static str_t *eval_log_format_nasname(tac_session *session, struct context *ctx, struct logfile *lf __attribute__((unused)))
 {
-    if (session && session->radius_data && session->radius_data->device_dns_name.len)
-	return &session->radius_data->device_dns_name;
-    if (ctx && ctx->device_dns_name.txt && *ctx->device_dns_name.txt)
-	return &ctx->device_dns_name;
+    str_t *name = (session && session->ctx) ? session_device_dns_name(session) : (ctx ? &ctx->device_dns_name : NULL);
+    if (name && name->txt && *name->txt)
+	return name;
     return NULL;
 }
 
@@ -2544,10 +2564,10 @@ void log_exec(tac_session *session, struct context *ctx, enum token token, time_
 		    continue;
 
 		sockaddr_union syslog_src;
-
+		struct in6_addr *device_addr = (session && session->ctx) ? session_device_addr(session) : &ctx->device_addr;
 		if (lf->flag_udp_spoof &&	//
-		    (((ISAF(dst, AF_INET) || ISAF(dst2, AF_INET)) && !su_htop(&syslog_src, &ctx->device_addr, AF_INET)) ||
-		     ((ISAF(dst, AF_INET6) || ISAF(dst2, AF_INET6)) && !su_htop(&syslog_src, &ctx->device_addr, AF_INET6))))
+		    (((ISAF(dst, AF_INET) || ISAF(dst2, AF_INET)) && !su_htop(&syslog_src, device_addr, AF_INET)) ||
+		     ((ISAF(dst, AF_INET6) || ISAF(dst2, AF_INET6)) && !su_htop(&syslog_src, device_addr, AF_INET6))))
 		    lf->syslog_src = &syslog_src;
 		else
 		    lf->syslog_src = NULL;
