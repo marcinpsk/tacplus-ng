@@ -16,7 +16,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 
-from tactest import DaemonTestCase, Stub, features, needs_loopback_net, prefix, tacacs
+from tactest import DaemonTestCase, Stub, crypto, features, needs_loopback_net, prefix, tacacs
 
 BANNER = "User Access Verification\n\n"
 METH_LOCAL = 5      # authen_method "local" of RFC 8907 5.1
@@ -113,6 +113,8 @@ class PasswordTypes(DaemonTestCase):
     def test_right_password_passes(self):
         for user, password in self.LOGINS:
             with self.subTest(user=user):
+                if user == "sha256crypt" and not crypto.crypt_supports("$5$"):
+                    self.skipTest("the crypt() of the C library has no SHA-256")
                 self.assertEqual(self.login(user, password), "PASS")
 
     def test_wrong_password_fails(self):

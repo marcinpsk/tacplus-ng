@@ -36,7 +36,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from tactest import DaemonError, DaemonTestCase, config, features, needs_loopback_net, tacacs
+from tactest import DaemonError, DaemonTestCase, config, crypto, features, needs_loopback_net, tacacs
 from tactest.daemon import READY_TIMEOUT, parse_only
 from tactest.detect import sanitizer_reports
 from tactest.failing_alloc import FailingAlloc
@@ -411,6 +411,8 @@ class RulesetPasswordCondition(DaemonTestCase):
     def test_password_condition_after_the_comparison(self):
         for user in ("clear", "sha512", "md5"):
             with self.subTest(user=user):
+                if user == "sha512" and not crypto.crypt_supports("$6$"):
+                    self.skipTest("the crypt() of the C library has no SHA-512")
                 self.assertEqual(self.connect().ascii_login(user, "goodpw").status_name, "PASS")
 
 
