@@ -105,11 +105,8 @@ static int fixup_result(mavis_ctx * mcx, av_ctx ** ac, int result)
 	    av_set(*ac, AV_A_RESULT, AV_V_RESULT_NOTFOUND);
 	    return MAVIS_DOWN;
 	}
-	if (mcx->down && avres && mcx->action_notfound == S_continue && !strcmp(avres, AV_V_RESULT_NOTFOUND)) {
-	    av_unset(*ac, AV_A_USER_RESPONSE);
-	    av_set(*ac, AV_A_RESULT, AV_V_RESULT_NOTFOUND);
-	    return MAVIS_DOWN;
-	}
+	if (mcx->down && avres && mcx->action_notfound == S_continue && !strcmp(avres, AV_V_RESULT_NOTFOUND))
+	    return MAVIS_DOWN;	// the hand-off to the next module hides USER_RESPONSE
     } else if (*ac && (result == MAVIS_DOWN)) {
 	char *avres = av_get(*ac, AV_A_RESULT);
 	if (avres && mcx->action_notfound == S_reject && !strcmp(avres, AV_V_RESULT_NOTFOUND)) {
@@ -128,6 +125,7 @@ static int hide_earlier_notfound(mavis_ctx * mcx, av_ctx * ac)
     char *avres = av_get(ac, AV_A_RESULT);
     if (mcx->action_notfound == S_reject && avres && !strcmp(avres, AV_V_RESULT_NOTFOUND)) {
 	av_unset(ac, AV_A_RESULT);
+	Xfree(&ac->saved_result);	// a hidden USER_RESPONSE comes back with a request that the module gives on unchanged
 	return 1;
     }
     return 0;
@@ -136,19 +134,31 @@ static int hide_earlier_notfound(mavis_ctx * mcx, av_ctx * ac)
 // the module did not run (script in: skip or return): the earlier NFD stays, unless the script set a result
 static void restore_earlier_notfound(int hidden, av_ctx * ac)
 {
-    if (hidden && !av_get(ac, AV_A_RESULT))
+    if (hidden && !av_get(ac, AV_A_RESULT)) {
 	av_set(ac, AV_A_RESULT, AV_V_RESULT_NOTFOUND);
+	if (ac->saved_response && !ac->saved_result)
+	    ac->saved_result = Xstrdup(AV_V_RESULT_NOTFOUND);
+    }
 }
 #else
 #define hide_earlier_notfound(mcx, ac) 0
 #define restore_earlier_notfound(hidden, ac) (void) (hidden)
 #endif
 
+// the next module does not get USER_RESPONSE: it belongs to the answer of this module or of a module above
+static int send_down(mavis_ctx * mcx, av_ctx ** ac)
+{
+    av_response_hide(*ac);
+    return mcx->down->send(mcx->down, ac);
+}
+
 static int Mavis_send(mavis_ctx * mcx, av_ctx ** ac)
 {
     DebugIn(DEBUG_MAVIS);
     int result = MAVIS_DOWN;
     char *current_module = av_get(*ac, AV_A_CURRENT_MODULE);
+    // the answer of a module below goes up through this module
+    int passing = current_module && strcmp(mcx->identifier, current_module);
     enum token script_verdict = S_unknown;
 
     if (!current_module) {
@@ -158,6 +168,7 @@ static int Mavis_send(mavis_ctx * mcx, av_ctx ** ac)
 	    if (script_verdict == S_skip || script_verdict == S_return)
 		restore_earlier_notfound(hidden, *ac);
 	    if (script_verdict == S_return) {
+		av_response_resolve(*ac, MAVIS_DOWN);
 		if (mcx->script_out)
 		    mavis_script_eval(mcx, *ac, mcx->script_out);
 		DebugOut(DEBUG_MAVIS);
@@ -168,17 +179,21 @@ static int Mavis_send(mavis_ctx * mcx, av_ctx ** ac)
 	if (script_verdict != S_skip) {
 	    // a script or an earlier module can remove an attribute that the module reads: no module gets the request
 	    if (mavis_av_refuse_incomplete(*ac)) {
+		av_response_drop(*ac);
 		DebugOut(DEBUG_MAVIS);
 		return MAVIS_FINAL;
 	    }
 	    result = mavis_send_in(mcx, ac);
+	    av_response_resolve(*ac, result);
 	    result = fixup_result(mcx, ac, result);
 	}
 #endif
+	av_response_resolve(*ac, result);	// a module without mavis_send_in(), or "skip"
     }
-    if (current_module && !strcmp(mcx->identifier, current_module)) {
+    if (current_module && !passing) {
 	result = mcx->last_result;
 	av_unset(*ac, AV_A_CURRENT_MODULE);
+	av_response_resolve(*ac, result);
 #if defined(HAVE_mavis_send_in) || defined(HAVE_mavis_recv_out) || defined(HAVE_mavis_recv_in)
 	if (result == MAVIS_DOWN)	// the answer of an external module: "action not-found = reject" as in send_in
 	    result = fixup_result(mcx, ac, result);
@@ -186,7 +201,7 @@ static int Mavis_send(mavis_ctx * mcx, av_ctx ** ac)
     }
 
     if (result == MAVIS_DOWN && mcx->down && *ac)
-	result = mcx->down->send(mcx->down, ac);
+	result = passing ? mcx->down->send(mcx->down, ac) : send_down(mcx, ac);
 
 #ifdef HAVE_mavis_recv_out
     if (result == MAVIS_FINAL && script_verdict != S_skip) {
@@ -251,7 +266,7 @@ static int Mavis_recv(mavis_ctx * mcx, av_ctx ** ac, void *app_ctx)
 	result = fixup_result(mcx, ac, result);
 #endif
     if (result == MAVIS_DOWN && mcx->down && *ac)
-	result = mcx->down->send(mcx->down, ac);
+	result = send_down(mcx, ac);
 
     if (result == MAVIS_DOWN && mcx->down)
 	result = mcx->down->recv(mcx->down, ac, app_ctx);
