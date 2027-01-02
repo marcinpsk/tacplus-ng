@@ -882,11 +882,9 @@ class Slapd:
         with open(paths["extra"], "w") as f:
             f.write(EXTRA_SCHEMA)
         os.mkdir(os.path.join(directory, "db"))
-        ldif = os.path.join(directory, "data.ldif")
-        with open(ldif, "w") as f:
-            f.write(LDIF + entries)
-        p = subprocess.run([program, "-T", "add", "-f", self.conf, "-l", ldif], stdout=subprocess.PIPE,
-                           stderr=subprocess.STDOUT, check=False)
+        # slapadd reads the entries from stdin: no file keeps their passwords in clear text
+        p = subprocess.run([program, "-T", "add", "-f", self.conf], input=(LDIF + entries).encode(),
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
         if p.returncode:
             raise AssertionError("slapadd failed:\n" + p.stdout.decode("utf-8", "replace"))
 
