@@ -1210,6 +1210,42 @@ static void attach_in(tac_session *session, struct context *ctx)
     mem_add_free(session->mem, wipe_in, ctx->in);
 }
 
+#ifdef WITH_SSL
+// OpenSSL holds more data of the client: no event of the socket comes for it
+static int tls_holds_data(struct context *ctx)
+{
+    return ctx->tls && (SSL_has_pending(ctx->tls) || (ctx->rbio && BIO_ctrl_pending(ctx->rbio)));
+}
+
+// DTLS: the next datagram only when OpenSSL holds no data; else it waits in the socket for its event
+static void update_bio_when_empty(struct context *ctx)
+{
+    if (!tls_holds_data(ctx))
+	update_bio(ctx, NULL);
+}
+
+static int tls_pending(struct context *ctx)
+{
+    return !ctx->dying && tls_holds_data(ctx);
+}
+
+// the timer of tls_read_next(): the input callback of the socket reads the data, as for an event
+static void tls_read_pending(SSL *ssl, int cur __attribute__((unused)))
+{
+    struct context *ctx = SSL_get_app_data(ssl);
+    io_sched_drop(ctx->io, ssl);
+    if (tls_pending(ctx))
+	((void (*)(struct context *, int)) io_get_cb_i(ctx->io, ctx->sock)) (ctx, ctx->sock);
+}
+
+// After a packet: read the next one in the next loop turn. Its own key keeps the timers of ctx; context_end() drops it.
+static void tls_read_next(struct context *ctx)
+{
+    if (tls_pending(ctx) && !io_sched_peek(ctx->io, ctx->tls))
+	io_sched_add(ctx->io, ctx->tls, (void *) tls_read_pending, 0, 0);
+}
+#endif
+
 // Stop reading and drop the input packet. tac_write() closes the connection after the queued reply.
 static void close_after_reply(struct context *ctx, int cur __attribute__((unused)), int detached)
 {
@@ -1233,7 +1269,7 @@ void tac_read(struct context *ctx, int cur)
     if (ctx->hdroff != TAC_PLUS_HDR_SIZE) {
 	enum io_status status = io_status_ok;
 #ifdef WITH_SSL
-	update_bio(ctx, NULL);
+	update_bio_when_empty(ctx);
 	if (ctx->tls)
 	    len = io_SSL_read_ex(ctx->tls, &ctx->hdr.uchar + ctx->hdroff, TAC_PLUS_HDR_SIZE - ctx->hdroff, ctx->io, cur, (void *) tac_read, &status);
 	else
@@ -1377,7 +1413,7 @@ void tac_read(struct context *ctx, int cur)
     }
     enum io_status status = io_status_ok;
 #ifdef WITH_SSL
-    update_bio(ctx, NULL);
+    update_bio_when_empty(ctx);
     if (ctx->tls)
 	len = io_SSL_read_ex(ctx->tls, &ctx->in->pak.uchar + ctx->in->offset, ctx->in->length - ctx->in->offset, ctx->io, cur, (void *) tac_read, &status);
     else
@@ -1390,6 +1426,10 @@ void tac_read(struct context *ctx, int cur)
     ctx->in->offset += len;
     if (ctx->in->offset != ctx->in->length)
 	return;
+
+#ifdef WITH_SSL
+    tls_read_next(ctx);
+#endif
 
     tac_session *session = RB_lookup_session(ctx->sessions, ctx->hdr.tac.session_id);
 
@@ -1916,7 +1956,7 @@ void rad_read(struct context *ctx, int cur)
 	if (ctx->hdroff != RADIUS_HDR_SIZE) {
 	    enum io_status status = io_status_ok;
 #ifdef WITH_SSL
-	    update_bio(ctx, NULL);
+	    update_bio_when_empty(ctx);
 	    if (ctx->tls)
 		len = io_SSL_read_ex(ctx->tls, &ctx->hdr.uchar + ctx->hdroff, RADIUS_HDR_SIZE - ctx->hdroff, ctx->io, cur, (void *) rad_read, &status);
 	    else
@@ -1953,7 +1993,7 @@ void rad_read(struct context *ctx, int cur)
 	}
 	enum io_status status = io_status_ok;
 #ifdef WITH_SSL
-	update_bio(ctx, NULL);
+	update_bio_when_empty(ctx);
 	if (ctx->tls)
 	    len = io_SSL_read_ex(ctx->tls, &ctx->in->pak.uchar + ctx->in->offset, ctx->in->length - ctx->in->offset, ctx->io, cur, (void *) rad_read, &status);
 	else
@@ -1975,6 +2015,8 @@ void rad_read(struct context *ctx, int cur)
 	io_sched_add(ctx->io, ctx, (void *) rad_read, 0, 0);
 
 #ifdef WITH_SSL
+    tls_read_next(ctx);
+
     if (ctx->udp_drain && (ctx->eap_hold_until < io_now.tv_sec || !(pak->code == RADIUS_CODE_ACCESS_REQUEST && eap_has_message(pak)))) {	// retiring: the client sends it again to a new worker
 	free_in(ctx);
 	ctx->hdroff = 0;

@@ -285,6 +285,16 @@ class TacacsOverTls(TlsTestCase):
         self.assertEqual((r.status_name, r.server_msg), ("ERROR", "Peers MUST NOT use Obfuscation with TLS."), r)
         self.assertTrue(c.closed(), "the connection stays open")
 
+    def test_requests_in_one_record_all_get_a_reply(self):
+        """Three requests in one TLS record: OpenSSL holds the second and the third, and no event of the socket comes for
+        them. The daemon answered only the first, and the others when more data came."""
+        c = self.connect_tls(single_connect=True, timeout=5.0)
+        sessions = [tacacs.new_session_id() for _ in range(3)]
+        c.send_raw(b"".join(c._wire(tacacs.Packet.authen_start(user="alice", data="alicepw", session_id=s,
+                                                               authen_type=tacacs.AUTHEN_TYPE_PAP,
+                                                               version=tacacs.VERSION_ONE)) for s in sessions))
+        self.assertEqual([tacacs.AuthenReply(c.recv(s)).status_name for s in sessions], ["PASS"] * 3)
+
     def test_plain_tacacs_on_a_tls_listener_is_refused(self):
         c = self.connect(listener="tls", timeout=2.0)
         with self.assertRaises((tacacs.Closed, TimeoutError)):
@@ -1315,6 +1325,30 @@ RADSEC = """
 """ % os.path.join(SOURCE, "tac_plus-ng", "sample", "radius-dict.cfg")
 
 
+def alice_access_requests(secret, count):
+    """count Access-Requests of alice with the right password, as one byte string; identifiers 1 to count."""
+    out = b""
+    for identifier in range(1, count + 1):
+        req = radius.Packet(radius.ACCESS_REQUEST, identifier=identifier)
+        req.attributes = [(radius.USER_NAME, b"alice"),
+                          (radius.USER_PASSWORD, radius.encrypt_password("alicepw", secret, req.authenticator))]
+        out += req.encode(secret)
+    return out
+
+
+def radius_replies(client, count):
+    """count replies from client; the pipe of s_client (DTLS) can join replies that came in separate records."""
+    data, out = b"", []
+    while len(out) < count:
+        length = struct.unpack("!H", data[2:4])[0] if len(data) >= 4 else 0
+        if 4 <= length <= len(data):
+            out.append(radius.Packet.decode(data[:length]))
+            data = data[length:]
+        else:
+            data += client.recv_raw()
+    return out
+
+
 class RadiusOverTls(TlsTestCase):
     """RADIUS over TLS (RFC 6614) on a TLS listener: the daemon tells it from TACACS+ by the first bytes."""
 
@@ -1351,6 +1385,39 @@ class RadiusOverTls(TlsTestCase):
         except (TimeoutError, ConnectionError, ssl.SSLError):
             return
         self.assertNotEqual(r.code_name, "Access-Accept", r)
+
+    def test_requests_in_one_record_all_get_a_reply(self):
+        """Three Access-Requests in one TLS record: OpenSSL holds the second and the third, and no event of the socket
+        comes for them. The daemon answered only the first, and the others when more data came."""
+        c = self.radius("radsec", listener="tls", tls=self.context("certnas"), timeout=5.0)
+        c.send_raw(alice_access_requests(c.secret, 3))
+        replies = radius_replies(c, 3)
+        self.assertEqual([(r.identifier, r.code_name) for r in replies], [(i, "Access-Accept") for i in (1, 2, 3)])
+
+    @unittest.skipUnless(LINUX, "the workers stopped with SIGSTOP")
+    def test_records_of_many_requests_on_two_connections_in_one_turn(self):
+        """Two connections have a record of 100 Access-Requests when the worker reads, and a third one has one request.
+        Each connection reads one request in a turn of the event loop. The timers of the two must not run after each
+        other in one turn: the worker then read all requests of a connection before it wrote a reply, and closed the
+        connection at the limit of the output queue."""
+        clients = [self.radius("radsec", listener="tls", tls=self.context("certnas"), timeout=5.0) for _ in range(3)]
+        for c in clients:
+            self.addCleanup(c.close)
+        self.assertEqual(clients[2].access_request("alice", "alicepw").code_name, "Access-Accept")   # after the handshake
+        workers = self.daemon.workers()
+        try:
+            for w in workers:
+                sigstop(w)
+            for c, count in zip(clients, (100, 100, 1)):
+                c.send_raw(alice_access_requests(c.secret, count))
+            time.sleep(0.5)     # the records are in the receive queues of the daemon
+        finally:
+            for w in workers:
+                resume(w)
+        for c, count in zip(clients, (100, 100, 1)):
+            replies = radius_replies(c, count)
+            self.assertEqual([(r.identifier, r.code_name) for r in replies],
+                             [(i, "Access-Accept") for i in range(1, count + 1)])
 
 
 # RADIUS/1.1 has no Message-Authenticator attribute: new_rad_pak() adds
@@ -1933,6 +2000,42 @@ class RadiusOverDtls(DtlsCookie, TlsTestCase):
         r = self.dtls().accounting_request([(radius.USER_NAME, b"alice"),
                                             (radius.ACCT_STATUS_TYPE, struct.pack("!I", 1))])
         self.assertEqual(r.code_name, "Accounting-Response", r)
+
+    def test_requests_in_one_record_all_get_a_reply(self):
+        """s_client sends one write as one DTLS record: OpenSSL holds the second and the third Access-Request, and no
+        event of the socket comes for them."""
+        c = self.dtls(timeout=5.0)
+        c.send_raw(alice_access_requests(c.secret, 3))
+        replies = radius_replies(c, 3)
+        self.assertEqual([(r.identifier, r.code_name) for r in replies], [(i, "Access-Accept") for i in (1, 2, 3)])
+
+    @unittest.skipUnless(LINUX, "the workers stopped with SIGSTOP")
+    @needs_udp_diag
+    def test_requests_in_two_datagrams_of_one_turn_both_get_a_reply(self):
+        """Both datagrams wait on the socket when the worker reads. The read of the first request puts the second
+        datagram into the memory BIO of OpenSSL, and no event of the socket comes for it."""
+        c = self.dtls(timeout=5.0)
+        self.assertEqual(c.access_request("alice", "alicepw").code_name, "Access-Accept")    # after the handshake
+        client = ("127.0.0.1", c.sock.source_port)
+
+        def queued():
+            return sum(q for remote, q in udp_sockets(self.daemon.address, self.daemon.ports["dtls"]) if remote == client)
+
+        requests = alice_access_requests(c.secret, 2)
+        half = len(requests) // 2
+        workers = self.daemon.workers()
+        try:
+            for w in workers:
+                sigstop(w)
+            for data in (requests[:half], requests[half:]):     # one s_client write is one datagram
+                before = queued()
+                c.send_raw(data)
+                self.assertTrue(wait_for(lambda: queued() > before, 5.0), "the datagram is not on the socket")
+        finally:
+            for w in workers:
+                resume(w)
+        replies = radius_replies(c, 2)
+        self.assertEqual([(r.identifier, r.code_name) for r in replies], [(1, "Access-Accept"), (2, "Access-Accept")])
 
     @unittest.skipUnless(LINUX, "the user count of spawnd from its process title")
     @needs_dtls_cookie
