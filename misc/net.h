@@ -176,7 +176,7 @@ int service_to_port(uint16_t *, char *, int);
  * su_addrinfo() first generates a list of sockaddr structures:
  *   - If address is a hostname, the list consists of IPv4 or IPv6 addresses,
  *     The list may be limited to a particular address family by setting the
- *     family parameter to PF_INET of PF_INET6. Use PF_UNSPEC for arbitrary
+ *     family parameter to PF_INET or PF_INET6. Use PF_UNSPEC for arbitrary
  *     protocols. If count is non-zero, the list is limited to count entries.
  *   - If address is a IPv4 or IPv6 address, the list consists of that single
  *     address.
@@ -186,10 +186,16 @@ int service_to_port(uint16_t *, char *, int);
  * port may be either numerical or a service name. The protocol to use
  * is determined by the protocol parameter (SOCK_DGRAM or SOCK_STREAM).
  *
- * func() is called for up to count sockaddr of the previously generated
- * list (or for all, if count is 0. If func() returns non-zero for a
- * sockaddr, the remaining sockaddr structs are skipped.
+ * func() is called for the sockaddr structs of the list in order, for up to
+ * count of them (for all, if count is 0). func() returns 0 if it can use the
+ * sockaddr. After the first call that returns 0, the remaining sockaddr
+ * structs are skipped. Thus, for a hostname with more than one address, only
+ * the first address that func() can use is set up, not all of them.
  * The second argument to func() is the data parameter.
+ *
+ * su_addrinfo() returns 0 if a call of func() returned 0. It returns -1 if
+ * service_to_port() fails for port, if address does not resolve, or if
+ * func() returned non-zero for each sockaddr.
  *
  * Example:
  *
@@ -201,6 +207,8 @@ int service_to_port(uint16_t *, char *, int);
  * int cb (sockaddr_union *sa, void *data)
  * {
  *   int s = socket (sa->sa.sa_family, SOCK_STREAM, 0);
+ *   if (s < 0)
+ *     return -1;
  *   ...
  *   if (((struct socket_info *) data)->use_ssl)
  *   {
@@ -215,7 +223,8 @@ int service_to_port(uint16_t *, char *, int);
  *   ...
  *   si.use_ssl = 0;
  *   ...
- *   su_addrinfo ("127.0.0.1", "ftp", SOCK_STREAM, PF_INET, 0, &si, cb);
+ *   if (su_addrinfo ("127.0.0.1", "ftp", SOCK_STREAM, PF_INET, 0, &si, cb))
+ *     return 1;
  *   ...
  * }
  *
