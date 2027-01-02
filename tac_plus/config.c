@@ -1548,6 +1548,8 @@ static void parse_password(struct sym *sym, tac_user * user)
     case S_chap:
     case S_mschap:
     case S_opap:
+	if (a)			// "password login = ..." is "login = ...", which takes no ACL from "password"
+	    parse_error_expect(sym, S_openbra, S_equal, S_unknown);
 	return;
     default:;
     }
@@ -3089,7 +3091,7 @@ int parse_user_profile_list(struct sym *sym, tac_user * user, enum token attribu
 	    parse_error(sym, "'%s' is not available here", codestring[attribute].txt);
 	}
     }
-    parse_user_final(user);
+    // no parse_user_final() here: the password sets of the TACPROFILE come after this list
     free(s);
     return 0;
 }
