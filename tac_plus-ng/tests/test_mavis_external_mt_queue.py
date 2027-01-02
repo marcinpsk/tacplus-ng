@@ -18,7 +18,7 @@ import time
 import unittest
 from unittest import mock
 
-from tactest import LINUX, sanitizers, tacacs
+from tactest import LINUX, needs_epoll, sanitizers, tacacs
 from tactest import mavis_life_backend as backend
 from tactest.daemon import alive, proc_stat, sigstop
 from test_mavis import BACKEND, CONNECTION_LOG, PERMIT
@@ -172,6 +172,7 @@ class Queue(Lifecycle):
             self.assertEqual(c.pap("dave", "pw").status_name, "PASS")
         self.assertEqual(self.users(), ["plug", "bob", "dave"])
 
+    @needs_epoll
     def test_serial_of_a_ready_request(self):
         """The answer of bob and the request of carol, with the same serial, come in one poll batch, the answer first:
         bob waits for its delivery (READY) while carol is queued. The end of bob keeps the request of carol."""
@@ -240,6 +241,7 @@ class Queue(Lifecycle):
             self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
         self.assertEqual(self.stderr(d).count("Request not found\n"), 1)
 
+    @needs_epoll
     def test_cancel_ready(self):
         """The answer of bob and the end of its session come in one poll batch, the answer first: the cancel ends the
         request while it waits for its delivery (READY), and nothing delivers it later."""
