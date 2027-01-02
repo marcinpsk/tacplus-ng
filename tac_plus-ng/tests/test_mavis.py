@@ -102,6 +102,14 @@ CONNECTION_LOG = """
 	connection log = connection
 """
 
+# the kernel refuses a broadcast without SO_BROADCAST, so the module sends no CHPW (FreeBSD sends a datagram to port 0)
+UNSENT_CHPW_MODULE = """
+        mavis module = remote {
+            server { address = 255.255.255.255 port = 9 }
+            script in { if ($$TACTYPE != CHPW) { skip } }
+        }
+"""
+
 
 class Scenario(DaemonTestCase):
     """The stub changes its answers between requests, the daemon keeps running."""
@@ -2446,12 +2454,7 @@ class CachedUserRealm(DaemonTestCase):
 
     def test_unsent_password_change_does_not_suspend_the_cache(self):
         backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
-        body = "\tmavis cache timeout = 120\n" + """
-        mavis module = remote {
-            server { address = 127.0.0.1 port = 0 }
-            script in { if ($$TACTYPE != CHPW) { skip } }
-        }
-""" + Stub.module(childs=(1, 1)) + backend + PERMIT + CONNECTION_LOG
+        body = "\tmavis cache timeout = 120\n" + UNSENT_CHPW_MODULE + Stub.module(childs=(1, 1)) + backend + PERMIT + CONNECTION_LOG
         d = self.start_daemon(body)
         stub = Stub(d)
         stub.set(users={"alice": {"password": "apw"}})
@@ -3524,12 +3527,7 @@ class CachedUserRealm(DaemonTestCase):
 
     def test_unsent_password_change_in_a_later_module_does_not_suspend_the_cache(self):
         backend = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
-        body = "\tmavis cache timeout = 120\n" + Stub.module(childs=(1, 1)) + """
-        mavis module = remote {
-            server { address = 127.0.0.1 port = 0 }
-            script in { if ($$TACTYPE != CHPW) { skip } }
-        }
-""" + backend + PERMIT
+        body = "\tmavis cache timeout = 120\n" + Stub.module(childs=(1, 1)) + UNSENT_CHPW_MODULE + backend + PERMIT
         d = self.start_daemon(body, debug=DEBUG_MAVIS)
         stub = Stub(d)
         stub.set(users={"alice": {"password": "apw"}}, result={"CHPW": "NOTFOUND"})

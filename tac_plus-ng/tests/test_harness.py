@@ -653,6 +653,8 @@ while time.monotonic() < end:
                 port = listener.getsockname()[1]
                 client.bind((address, 0))
                 client.sendto(b"x", (address, port))
+                # lo0 of FreeBSD delivers from a queue: a datagram after the connect() goes to the reply socket
+                self.assertEqual(select.select([listener], [], [], 5)[0], [listener], "no datagram on the listener")
                 with socket.socket(family, socket.SOCK_DGRAM) as reply:
                     daemon.bind_shared(reply, address, port, self.SHARE)
                     reply.connect(client.getsockname()[:2])

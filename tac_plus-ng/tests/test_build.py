@@ -372,13 +372,29 @@ class MavisIncludes(BuildTree):
     BACKENDS = ("radmavis", "radmavis-mt", "ldapmavis-mt")
     FILES = ("mavis/Makefile.obj", *(f"mavis/{b}.c" for b in BACKENDS))
 
+    def ldap(self, top):
+        """The include and library directories of an OpenLDAP 2.5 that the ldap_connect probe of configure links."""
+        inc, lib = os.path.join(top, "tactest-ldap", "include"), os.path.join(top, "tactest-ldap", "lib")
+        os.makedirs(inc)
+        os.makedirs(lib)
+        with open(os.path.join(inc, "ldap.h"), "w") as f:
+            f.write("typedef struct ldap LDAP;\nint ldap_connect(LDAP *);\n")
+        with open(os.path.join(lib, "ldap.c"), "w") as f:
+            f.write('#include "../include/ldap.h"\nint ldap_connect(LDAP *l) { return l != 0; }\n')
+        subprocess.run([CC, "-shared", "-fPIC", "-o", os.path.join(lib, "libldap.so"), os.path.join(lib, "ldap.c")],
+                       check=True, timeout=300)
+        return inc, lib
+
+    @unittest.skipUnless(CC, "no gcc or clang")
     def test_backends_compile_with_their_include_directories(self):
         """--with-X-include of LDAP, radcli and freeradius-client gets to the compile line of the backend."""
         for radius in ("radcli", "freeradius-client"):
             with self.subTest(radius=radius):
                 top = self.tree()
+                # the probe links -lldap from the lib next to ldap_inc, not from the default linker path (BSD: /usr/local/lib)
+                ldap_inc, _ = self.ldap(top)
                 self.configure(top, f"--with-{radius}-include=/opt/tactest-radius/include",
-                                   "--with-ldap-include=/opt/tactest-ldap/include", "mavis")
+                               f"--with-ldap-include={ldap_inc}", "mavis")
                 (inc,) = (f for f in glob.glob(os.path.join(top, "build", "Makefile.inc.*")) if not f.endswith(".bak"))
                 od = os.path.join(top, "build", os.path.basename(inc).removeprefix("Makefile.inc."), "mavis")
                 os.makedirs(od)
@@ -389,10 +405,10 @@ class MavisIncludes(BuildTree):
                                     "BASE=" + top, *objects], capture_output=True, text=True, timeout=300, check=False)
                 self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
                 lines = {o: [line for line in p.stdout.splitlines() if f"-o {o} " in line] for o in objects}
-                for o, include in (("radmavis.o", "radius"), ("radmavis-mt.o", "radius"),
-                                   ("ldapmavis-mt.o", "ldap")):
+                for o, include in (("radmavis.o", "/opt/tactest-radius/include"),
+                                   ("radmavis-mt.o", "/opt/tactest-radius/include"), ("ldapmavis-mt.o", ldap_inc)):
                     self.assertEqual(len(lines[o]), 1, p.stdout)
-                    self.assertIn(f"-I/opt/tactest-{include}/include", shlex.split(lines[o][0]), lines[o][0])
+                    self.assertIn(f"-I{include}", shlex.split(lines[o][0]), lines[o][0])
 
 
 class Programs(BuildTree):

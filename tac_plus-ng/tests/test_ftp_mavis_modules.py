@@ -130,8 +130,8 @@ class CryptNull(MavisTestCase):
             self.skipTest("no C compiler for the LD_PRELOAD library")
         src = self.scratch_file("null_crypt.c", NULL_CRYPT)
         lib = os.path.join(os.path.dirname(src), "null_crypt.so")
-        # dlsym() is in libc on OpenBSD and glibc 2.34 and later, else in libdl
-        for libs in ([], ["-ldl"]):
+        # dlsym() is in libc on OpenBSD and glibc 2.34 and later, else in libdl; cc -shared of OpenBSD adds no -lc
+        for libs in (["-lc"], ["-ldl", "-lc"]):
             p = subprocess.run([cc, "-shared", "-fPIC", "-Wl,--no-undefined", "-o", lib, src, *libs], timeout=120,
                                stdin=subprocess.DEVNULL, capture_output=True, check=False)
             if not p.returncode:

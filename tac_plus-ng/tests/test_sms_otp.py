@@ -482,7 +482,8 @@ class SmsOneTimePassword(DaemonTestCase):
         self.scratch_file("sendmail.sh", f'#!/bin/sh\numask > "{umask}"\ncat >> "{self.mail}"\n', mode=0o755)
         self.first_code()
         with open(umask) as f:
-            self.assertEqual(f.read().strip(), "0022")
+            # the umask of the OpenBSD sh prints "022"
+            self.assertEqual(int(f.read().strip(), 8), 0o022)
 
     @unittest.skipUnless(LINUX, "SigIgn in /proc/<pid>/status is Linux only")
     def test_mail_program_gets_the_sigxfsz_action_of_the_parent(self):

@@ -185,3 +185,11 @@ def crypt(password, *settings):
         if result and not result.startswith(b"*"):
             return result.decode()
     raise RuntimeError("crypt(3) of this system supports none of %s" % (settings,))
+
+
+def crypt_supports(method):
+    """True if crypt(3) makes hashes of method, a SHA-crypt prefix such as "$5$" (OpenBSD: bcrypt only)."""
+    try:
+        return crypt("x", method + "tactestsalt$").startswith(method)
+    except RuntimeError:
+        return False

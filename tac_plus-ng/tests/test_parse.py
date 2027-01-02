@@ -39,6 +39,7 @@ show that a configuration -P accepts is also the one that runs.
 """
 
 import base64
+import ctypes
 import glob
 import os
 import pty
@@ -1186,7 +1187,7 @@ class SpawndNegativeValues(unittest.TestCase):
 
 # runs a program, prints the peak RSS of its children in KB
 PEAK_RSS = "import resource, subprocess, sys; subprocess.run(sys.argv[1:], stdout=subprocess.DEVNULL, " \
-           "stderr=subprocess.DEVNULL); print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)"
+           "stderr=subprocess.DEVNULL, check=True); print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)"
 
 
 class ConditionMemory(unittest.TestCase):
@@ -1219,7 +1220,10 @@ class ConditionMemory(unittest.TestCase):
         # KB per condition, fixed / lost: glibc 0 / 47, musl 0 / 8 (it touches less of a fresh
         # calloc()), ASan 8 / 82 (redzones and shadow)
         limit = 40 if "address" in sanitizers("tac_plus-ng") else 4
-        per_condition = (self.peak_kb(self.CONDITIONS) - self.peak_kb(0)) / self.CONDITIONS
+        # from N to 2N conditions: the cost of the first condition (FreeBSD: about 1 MB) does not count; the lowest of 3
+        # runs: some FreeBSD runs had a peak 13 MB higher
+        peak = {n: min(self.peak_kb(n) for _ in range(3)) for n in (self.CONDITIONS, 2 * self.CONDITIONS)}
+        per_condition = (peak[2 * self.CONDITIONS] - peak[self.CONDITIONS]) / self.CONDITIONS
         self.assertLess(per_condition, limit, "%.1f KB of peak memory per condition" % per_condition)
 
 
@@ -1269,6 +1273,19 @@ def nested(inner, levels, ops):
     for i in range(levels):
         inner = "(%s)%s" % (inner, ops[i % len(ops)])
     return inner
+
+
+def regcomp_accepts(regex):
+    """True if regcomp() of the C library (the POSIX engine of the daemon) compiles regex as an extended regex."""
+    libc = ctypes.CDLL(None)
+    compiled = ctypes.create_string_buffer(4096)     # more than sizeof(regex_t)
+    error = libc.regcomp(compiled, regex.encode(), 1)     # REG_EXTENDED is 1 in glibc, musl and the BSDs
+    if error == 12:     # REG_ESPACE in glibc, musl and the BSDs: no answer
+        raise AssertionError("regcomp() of %r: out of memory" % regex)
+    if error:
+        return False
+    libc.regfree(compiled)
+    return True
 
 
 class PosixRegexSize(unittest.TestCase):
@@ -1354,6 +1371,9 @@ class PosixRegexSize(unittest.TestCase):
     def test_accepted(self):
         for name, regexes in [(n, [r]) for n, r in self.ACCEPTED.items()] + [("no budget", ["(a{0,250}){0,4}"] * 8)]:
             with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                # \b and \B are GNU extensions: the regcomp() of FreeBSD refuses them
+                if any(re.search(r"\\[bB]", r) for r in regexes) and not regcomp_accepts(r"\b\B"):
+                    self.skipTest("the regcomp() of the C library has no \\b")
                 path = os.path.join(tmp, "main.cfg")
                 with open(path, "w") as f:
                     f.write(self.script(regexes))
