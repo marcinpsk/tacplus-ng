@@ -14,7 +14,7 @@
 <div class="TITLEPAGE">
 <h1 class="title"><a name="AEN2" id="AEN2">spawnd</a></h1>
 <h3 class="author"><a name="AEN4" id="AEN4">Marc Huber</a></h3>
-<span class="releaseinfo">$Id: c546092721ac475ce4eb1dbf1e8044d25b4d8652 $<br></span>
+<span class="releaseinfo">$Id: 747f8626474661964cd8786ca9675438bdb40e0d $<br></span>
 <hr></div>
 <div class="TOC">
 <dl>
@@ -34,36 +34,36 @@
 <dt>3. <a class="lk" href="#AEN123">Configuration file syntax</a></dt>
 <dd>
 <dl>
-<dt>3.1. <a class="lk" href="#AEN618">Railroad Diagrams</a></dt>
+<dt>3.1. <a class="lk" href="#AEN645">Railroad Diagrams</a></dt>
 </dl>
 </dd>
-<dt>4. <a class="lk" href="#AEN677">Signals</a></dt>
-<dt>5. <a class="lk" href="#AEN689">Load balancing algorithm</a></dt>
-<dt>6. <a class="lk" href="#AEN704">Event mechanism selection</a></dt>
-<dt>7. <a class="lk" href="#AEN730">Sample configuration</a></dt>
-<dt>8. <a class="lk" href="#AEN734">Startup examples</a></dt>
+<dt>4. <a class="lk" href="#AEN704">Signals</a></dt>
+<dt>5. <a class="lk" href="#AEN716">Load balancing algorithm</a></dt>
+<dt>6. <a class="lk" href="#AEN731">Event mechanism selection</a></dt>
+<dt>7. <a class="lk" href="#AEN757">Sample configuration</a></dt>
+<dt>8. <a class="lk" href="#AEN761">Startup examples</a></dt>
 <dd>
 <dl>
-<dt>8.1. <a class="lk" href="#AEN746">Manual startup</a></dt>
-<dt>8.2. <a class="lk" href="#AEN759">Startup on demand</a></dt>
+<dt>8.1. <a class="lk" href="#AEN773">Manual startup</a></dt>
+<dt>8.2. <a class="lk" href="#AEN786">Startup on demand</a></dt>
 <dd>
 <dl>
-<dt>8.2.1. <a class="lk" href="#AEN766">inetd</a></dt>
-<dt>8.2.2. <a class="lk" href="#AEN774">xinetd</a></dt>
-<dt>8.2.3. <a class="lk" href="#AEN782">launchd</a></dt>
+<dt>8.2.1. <a class="lk" href="#AEN793">inetd</a></dt>
+<dt>8.2.2. <a class="lk" href="#AEN801">xinetd</a></dt>
+<dt>8.2.3. <a class="lk" href="#AEN809">launchd</a></dt>
 </dl>
 </dd>
-<dt>8.3. <a class="lk" href="#AEN794">Startup at system boot</a></dt>
+<dt>8.3. <a class="lk" href="#AEN821">Startup at system boot</a></dt>
 <dd>
 <dl>
-<dt>8.3.1. <a class="lk" href="#AEN797">Init scripts</a></dt>
-<dt>8.3.2. <a class="lk" href="#AEN838">launchd</a></dt>
-<dt>8.3.3. <a class="lk" href="#AEN852">systemd</a></dt>
+<dt>8.3.1. <a class="lk" href="#AEN824">Init scripts</a></dt>
+<dt>8.3.2. <a class="lk" href="#AEN865">launchd</a></dt>
+<dt>8.3.3. <a class="lk" href="#AEN879">systemd</a></dt>
 </dl>
 </dd>
 </dl>
 </dd>
-<dt>9. <a class="lk" href="#AEN870">Copyrights and Acknowledgements</a></dt>
+<dt>9. <a class="lk" href="#AEN897">Copyrights and Acknowledgements</a></dt>
 </dl>
 </div>
 <div class="section">
@@ -357,6 +357,9 @@ acl accept ::1</pre></li>
 <li>
 <p><tt class="literal">working directory =</tt> Directory</p>
 <p>Change directory to <span class="emphasis"><i class="emphasis">Directory</i></span> for spawned processes.</p>
+<p>A relative program path (the command, or <tt class="literal">exec</tt>) and a relative configuration file path are relative to the current directory of <span class="bold"><b class="emphasis">spawnd</b></span>, as in <tt class="literal">cd /root; ../usr/sbin/tac_plus-ng ../etc/tac_plus-ng.cfg</tt>. A spawned process first changes its user and group ids and changes to <span class="emphasis"><i class="emphasis">Directory</i></span>. Then it uses the relative path if that path names the same file as for <span class="bold"><b class="emphasis">spawnd</b></span> (the same device and inode). If not, it uses an absolute path: the current directory of <span class="bold"><b class="emphasis">spawnd</b></span>, with the relative path added. Each leading <tt class="literal">./</tt> is removed. For each leading <tt class="literal">../</tt>, the last directory of the current directory path is removed. This also applies without <tt class="literal">working directory</tt>, because the process can have less permission than <span class="bold"><b class="emphasis">spawnd</b></span>. The process needs search permission on each directory of the absolute path. If <tt class="literal">stat()</tt> of the absolute path fails, the process does not start the program. This applies to each error, for example a directory without search permission, a missing file, or a path part that is not a directory. The process also does not start the program if the absolute path names a different file than for <span class="bold"><b class="emphasis">spawnd</b></span>, for example after a mount over the current directory of <span class="bold"><b class="emphasis">spawnd</b></span>. In these cases, the process logs the error and ends (exit code 78). If no process has read the configuration yet, <span class="bold"><b class="emphasis">spawnd</b></span> also ends (exit code 78). If the process needs the absolute path and <span class="bold"><b class="emphasis">spawnd</b></span> cannot get its current directory, the process logs an error and ends (exit code 71). Absolute paths do not have these checks. Use absolute paths to prevent these errors. These checks do not apply to <tt class="literal">-P</tt> (the process does not change its ids or its directory), to the configuration path with <tt class="literal">-v</tt>, and to a configuration URL. The process opens a relative <tt class="literal">include</tt> path of the configuration from its current directory. To include a file next to the configuration file, use <tt class="literal">$CONFDIR/</tt> (see the MAVIS documentation).</p>
+<p>Upgrade note: earlier versions used the relative path in <span class="emphasis"><i class="emphasis">Directory</i></span>, and started or read the file of that name there. Now the process uses the file that <span class="bold"><b class="emphasis">spawnd</b></span> names. If it cannot reach that file, it ends with exit code 78. This also occurs if <span class="emphasis"><i class="emphasis">Directory</i></span> has a file of the same relative name.</p>
+<p>A relative path in <tt class="literal">config =</tt> of this section is relative to <span class="emphasis"><i class="emphasis">Directory</i></span>.</p>
 </li>
 </ul>
 </li>
@@ -384,7 +387,7 @@ syslog severity = INFO</pre></li>
 </ul>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN618" id="AEN618">3.1. Railroad Diagrams</a></h3>
+<h3 class="section"><a name="AEN645" id="AEN645">3.1. Railroad Diagrams</a></h3>
 <div class="mediaobject">
 <p><img alt="" src="railroad/spawnd/SpawndConfig.svg"></p>
 <div class="caption">
@@ -437,21 +440,21 @@ syslog severity = INFO</pre></li>
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN677" id="AEN677">4. Signals</a></h2>
+<h2 class="section"><a name="AEN704" id="AEN704">4. Signals</a></h2>
 <p><span class="bold"><b class="emphasis">spawnd</b></span> will terminate upon receiving a SIGTERM or SIGINT signal. SIGHUP will cause <span class="bold"><b class="emphasis">spawnd</b></span> to restart itself from scratch. Listening sockets that the new configuration still has are kept open across the restart, so clients are neither refused nor reset during a reload.</p>
 <p>When <span class="bold"><b class="emphasis">spawnd</b></span> finds that a worker ended with exit code 78 (a configuration error), and no worker has told <span class="bold"><b class="emphasis">spawnd</b></span> yet that it read the configuration, <span class="bold"><b class="emphasis">spawnd</b></span> also ends with exit code 78. After a SIGHUP, only the workers that <span class="bold"><b class="emphasis">spawnd</b></span> started after the restart count: a worker from before the restart that ends with exit code 78 does not stop <span class="bold"><b class="emphasis">spawnd</b></span>.</p>
 <p>The daemon is only checking for signals every couple of seconds, so actions aren't necessarily immediate.</p>
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN689" id="AEN689">5. Load balancing algorithm</a></h2>
+<h2 class="section"><a name="AEN716" id="AEN716">5. Load balancing algorithm</a></h2>
 <p><span class="bold"><b class="emphasis">spawnd</b></span> allows configuration of upper and lower limits for users and processes. The distribution algorithm will try to assign new connections to one of the running servers with less than <span class="emphasis"><i class="emphasis">users_min</i></span> connections. If all servers already have at least <span class="emphasis"><i class="emphasis">users_min</i></span> active connections and the total number of servers doesn't exceed <span class="emphasis"><i class="emphasis">servers_max</i></span>, an additional server process is started, and the connection is assigned to that process. If no more processes may be started, the connection is assigned to the server process with less than <span class="emphasis"><i class="emphasis">users_max</i></span> users, which serves the lowest number of connections. Otherwise, the connection will stall until an existing connection terminates.</p>
 <p>A server process that retires (for example at its retire limit, at its retire timeout, or at <tt class="literal">SIGHUP</tt>) tells <span class="bold"><b class="emphasis">spawnd</b></span>. <span class="bold"><b class="emphasis">spawnd</b></span> then removes it from the distribution and does not count its connections. The process continues to serve these connections. When this takes the number of users below the limit, the stalled connections continue.</p>
 <p>If the <span class="emphasis"><i class="emphasis">sticky</i></span> feature is enabled, <span class="bold"><b class="emphasis">spawnd</b></span> will try to assign connections to server processes based on the remote IP address of the peer. Please not that this will not work in combination with HAProxy.</p>
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN704" id="AEN704">6. Event mechanism selection</a></h2>
+<h2 class="section"><a name="AEN731" id="AEN731">6. Event mechanism selection</a></h2>
 <p>Several level-triggered event mechanisms are supported. By default, the one best suited for your operating system will be used. However, you may use the environment variable <tt class="literal">IO_POLL_MECHANISM</tt> to select a specific one.</p>
 <p>The following event mechanisms are supported (in order of preference):</p>
 <ul>
@@ -478,7 +481,7 @@ syslog severity = INFO</pre></li>
 <pre class="screen">setenv IO_POLL_MECHANISM = 4</pre></div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN730" id="AEN730">7. Sample configuration</a></h2>
+<h2 class="section"><a name="AEN757" id="AEN757">7. Sample configuration</a></h2>
 <pre class="screen">id = spawnd {
     listen { port 21 }
     listen { address = ::0 port = 2121 tls }
@@ -495,12 +498,12 @@ syslog severity = INFO</pre></li>
 }</pre></div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN734" id="AEN734">8. Startup examples</a></h2>
+<h2 class="section"><a name="AEN761" id="AEN761">8. Startup examples</a></h2>
 <p><span class="bold"><b class="emphasis">spawnd</b></span> (either standalone, or utilized via the <tt class="literal">MAVIS</tt> library, which is what <span class="bold"><b class="emphasis">ftpd</b></span>, <span class="bold"><b class="emphasis">tac_plus</b></span> and <span class="bold"><b class="emphasis">tcprelay</b></span> do) is a long-running process. It may be started either manually, on demand, or at system boot time.</p>
 <p>The examples in this section focus on <span class="bold"><b class="emphasis">tac_plus</b></span>, but are easily adaptable to the <span class="bold"><b class="emphasis">ftpd</b></span> and <span class="bold"><b class="emphasis">tcprelay</b></span> daemons.</p>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN746" id="AEN746">8.1. Manual startup</a></h3>
+<h3 class="section"><a name="AEN773" id="AEN773">8.1. Manual startup</a></h3>
 <p>Starting a daemon manually is fine for testing, but, generally, undesireable for production. A configuration file that specifies at least a port the daemon should listen to is required:</p>
 <pre class="screen">id = spawnd {
     listen {
@@ -518,7 +521,7 @@ id = tac_plus {
 <pre class="screen"># /usr/local/sbin/tac/plus -b /usr/local/etc/tac_plus.cfg</pre></div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN759" id="AEN759">8.2. Startup on demand</a></h3>
+<h3 class="section"><a name="AEN786" id="AEN786">8.2. Startup on demand</a></h3>
 <p>The daemon may be started on demand by <tt class="literal">inetd</tt>(8) or compatible applications. The configuration file should <span class="bold"><b class="emphasis">not</b></span> specify a port to bind to, as <tt class="literal">inetd</tt> will pass an already bound socket to the daemon:</p>
 <pre class="screen">id = spawnd {
     listen {
@@ -529,12 +532,12 @@ id = tac_plus {
 }</pre>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN766" id="AEN766">8.2.1. inetd</a></h4>
+<h4 class="section"><a name="AEN793" id="AEN793">8.2.1. inetd</a></h4>
 <p>For stock <tt class="literal">inetd</tt>, adding the following line to <tt class="literal">/etc/inetd.conf</tt> and sending a <tt class="literal">HUP</tt> to <tt class="literal">inetd</tt> will activate the daemon:</p>
 <pre class="screen">tacacs  stream  tcp  wait root /usr/local/sbin/tac_plus /usr/local/sbin/tac_plus /usr/local/etc/tac_plus.cfg</pre></div>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN774" id="AEN774">8.2.2. xinetd</a></h4>
+<h4 class="section"><a name="AEN801" id="AEN801">8.2.2. xinetd</a></h4>
 <p>The equivalent <tt class="literal">xinetd</tt>(8) configuration:</p>
 <pre class="screen">service tacacs
 {
@@ -551,7 +554,7 @@ id = tac_plus {
 </div>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN782" id="AEN782">8.2.3. launchd</a></h4>
+<h4 class="section"><a name="AEN809" id="AEN809">8.2.3. launchd</a></h4>
 <p>Mac OS X comes with <tt class="literal">launchd</tt>(8), and here's a suitable <tt class="literal">/Library/LaunchDaemons/de.pro-bono-publico.tac_plus.plist</tt>:</p>
 <pre class="screen">&lt;xml version="1.0" encoding="UTF-8"?&gt;
 &lt;DOCTYPE plist PUBLIC "-//Apple Computer//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"&gt;
@@ -587,18 +590,18 @@ id = tac_plus {
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN794" id="AEN794">8.3. Startup at system boot</a></h3>
+<h3 class="section"><a name="AEN821" id="AEN821">8.3. Startup at system boot</a></h3>
 <p>The daemons may be started at system boot time. Alas, that's very specific to your system. You should definitely know what you're doing, or you may render your system unbootable.</p>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN797" id="AEN797">8.3.1. Init scripts</a></h4>
+<h4 class="section"><a name="AEN824" id="AEN824">8.3.1. Init scripts</a></h4>
 <p>The distribution comes with a couple of System V style init scripts, e.g. <tt class="literal">tac_plus/extra/etc_init.d_tac_plus</tt>. Copy this script with mode 0755 to a location appropriate to your system (e.g. <tt class="literal">/etc/init.d/tac_plus</tt> and create the relevant symbolic or hardlinks. See your systems documentation for details.</p>
 <p>The init scripts set the core file limit to 0 (<tt class="literal">ulimit -c</tt>), because core files can hold keys and passwords. The variable <tt class="literal">CORELIMIT</tt> sets the value: <tt class="literal">0</tt> or <tt class="literal">unlimited</tt>. For other values, the script stops with an error. If you set <tt class="literal">coredump directory</tt>, set <tt class="literal">CORELIMIT=unlimited</tt> in the file that the script reads at the start (for example <tt class="literal">/etc/default/tacplus-tac_plus</tt>). A new value applies at the next <tt class="literal">start</tt> of the script: it sets the limit, checks the configuration, and then stops the running daemon and starts it again. <tt class="literal">restart</tt> and <tt class="literal">reload</tt> only send <tt class="literal">SIGHUP</tt>, and the daemon keeps its limit.</p>
 <p>If the init scripts run as root and the <tt class="literal">setpriv</tt> program of util-linux is available, the init scripts of <span class="bold"><b class="emphasis">tac_plus-ng</b></span> and <span class="bold"><b class="emphasis">tac_plus</b></span> run the configuration check and the daemon with <tt class="literal">setpriv --bounding-set</tt> at <tt class="literal">start</tt>. Then the daemon keeps only the capabilities in the variable <tt class="literal">CAPS</tt>: by default <tt class="literal">net_bind_service,setuid,setgid,net_raw,dac_override,chown,audit_write</tt> (the <span class="bold"><b class="emphasis">tac_plus-ng</b></span> documentation, "Running with fewer privileges", tells why). Set <tt class="literal">CAPS</tt> in the file that the script reads at the start, as a list with commas, or set <tt class="literal">CAPS=all</tt> to start the daemon without this limit. For other values, and for a name that <tt class="literal">setpriv</tt> does not know, the script stops with an error before it stops a running daemon. Root without <tt class="literal">CAP_SETPCAP</tt> (for example in a container) cannot limit the capabilities: then the script also stops with an error, and you must set <tt class="literal">CAPS=all</tt>. With <tt class="literal">userid</tt> or <tt class="literal">groupid</tt>, keep <tt class="literal">setuid</tt> and <tt class="literal">setgid</tt> in <tt class="literal">CAPS</tt>: the configuration check does not change the user, so it cannot find this error. The <tt class="literal">setpriv</tt> program of BusyBox cannot set the capabilities: without the <tt class="literal">setpriv</tt> program of util-linux, the script starts the daemon without this limit. The init scripts of <span class="bold"><b class="emphasis">ftpd</b></span> and <span class="bold"><b class="emphasis">tcprelay</b></span> have <tt class="literal">CAPS=all</tt>.</p>
 </div>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN838" id="AEN838">8.3.2. launchd</a></h4>
+<h4 class="section"><a name="AEN865" id="AEN865">8.3.2. launchd</a></h4>
 <p>On MacOS, create a file <tt class="literal">/Library/LaunchDaemons/de.pro-bono-publico.tac_plus.plist</tt> that consists of:</p>
 <pre class="screen">&lt;?xml version="1.0" encoding="UTF-8"?&gt;
 &lt;!DOCTYPE plist PUBLIC "-//Apple Computer//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"&gt;
@@ -629,7 +632,7 @@ id = tac_plus {
 <pre class="screen"># sudo kill -HUP `cat /var/run/tac_plus.pid`</pre></div>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN852" id="AEN852">8.3.3. systemd</a></h4>
+<h4 class="section"><a name="AEN879" id="AEN879">8.3.3. systemd</a></h4>
 <p>For <tt class="literal">systemd</tt> you'll have to create an appropriate <span class="emphasis"><i class="emphasis">configuration unit</i></span>. Copy</p>
 <pre class="screen">[Unit]
 Description=TACACS+ Service
@@ -654,7 +657,7 @@ WantedBy=multi-user.target</pre>
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN870" id="AEN870">9. Copyrights and Acknowledgements</a></h2>
+<h2 class="section"><a name="AEN897" id="AEN897">9. Copyrights and Acknowledgements</a></h2>
 <p>Please see the source for copyright and licensing information of individual files.</p>
 <ul>
 <li>
@@ -676,7 +679,7 @@ WantedBy=multi-user.target</pre>
 </li>
 <li>
 <p>The end-user documentation included with the redistribution, if any, must include the following acknowledgment:</p>
-<a name="AEN893" id="AEN893"></a>
+<a name="AEN920" id="AEN920"></a>
 <blockquote class="BLOCKQUOTE">
 <p>This product includes software developed by Marc Huber (<code class="email">&lt;<a class="lk" href="mailto:Marc.Huber@web.de">Marc.Huber@web.de</a>&gt;</code>).</p>
 </blockquote>
