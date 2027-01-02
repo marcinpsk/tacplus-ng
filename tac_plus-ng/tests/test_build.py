@@ -192,10 +192,8 @@ class Configure(BuildTree):
                 self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
                 self.assertIn(f"{option}: a directory is missing.", p.stderr)
 
-    @unittest.skipUnless(CC, "no gcc or clang")
-    def test_ldap_probe_uses_ldap_include(self):
-        """The OpenLDAP 2.5 probe compiles with the ldap.h of --with-ldap-include, not with a system ldap.h."""
-        top = self.tree()
+    def fake_ldap(self, top):
+        """The include and library directories of an OpenLDAP whose ldap.h names the symbol of its library."""
         inc, lib = os.path.join(top, "tactest-ldap", "include"), os.path.join(top, "tactest-ldap", "lib")
         os.makedirs(inc)
         os.makedirs(lib)
@@ -206,8 +204,38 @@ class Configure(BuildTree):
             f.write('#include "../include/ldap.h"\nint ldap_connect(LDAP *l) { return l != 0; }\n')
         subprocess.run([CC, "-shared", "-fPIC", "-o", os.path.join(lib, "libldap.so"), os.path.join(lib, "ldap.c")],
                        check=True, timeout=300)
+        return inc, lib
+
+    @unittest.skipUnless(CC, "no gcc or clang")
+    def test_ldap_probe_uses_ldap_include(self):
+        """The OpenLDAP 2.5 probe compiles with the ldap.h of --with-ldap-include, not with a system ldap.h."""
+        top = self.tree()
+        inc, lib = self.fake_ldap(top)
         words = self.options(top, f"--with-cc={CC}", f"--with-ldap-include={inc}", f"--with-ldap-lib={lib}", "mavis")
         self.assertIn("-DWITH_LDAP", words)
+
+    @unittest.skipUnless(CC, "no gcc or clang")
+    def test_ldap_include_comes_before_a_found_include(self):
+        """As on the BSDs: pkg-config gives c-ares a directory (/usr/local/include) with the ldap.h of another OpenLDAP."""
+        top = self.tree()
+        inc, lib = self.fake_ldap(top)
+        found = os.path.join(top, "tactest-found", "include")
+        os.makedirs(found)
+        with open(os.path.join(found, "ldap.h"), "w") as f:
+            f.write("typedef struct ldap LDAP;\nint ldap_connect(LDAP *);\n")
+        bin_dir = os.path.join(top, "bin")
+        os.makedirs(bin_dir)
+        real = shutil.which("pkg-config")
+        other = f'exec {shlex.quote(real)} "$@"' if real else "exit 1"
+        with open(os.path.join(bin_dir, "pkg-config"), "w") as f:
+            f.write(f'#!/bin/sh\ncase "$1 $2" in\n"--exists libcares") exit 0 ;;\n"--libs-only-L libcares") ;;\n'
+                    f'"--cflags-only-I libcares") echo "-I{found}" ;;\n*) {other} ;;\nesac\n')
+        os.chmod(os.path.join(bin_dir, "pkg-config"), 0o755)
+        v = self.configure(top, f"--with-cc={CC}", f"--with-ldap-include={inc}", f"--with-ldap-lib={lib}", "mavis",
+                           env=dict(os.environ, PATH=bin_dir + os.pathsep + os.environ["PATH"]))
+        self.assertIn("-DWITH_LDAP", v["DEF"].split())
+        words = v["INC"].split()
+        self.assertLess(words.index(f"-I{inc}"), words.index(f"-I{found}"), v["INC"])
 
 
 class Makefiles(BuildTree):
