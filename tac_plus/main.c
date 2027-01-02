@@ -40,7 +40,6 @@
 #include "headers.h"
 #include "misc/version.h"
 #include <sys/resource.h>
-#include <grp.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -48,6 +47,7 @@
 #include "misc/buffer.h"
 #include "misc/strops.h"
 #include "mavis/log.h"
+#include "misc/io_child.h"
 #if defined(WITH_CRYPTO) && OPENSSL_VERSION_NUMBER >= 0x30000000
 #include <openssl/provider.h>
 #endif
@@ -254,14 +254,16 @@ int main(int argc, char **argv, char **envp)
     if (common_data.parse_only)
 	tac_exit(EX_OK);
 
-    if (config.userid)
-	setgroups(0, NULL);
-
-    if (config.groupid && setgid(config.groupid))
-	report(NULL, LOG_ERR, ~0, "Can't set group id to %d: %s", (int) config.groupid, strerror(errno));
-
-    if (config.userid && setuid(config.userid))
-	report(NULL, LOG_ERR, ~0, "Can't set user id to %d: %s", (int) config.userid, strerror(errno));
+    int ids = io_child_set_ids(config.userid, config.groupid);
+    if (ids < 0) {
+	report(NULL, LOG_ERR, ~0, "Can't set the user and group ids to %lu:%lu: %s", (u_long) config.userid, (u_long) config.groupid,
+	       strerror(errno));
+	// spawnd ends when no worker has read the configuration yet
+	tac_exit(EX_CONFIG);
+    }
+    if (ids > 0)
+	report(NULL, LOG_INFO, ~0, "The user and group ids stay %lu:%lu: the change to %lu:%lu failed (%s)", (u_long) geteuid(),
+	       (u_long) getegid(), (u_long) config.userid, (u_long) config.groupid, strerror(errno));
 
     for (rbn = RB_first(config.realms); rbn; rbn = RB_next(rbn)) {
 	tac_realm *r = RB_payload(rbn, tac_realm *);
