@@ -2,7 +2,7 @@ MAVIS - Modular Attribute-Value Interchange System
 
 Marc Huber
 
-   $Id: a364b0488e6a77fc5d91d4b7257d776531fd46ec $
+   $Id: ea197c4cab7a74174e091dbd72efa7c3b279f62b $
      __________________________________________________________
 
    Table of Contents
@@ -1607,7 +1607,7 @@ id = ftpd {
 
    Generic syntax for the scripting feature is:
 
-   script ( in | out | interim) = { action+ }
+   script ( in | out | interim) [ = ] { action+ }
 
    Valid actions are:
 

@@ -14,7 +14,7 @@
 <div class="TITLEPAGE">
 <h1 class="title"><a name="AEN2" id="AEN2">MAVIS - Modular Attribute-Value Interchange System</a></h1>
 <h3 class="author"><a name="AEN4" id="AEN4">Marc Huber</a></h3>
-<span class="releaseinfo">$Id: a364b0488e6a77fc5d91d4b7257d776531fd46ec $<br></span>
+<span class="releaseinfo">$Id: ea197c4cab7a74174e091dbd72efa7c3b279f62b $<br></span>
 <hr></div>
 <div class="TOC">
 <dl>
@@ -58,9 +58,9 @@
 <dt>5.3. <a class="lk" href="#AEN1436">MAVIS Scripting Language</a></dt>
 </dl>
 </dd>
-<dt>6. <a class="lk" href="#AEN1706">Testing your MAVIS configuration</a></dt>
-<dt>7. <a class="lk" href="#AEN1715">Environmental Variables</a></dt>
-<dt>8. <a class="lk" href="#AEN1720">Copyrights and Acknowledgements</a></dt>
+<dt>6. <a class="lk" href="#AEN1707">Testing your MAVIS configuration</a></dt>
+<dt>7. <a class="lk" href="#AEN1716">Environmental Variables</a></dt>
+<dt>8. <a class="lk" href="#AEN1721">Copyrights and Acknowledgements</a></dt>
 </dl>
 </div>
 <div class="section">
@@ -1169,7 +1169,7 @@ id = ftpd {
 <h3 class="section"><a name="AEN1436" id="AEN1436">5.3. MAVIS Scripting Language</a></h3>
 <p>All MAVIS modules in the distribution come with some basic scripting language support for modifying AV pair and/or module behavior. Scripts can be called when entering or leaving a module and are defined using the <tt class="literal">script</tt> keyword.</p>
 <p>Generic syntax for the scripting feature is:</p>
-<p><tt class="literal">script</tt> ( <tt class="literal">in</tt> | <tt class="literal">out</tt> | <tt class="literal">interim</tt>) <tt class="literal">= {</tt> <span class="emphasis"><i class="emphasis">action</i></span>+ <tt class="literal">}</tt></p>
+<p><tt class="literal">script</tt> ( <tt class="literal">in</tt> | <tt class="literal">out</tt> | <tt class="literal">interim</tt>) [ <tt class="literal">=</tt> ] <tt class="literal">{</tt> <span class="emphasis"><i class="emphasis">action</i></span>+ <tt class="literal">}</tt></p>
 <p>Valid <span class="emphasis"><i class="emphasis">action</i></span>s are:</p>
 <ul>
 <li>
@@ -1414,7 +1414,7 @@ id = tac_plus {
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN1706" id="AEN1706">6. Testing your MAVIS configuration</a></h2>
+<h2 class="section"><a name="AEN1707" id="AEN1707">6. Testing your MAVIS configuration</a></h2>
 <p>You'll almost certainly want to validate that your backend configuration behaves as expected. You can do so using the <tt class="literal">mavistest</tt> binary. Syntax is:</p>
 <pre class="screen">mavistest [options] &lt;config&gt; &lt;id&gt; &lt;type&gt; &lt;user&gt; [&lt;password&gt;]
 
@@ -1439,14 +1439,14 @@ Sample usage: mavistest -d -1  /usr/local/etc/tac_plus.cfg tac_plus TACPLUS joe 
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN1715" id="AEN1715">7. Environmental Variables</a></h2>
+<h2 class="section"><a name="AEN1716" id="AEN1716">7. Environmental Variables</a></h2>
 <p>Text enclosed in double quotes may make use of environment variables, e.g.:</p>
 <pre class="screen">filename = "${HOME}/log.txt"</pre>
 <p>The braces are required. This applies to the configuration file only: tac_plus and tac_plus-ng do not replace environment variables in a user profile or other text from a backend.</p>
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN1720" id="AEN1720">8. Copyrights and Acknowledgements</a></h2>
+<h2 class="section"><a name="AEN1721" id="AEN1721">8. Copyrights and Acknowledgements</a></h2>
 <p>Please see the source for copyright and licensing information of individual files.</p>
 <ul>
 <li>
@@ -1494,7 +1494,7 @@ this stuff is worth it, you can buy me a beer in return.   Poul-Henning Kamp
 </li>
 <li>
 <p>The end-user documentation included with the redistribution, if any, must include the following acknowledgment:</p>
-<a name="AEN1769" id="AEN1769"></a>
+<a name="AEN1770" id="AEN1770"></a>
 <blockquote class="BLOCKQUOTE">
 <p>This product includes software developed by Marc Huber (<code class="email">&lt;<a class="lk" href="mailto:Marc.Huber@web.de">Marc.Huber@web.de</a>&gt;</code>).</p>
 </blockquote>

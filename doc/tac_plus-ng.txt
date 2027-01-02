@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: a17a1ee128d8e73c1d23af8cd010e0eededc7192 $
+   $Id: 4502f1d8c860dfc7679b7ce766073b27515bea30 $
      __________________________________________________________
 
    Table of Contents
@@ -378,8 +378,12 @@ id = spawnd {
 
    Bind each listener to the address of the management network
    (address in listen), and set aaa.protocol for each listener
-   (see "RADIUS"). Without address, a listener takes connections
-   on all addresses of the host.
+   (see "RADIUS"). Without address, a listener binds the wildcard
+   address :: (0.0.0.0 on a host without IPv6). The listener then
+   takes requests on all IPv6 addresses of the host. It also takes
+   requests on all IPv4 addresses, unless the system sets
+   IPV6_V6ONLY by default. Examples are Linux with
+   net.ipv6.bindv6only = 1, and OpenBSD.
 
    The systemd units in tac_plus-ng/extra/ and tac_plus/extra/
    start the daemon as root, but limit its capabilities with
@@ -893,7 +897,8 @@ s too.
 
 
    Appending s, m, h or d to any timeout value will scale the
-   value as expected.
+   value as expected. cleanup interval takes no time unit: m there
+   is the binary prefix (times 1048576), not minutes.
      __________________________________________________________
 
 4.2.1.2. DNS
@@ -3345,9 +3350,15 @@ aaa authentication enable default group tacacs+ enable
      * welcome banner ( fallback ) = string
      * motd banner = string
      * reject banner = string
-       The reject banner gets displayed in place of the welcome
-       message if a connection was rejected by an access ACL
-       defined at device, user or group level.
+       The daemon sends the reject banner as the message of a
+       reply that rejects a user that it knows. Examples are a
+       wrong password (not for CHAP and MS-CHAP), and a device
+       script or a realm ruleset that denies the user. The last
+       reply of a failed ASCII login dialog has the
+       PASSWORD_INCORRECT (or RESPONSE_INCORRECT) message and the
+       failed authentication banner instead. This does not apply
+       to an ASCII login with the password in the START packet
+       (bug compatibility bit 0): it gets the reject banner.
        These configurations will be accepted at realm level, too.
      * failed authentication banner = string
        The failed authentication banner gets displayed upon final
@@ -3434,8 +3445,10 @@ aaa authentication enable default group tacacs+ enable
    draft-ietf-opsawg-tacacs-tls13-24.txt).
    8 256 Ignore TACACS+ authorization AV pairs that lack the =/*
    separator.
-   9 512 Ignore the request authenticator when calcuculating a
-   RADIUS Accounting-Response Message-Authenticator.
+   9 512 Ignore the request authenticator when calculating a
+   RADIUS Accounting-Response Message-Authenticator. An
+   Accounting-Response to a Status-Server request keeps the
+   Request Authenticator (RFC 5997).
 
    Example:
   device ... {

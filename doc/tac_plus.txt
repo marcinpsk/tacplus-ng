@@ -2,7 +2,7 @@ TACACS+
 
 Marc Huber
 
-   $Id: 8987b9e2c3ffad0578aebb2e48031e613003ffc9 $
+   $Id: 385b22c10b86ac18bfd88d504a63138c910c5751 $
      __________________________________________________________
 
    Table of Contents
@@ -861,10 +861,11 @@ line XX
        backoff sets a backoff time for failed authentications. The
        daemon will wait for seconds seconds before returning a
        final authentication failure (password incorrect) message.
-       The max-attempts parameter limits the number of Password:
-       prompts per TACACS+ session at login. It currently defaults
-       to 1, meaning that a typical login sequence with bad
-       passwords would look like:
+       The max-attempts parameter sets the number of Password:
+       prompts that follow a wrong password in a TACACS+ session
+       at login. Without it (or with 0), the daemon sends only the
+       first Password: prompt. A typical login sequence with bad
+       passwords then looks like:
 > telnet 10.0.0.2
 Trying 10.0.0.2...
 Connected to 10.0.0.2.
@@ -892,9 +893,8 @@ Password incorrect.
 
 Connection closed by foreign host.
        Using, for example,
-password max-attempts = 3
-       (the actual default in earlier versions was 4) would change
-       this dialog to:
+password max-attempts = 2
+       would change this dialog to:
 > telnet 10.0.0.2
 Trying 10.0.0.2...
 Connected to 10.0.0.2.
@@ -1329,10 +1329,11 @@ host = router { ... client realm = clients ... }
        Authentication requests not matching this directive will be
        rejected.
      * password ( max-attempts = integer | backoff = seconds )
-       The max-attempts option sets the maximum number of
-       Password: prompts per session. Likewise, backoff specifies
-       the (host-specific) delay before returning a Password
-       incorrect. message and closing the session.
+       The max-attempts option sets the number of Password:
+       prompts that follow a wrong password in a session.
+       Likewise, backoff specifies the (host-specific) delay
+       before returning a Password incorrect. message and closing
+       the session.
        Setting these parameters here overrides the corresponding
        global options, which come with a more exhaustive
        explanation.

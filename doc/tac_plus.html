@@ -14,7 +14,7 @@
 <div class="TITLEPAGE">
 <h1 class="title"><a name="AEN2" id="AEN2">TACACS+</a></h1>
 <h3 class="author"><a name="AEN4" id="AEN4">Marc Huber</a></h3>
-<span class="releaseinfo">$Id: 8987b9e2c3ffad0578aebb2e48031e613003ffc9 $<br></span>
+<span class="releaseinfo">$Id: 385b22c10b86ac18bfd88d504a63138c910c5751 $<br></span>
 <hr></div>
 <div class="TOC">
 <dl>
@@ -869,7 +869,7 @@ line XX
 <li>
 <p><tt class="literal">password</tt> ( <tt class="literal">max-attempts =</tt> <span class="emphasis"><i class="emphasis">integer</i></span> | <tt class="literal">backoff =</tt> <span class="emphasis"><i class="emphasis">seconds</i></span> | <tt class="literal">acl =</tt> <span class="emphasis"><i class="emphasis">acl</i></span> )</p>
 <p><tt class="literal">backoff</tt> sets a backoff time for failed authentications. The daemon will wait for <span class="emphasis"><i class="emphasis">seconds</i></span> seconds before returning a <span class="underline"><i class="emphasis">final</i></span> authentication failure (password incorrect) message.</p>
-<p>The <tt class="literal">max-attempts</tt> parameter limits the number of <tt class="literal">Password:</tt> prompts per TACACS+ session at login. It currently defaults to <tt class="literal">1</tt>, meaning that a typical login sequence with bad passwords would look like:</p>
+<p>The <tt class="literal">max-attempts</tt> parameter sets the number of <tt class="literal">Password:</tt> prompts that follow a wrong password in a TACACS+ session at login. Without it (or with <tt class="literal">0</tt>), the daemon sends only the first <tt class="literal">Password:</tt> prompt. A typical login sequence with bad passwords then looks like:</p>
 <pre class="screen"><span class="bold"><b class="emphasis">&gt;</b></span> telnet 10.0.0.2
 <span class="bold"><b class="emphasis">Trying 10.0.0.2...
 Connected to 10.0.0.2.
@@ -897,8 +897,8 @@ Username:</b></span> admin
 
 Connection closed by foreign host.</b></span></pre>
 <p>Using, for example,</p>
-<pre class="screen">password max-attempts = 3</pre>
-<p>(the actual default in earlier versions was <tt class="literal">4</tt>) would change this dialog to:</p>
+<pre class="screen">password max-attempts = 2</pre>
+<p>would change this dialog to:</p>
 <pre class="screen"><span class="bold"><b class="emphasis">&gt;</b></span> telnet 10.0.0.2
 <span class="bold"><b class="emphasis">Trying 10.0.0.2...
 Connected to 10.0.0.2.
@@ -1247,7 +1247,7 @@ host = router { ... client realm = clients ... }</pre></td>
 </li>
 <li>
 <p><tt class="literal">password</tt> ( <tt class="literal">max-attempts =</tt> <span class="emphasis"><i class="emphasis">integer</i></span> | <tt class="literal">backoff =</tt> <span class="emphasis"><i class="emphasis">seconds</i></span> )</p>
-<p>The <tt class="literal">max-attempts</tt> option sets the maximum number of <tt class="literal">Password:</tt> prompts per session. Likewise, <tt class="literal">backoff</tt> specifies the (host-specific) delay before returning a <tt class="literal">Password incorrect.</tt> message and closing the session.</p>
+<p>The <tt class="literal">max-attempts</tt> option sets the number of <tt class="literal">Password:</tt> prompts that follow a wrong password in a session. Likewise, <tt class="literal">backoff</tt> specifies the (host-specific) delay before returning a <tt class="literal">Password incorrect.</tt> message and closing the session.</p>
 <p>Setting these parameters here overrides the corresponding global options, which come with a more exhaustive explanation.</p>
 <p><tt class="literal">backoff</tt> can be specified for both NAC and NAS host objects. If both are given, the smaller one wins.</p>
 </li>
