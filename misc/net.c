@@ -478,7 +478,7 @@ int su_addrinfo(char *address, char *port, int protocol, int family, int count, 
 	return 0;
     }
 #ifdef AF_INET6
-    struct addrinfo hints = {.ai_flags = AI_PASSIVE,.ai_protocol = protocol,.ai_family = family };
+    struct addrinfo hints = {.ai_flags = AI_PASSIVE,.ai_socktype = protocol,.ai_family = family };	// protocol is SOCK_STREAM or SOCK_DGRAM
 
     if (!getaddrinfo(address, NULL, &hints, &res)) {
 	int i;
