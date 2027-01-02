@@ -797,6 +797,60 @@ class BindRetryDelay(unittest.TestCase):
                     self.assertIn("'bind retry delay' must not be negative", out)
 
 
+class PathListener(unittest.TestCase):
+    """A listener with a path takes only "type = STREAM": the workers read a Unix socket only as a byte stream, so a
+    datagram listener dropped each request and a SEQPACKET listener lost the rest of each record."""
+
+    def test_type(self):
+        # a path of 108 bytes does not fit sun_path: still a path
+        paths = ('path = "/run/x.sock"', 'address = "unix:/run/x.sock"', 'path = "/%s"' % ("s" * 107))
+        cases = [(p, "type = %s" % t, True) for p in paths for t in ("DGRAM", "SEQPACKET")]
+        cases += [(paths[0], "type = STREAM", False), ("address = 127.0.0.1 port = 4949", "type = DGRAM protocol = UDP", False)]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "type.cfg")
+            for address, kind, refused in cases:
+                with self.subTest(address=address, kind=kind):
+                    with open(path, "w") as f:
+                        f.write("id = spawnd {\nlisten = { %s %s }\n}\nid = tac_plus-ng {\n}\n" % (address, kind))
+                    code, out = check(path)
+                    if refused:
+                        self.assertGreater(code, 0, out)
+                        self.assertIn("a listener with a path takes only 'type = STREAM'", out)
+                    else:
+                        self.assertEqual(code, 0, out)
+
+    def test_acl(self):
+        """An ACL cannot match the peer of a Unix socket; the order of the ACL and the listener does not matter."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "acl.cfg")
+            listener = 'listen = { path = "%s" }\n' % os.path.join(tmp, "sock")
+            for acl in ("permit 127.0.0.1/32\n", "deny ::/0\n"):
+                for text in (acl + listener, listener + acl):
+                    with self.subTest(text=text):
+                        with open(path, "w") as f:
+                            f.write("id = spawnd {\n%s}\nid = tac_plus-ng {\n}\n" % text)
+                        code, out = check(path)
+                        self.assertGreater(code, 0, out)
+                        self.assertIn("'permit' and 'deny' do not apply to a listener with a path", out)
+            with open(path, "w") as f:
+                f.write("id = spawnd {\npermit 127.0.0.1/32\nlisten = { address = 127.0.0.1 port = 4949 }\n}\n"
+                        "id = tac_plus-ng {\n}\n")
+            code, out = check(path)
+            self.assertEqual(code, 0, out)
+
+    def test_empty_path(self):
+        """An empty path after "unix:" was an abstract socket on Linux, not a file; an empty path bound nothing."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "empty.cfg")
+            for address in ('address = "unix:"', 'path = ""', 'address = ""'):
+                with self.subTest(address=address):
+                    with open(path, "w") as f:
+                        f.write("id = spawnd {\nlisten = { %s }\n}\nid = tac_plus-ng {\n}\n" % address)
+                    code, out = check(path)
+                    self.assertGreater(code, 0, out)
+                    self.assertIn("a listener address or path must not be empty", out)
+
+
 class NulEscape(unittest.TestCase):
     """A NUL byte in the configuration (also from an escape) is a parse error: options used only the text before it."""
 

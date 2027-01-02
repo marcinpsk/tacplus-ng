@@ -16,6 +16,7 @@
 #include <pwd.h>
 #include <grp.h>
 #include <netdb.h>
+#include <strings.h>
 #include "misc/radix.h"
 #ifdef WITH_SSL
 #include <openssl/tls1.h>
@@ -32,6 +33,7 @@ struct acl {
 
 static struct acl *acl_start = NULL;
 static struct acl *acl_last = NULL;
+static int path_listener = 0;
 
 static void parse_acl(struct sym *sym)
 {
@@ -84,8 +86,8 @@ static enum token eval_acl(struct in6_addr *addr)
 int spawnd_acl_check(sockaddr_union *su)
 {
     struct in6_addr a;
-    if (su_ptoh(su, &a))
-	return -1;
+    if (su_ptoh(su, &a))	// no IP address (the peer of a Unix socket): only a configuration without an ACL permits it
+	return !acl_start;
     return S_permit == eval_acl(&a);
 }
 
@@ -138,6 +140,8 @@ static void parse_listen(struct sym *sym)
     ctx->overload_backlog = 128;
     ctx->socktype = SOCK_STREAM;
     ctx->protocol = IPPROTO_TCP;
+    ctx->uid = (uid_t) -1;	// not set: no chown() of the path
+    ctx->gid = (gid_t) -1;
 #if defined(VRF_RTABLE) || defined(VRF_SETFIB)
     ctx->vrf_id = -1;		// no "vrf": the socket keeps the routing table of the process
 #endif
@@ -324,10 +328,14 @@ static void parse_listen(struct sym *sym)
 	    parse_umask(sym, &ctx->mode);
 	    break;
 	case S_userid:
-	    parse_userid(sym, &ctx->uid, &ctx->gid);
+	    // a name can give -1: lchown() takes it as "no change"
+	    if (parse_userid(sym, &ctx->uid, &ctx->gid) && (ctx->uid == (uid_t) -1 || ctx->gid == (gid_t) -1))
+		parse_error(sym, "%s id %u is not valid", ctx->uid == (uid_t) -1 ? "user" : "group", UINT_MAX);
 	    break;
 	case S_groupid:
-	    parse_groupid(sym, &ctx->uid);
+	    parse_groupid(sym, &ctx->gid);
+	    if (ctx->gid == (gid_t) -1)
+		parse_error(sym, "group id %u is not valid", UINT_MAX);
 	    break;
 	case S_backlog:
 	    sym_get(sym);
@@ -443,6 +451,15 @@ static void parse_listen(struct sym *sym)
     }
     if (ctx->overload_backlog > ctx->listen_backlog)
 	ctx->overload_backlog = ctx->listen_backlog;
+#ifdef AF_UNIX
+    // su_pton() takes "/..." and "unix:..." as a path; the workers read a Unix socket only as a byte stream
+    if (ctx->socktype != SOCK_STREAM && address && (*address == '/' || !strncasecmp(address, "unix:", 5)))
+	parse_error(sym, "a listener with a path takes only 'type = STREAM'");
+    if (address && (!*address || !strcasecmp(address, "unix:")))	// an empty sun_path is an abstract socket on Linux
+	parse_error(sym, "a listener address or path must not be empty");
+    if (address && (*address == '/' || !strncasecmp(address, "unix:", 5)))
+	path_listener = 1;
+#endif
     parse(sym, S_closebra);
     ctx->warn_no_address = !address;
     if (!common_data.parse_only && su_addrinfo(address ? address : inet_wildcard(), port, SOCK_STREAM, PF_UNSPEC, 0, ctx, spawnd_note_listener))
@@ -459,6 +476,8 @@ void spawnd_parse_decls(struct sym *sym)
 	    case_CC_Tokens;
 	case S_closebra:
 	case S_eof:
+	    if (acl_start && path_listener)
+		parse_error(sym, "'permit' and 'deny' do not apply to a listener with a path (its peer has no IP address)");
 	    fflush(stderr);
 	    return;
 	case S_permit:

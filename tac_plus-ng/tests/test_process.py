@@ -41,6 +41,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -51,15 +52,15 @@ import unittest
 import unittest.mock
 
 from tactest import (LINUX, SOURCE, Closed, Connection, Daemon, DaemonTestCase, Packet, ProtocolError, Syslog, detect,
-                     needs_loopback_net, needs_epoll, needs_syslog, needs_unix_diag, needs_wchan, radius, stop_in_epoll_wait,
-                     syslog_outside, wchan)
+                     needs_loopback_net, needs_epoll, needs_syslog, needs_unix_diag, needs_wchan, radius, run_in_namespace,
+                     stop_in_epoll_wait, syslog_outside, wchan)
 from tactest.daemon import (EX_TEMPFAIL, STOP_TIMEOUT, TCP_LISTEN, DaemonError, alive, binary, connections, cpu_seconds,
                             free_port, free_udp_port, proc_stat, process_title, sanitizer_env, signal_masks, sigstop, spawnd_queue,
                             spawnd_socket, tcp_fds, tcp_table, unix_socket)
 from tactest.daemon import _sock_diag_dump, sock_diag_missing
 from tactest.daemon import event_loop_waits as daemon_event_loop_waits
 from tactest.daemon import socket_inodes as daemon_socket_inodes
-from tactest.tacacs import HEADER_LEN
+from tactest.tacacs import HEADER_LEN, proxy_v2
 from test_radius import NAS
 from test_radius import POLICY as RADIUS_POLICY
 from test_radius import SECRET as RADIUS_SECRET
@@ -450,6 +451,38 @@ def listeners(pid):
     return {table[i]: i for i in inodes if i in table}
 
 
+def has_caps(*caps):
+    """The process has each of caps in its effective set (numbers of linux/capability.h)."""
+    with open("/proc/self/status") as f:
+        eff = int(next(line for line in f if line.startswith("CapEff:")).split()[1], 16)
+    return all(eff >> c & 1 for c in caps)
+
+
+def drop_cap_fowner():
+    """A preexec_fn: CAP_FOWNER leaves the bounding set, so root has no CAP_FOWNER after the exec."""
+    if ctypes.CDLL(None, use_errno=True).prctl(24, 3, 0, 0, 0):  # PR_CAPBSET_DROP, CAP_FOWNER
+        raise OSError(ctypes.get_errno(), "prctl(PR_CAPBSET_DROP)")
+
+
+def path_listener_answers(test, path):
+    """A PAP login through the "haproxy = yes" listener on path: the peer of a Unix socket has no address for a device."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.connect(path)
+        s.sendall(proxy_v2("127.0.0.1", "127.0.0.1"))
+        c = Connection(("127.0.0.1", 0), "tactest", sock=s, timeout=10.0)
+        c.tls, c.key = False, b"tactest"  # sock= is for TLS sockets; this one is plain
+        test.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+
+
+def path_sockets(pid, path):
+    """The socket inodes of the listening Unix sockets of pid on path (/proc/<pid>/net/unix)."""
+    mine = socket_inodes(pid)
+    with open("/proc/%d/net/unix" % pid, "rb") as f:  # a socket name can have any bytes
+        return [fields[6].decode() for fields in (line.split() for line in list(f)[1:])
+                if len(fields) > 7 and fields[7] == os.fsencode(path) and int(fields[3], 16) & 0x10000
+                and fields[6].decode() in mine]
+
+
 @unittest.skipUnless(LINUX, "sockets and workers are found through /proc")
 class ReloadKeepsListeners(DaemonTestCase):
     """SIGHUP re-executes spawnd; its listening sockets must survive that.
@@ -532,6 +565,27 @@ class ReloadKeepsListeners(DaemonTestCase):
         with self.assertRaises(ConnectionRefusedError):
             d.connect(timeout=2.0, listener="old").close()
         self.settle(d)
+
+    @unittest.skipUnless(LINUX, "Daemon.workers() reads /proc")
+    def test_sighup_keeps_a_path_listener(self):
+        """The new image takes over the socket of a path listener: the path keeps the same socket, and it answers."""
+        tmp = tempfile.mkdtemp(prefix="tactest-path-", dir="/tmp")  # sun_path has 108 bytes
+        self.addCleanup(shutil.rmtree, tmp)
+        path = os.path.join(tmp, "sock")
+        d = self.start_daemon(POLICY, spawnd='\tlisten { path = "%s" haproxy = yes mode = 0660 }\n' % path)
+        self.assertEqual(stat.S_IMODE(os.lstat(path).st_mode), 0o660)
+        before = self.path_socket(d, path)
+        path_listener_answers(self, path)
+        d.reload()
+        self.settle(d)
+        self.assertEqual(self.path_socket(d, path), before, "the new image bound a new socket")
+        path_listener_answers(self, path)
+
+    def path_socket(self, d, path):
+        """The socket inode of the listening Unix socket of spawnd on path."""
+        found = path_sockets(d.pid, path)
+        self.assertEqual(len(found), 1, "listening sockets of spawnd on %s: %r" % (path, found))
+        return found[0]
 
     def test_sighup_runs_on_when_a_new_listener_does_not_bind(self):
         """The new image does not exit for a new listener that does not bind: the old listeners stay.
@@ -2444,6 +2498,7 @@ class ListenerAtTheStart(DaemonTestCase):
     """
 
     CONFIG = None
+    PATH_IDS = "TACTEST_PATH_IDS"  # set in the namespace of test_path_listener_ids_in_a_namespace()
 
     def held(self, protocol="TCP"):
         """A test port in use (not from the ephemeral range: a test can free it, and no client takes it then)."""
@@ -2471,14 +2526,14 @@ class ListenerAtTheStart(DaemonTestCase):
         wait_for(self, lambda: line in self.text(path), lambda: "%r not in %s:\n%s" % (line, path, self.text(path)))
 
     def spawn(self, listener, stdin=subprocess.DEVNULL, stderr=None, preexec_fn=None, env=None, asan_options="",
-              extra="", check=True):
+              extra="", check=True, policy=POLICY):
         """spawnd with a listener of the listener text on 127.0.0.1, started here; its stdout file.
 
         Returns when spawnd has a worker (it bound its listeners) or has exited. check=False: spawnd exits on purpose,
         so the crash detectors do not run at the end (as start_daemon()). Else the first listener of the template gets
         a free port, for the probe of the crash detectors; with check=False it has port 0.
         """
-        d = Daemon(POLICY, name=self.id().split(".")[-1], spawnd=extra + "\tlisten { address = 127.0.0.1 %s }\n" % listener)
+        d = Daemon(policy, name=self.id().split(".")[-1], spawnd=extra + "\tlisten { address = 127.0.0.1 %s }\n" % listener)
         d.port = free_port("127.0.0.1") if check else 0
         d.baseline = None
         d.write_config()
@@ -2503,6 +2558,8 @@ class ListenerAtTheStart(DaemonTestCase):
             raise unittest.SkipTest("no C compiler for the wrapper")
         lib = os.path.join(tempfile.mkdtemp(prefix="tactest-wrapper-", dir=os.environ.get("TACTEST_WORKDIR")), "wrapper.so")
         self.addCleanup(shutil.rmtree, os.path.dirname(lib))
+        if any(c in lib for c in " :"):  # LD_PRELOAD splits its list there
+            raise unittest.SkipTest("the path of the wrapper has a space or a colon: %s" % lib)
         with open(lib[:-3] + ".c", "w") as f:
             f.write(source)
         subprocess.run([cc, "-shared", "-fPIC", "-o", lib, lib[:-3] + ".c", "-ldl"], check=True)
@@ -2594,6 +2651,314 @@ class ListenerAtTheStart(DaemonTestCase):
         d, stdout = self.spawn("port = %d" % port, stdin=inetd, check=False)
         self.assert_exit(d)
         self.assertEqual(self.text(d.stderr_path) + self.text(stdout), "")
+
+    def path_listener(self, options=""):
+        """A path in a new directory, and its listener."""
+        tmp = tempfile.mkdtemp(prefix="tactest-path-", dir="/tmp")  # sun_path has 108 bytes
+        self.addCleanup(shutil.rmtree, tmp)
+        path = os.path.join(tmp, "sock")
+        # the peer of a Unix socket has no address: a proxy header gives the device
+        return path, '\tlisten { path = "%s" haproxy = yes %s }\n' % (path, options)
+
+    def new_file_ids(self, directory):
+        """The user and the group that a new file in directory gets."""
+        fd, probe = tempfile.mkstemp(dir=directory)
+        os.close(fd)
+        st = os.lstat(probe)
+        os.unlink(probe)
+        return st.st_uid, st.st_gid
+
+    def answers(self, path):
+        path_listener_answers(self, path)
+
+    @unittest.skipUnless(LINUX, "Daemon.workers() reads /proc")
+    def test_path_listener_binds_and_answers(self):
+        """Without "userid", "groupid" and "mode", the socket has the ids of a new file and the mode of the umask 022."""
+        path, listener = self.path_listener()
+        d, _ = self.spawn("port = 0", extra=listener)
+        self.assertIsNone(d.proc.poll(), self.text(d.stderr_path))
+        st = os.lstat(path)
+        self.assertTrue(stat.S_ISSOCK(st.st_mode))
+        self.assertEqual((st.st_uid, st.st_gid), self.new_file_ids(os.path.dirname(path)))
+        self.assertEqual(stat.S_IMODE(st.st_mode), 0o755)
+        self.answers(path)
+
+    @unittest.skipUnless(LINUX, "Daemon.workers() reads /proc")
+    def test_path_listener_ids_and_mode(self):
+        """"userid" sets the owner, "groupid" the group (a group of the test user that is not its own), "mode" the mode."""
+        egid = os.getegid()
+        tmp = tempfile.mkdtemp(prefix="tactest-group-", dir="/tmp")  # the test user can remove a probe of another user
+        self.addCleanup(shutil.rmtree, tmp)
+        fd, probe = tempfile.mkstemp(dir=tmp)
+        os.close(fd)
+        # a second group of the test user; root can give any group
+        for gid in sorted(set(os.getgroups()) - {egid}) + [g for g in range(1, 1000) if g != egid]:
+            try:
+                os.chown(probe, -1, gid)
+                break
+            except OSError:
+                pass
+        else:
+            self.skipTest("the test user has no second group that it can give a file (the port space maps one group)")
+        uid = os.geteuid()
+        for other in (u for u in range(1, 1000) if u != uid):  # root can give another user
+            try:
+                os.chown(probe, other, -1)
+                uid = other
+                break
+            except OSError:
+                pass
+        # 0666: root without CAP_DAC_OVERRIDE can connect to a socket of another user
+        path, listener = self.path_listener("userid = %d groupid = %d mode = 0666" % (uid, gid))
+        # as root without CAP_FOWNER (the systemd unit): chmod() must come before lchown() to another user
+        drop = uid != os.geteuid() and has_caps(3, 8)  # CAP_FOWNER, and CAP_SETPCAP to drop it
+        d, _ = self.spawn("port = 0", extra=listener, preexec_fn=drop_cap_fowner if drop else None)
+        self.assertIsNone(d.proc.poll(), self.text(d.stderr_path))
+        st = os.lstat(path)
+        self.assertEqual((st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode)), (uid, gid, 0o666))
+        self.answers(path)
+
+    @unittest.skipUnless(LINUX and shutil.which("unshare"), "Daemon.workers() reads /proc; a user namespace (unshare)")
+    def test_path_listener_ids_in_a_namespace(self):
+        """As uid 0 with gid 4242 (only these ids are mapped): "groupid = 4242" is the group, and without ids no chown().
+
+        Before, "groupid = 4242" called chown(path, 4242, 0), and no ids called chown(path, 0, 0): both fail with EINVAL
+        in the namespace, and spawnd exits.
+        """
+        if not os.environ.get(self.PATH_IDS):
+            run_in_namespace(self, self.id(), {self.PATH_IDS: "1"}, None,
+                             unshare=["unshare", "--user", "--map-user=0", "--map-group=4242"])
+            return
+        self.assertEqual((os.geteuid(), os.getegid()), (0, 4242))
+        path, first = self.path_listener("groupid = 4242 mode = 0660")
+        plain, second = self.path_listener()
+        d, _ = self.spawn("port = 0", extra=first + second)
+        self.assertIsNone(d.proc.poll(), self.text(d.stderr_path))
+        # the plain socket has the ids of a new file there (a setgid directory gives its group)
+        for p, ids, mode in ((plain, self.new_file_ids(os.path.dirname(plain)), 0o755), (path, (0, 4242), 0o660)):
+            with self.subTest(path=p):
+                st = os.lstat(p)
+                self.assertEqual((st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode)), ids + (mode,))
+                self.answers(p)
+
+    def refused_id(self, which):
+        """("<which> = <id>", env): an id that chown() refuses (EINVAL in a namespace that does not map it), else
+        SOCKET_CALL_FAILS makes lchown() fail (root can give each id)."""
+        tmp = tempfile.mkdtemp(prefix="tactest-ids-", dir="/tmp")  # the test user can remove a probe of another user
+        try:
+            fd, probe = tempfile.mkstemp(dir=tmp)
+            os.close(fd)
+            for i in range(1, 1000):
+                try:
+                    os.chown(probe, *((i, -1) if which == "userid" else (-1, i)))
+                except OSError:
+                    return "%s = %d" % (which, i), {}
+        finally:
+            shutil.rmtree(tmp)
+        return "%s = 4242" % which, {"LD_PRELOAD": self.wrapper(SOCKET_CALL_FAILS), "SOCKET_CALL_FAILS": "chown"}
+
+    @unittest.skipUnless(LINUX, "Daemon.workers() reads /proc; the wrapper links libdl")
+    def test_exit_when_chown_of_a_path_fails(self):
+        """A user or a group that spawnd cannot give the socket: spawnd removes it and exits, as for a failed bind.
+
+        With "bind retry delay", spawnd runs on without the listener and tries again.
+        """
+        line = "chown of %%s failed: (%s|%s)\n" % (os.strerror(errno.EPERM), os.strerror(errno.EINVAL))
+        for which in ("userid", "groupid"):
+            with self.subTest(which=which):
+                option, env = self.refused_id(which)
+                path, listener = self.path_listener(option)
+                # a gcc build: a wrapper comes before libasan
+                d, _ = self.spawn("port = 0", extra=listener, env=env, asan_options=":verify_asan_link_order=0", check=False)
+                self.assert_exit(d)
+                self.assertRegex(self.text(d.stderr_path), line % re.escape(path))
+                self.assertFalse(os.path.lexists(path), "spawnd left the socket on the path")
+        option, env = self.refused_id("groupid")
+        path, listener = self.path_listener(option + " bind retry delay = 1")
+        d, _ = self.spawn("port = 0", extra=listener, env=env, asan_options=":verify_asan_link_order=0")
+        self.assertIsNone(d.proc.poll(), self.text(d.stderr_path))
+        self.assertRegex(self.text(d.stderr_path), line % re.escape(path))
+
+        def marker():
+            """A file on the path, made while no socket of a retry is there."""
+            try:
+                os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL))
+                return True
+            except FileExistsError:
+                return False
+
+        def fds():
+            return len(os.listdir("/proc/%d/fd" % d.pid))
+
+        # a retry removes the file before bind(); the second marker needs the socket of that retry removed, and its
+        # removal needs one more retry (a bound socket ends the retries)
+        for cycle in range(2):
+            wait_for(self, marker, "the socket of a retry stays on the path", timeout=5)
+            wait_for(self, lambda: not os.path.lexists(path), "spawnd did not try the listener again", timeout=5)
+            if not cycle:
+                first = min(fds() for _ in range(5))  # a retry holds its socket for a moment
+        wait_for(self, lambda: fds() <= first, "a retry kept its socket open", timeout=2)
+        self.assertIsNone(d.proc.poll(), self.text(d.stderr_path))
+
+    @unittest.skipUnless(LINUX, "Daemon.workers() reads /proc; the wrapper links libdl")
+    def test_path_listener_without_ids_calls_no_chown(self):
+        """Without "userid" and "groupid", spawnd calls no chown() or lchown() (SOCKET_CALL_LOG gets a line for each).
+        The chmod() of "mode" shows that the wrapper is in use."""
+        path, listener = self.path_listener("mode = 0600")
+        lib = self.wrapper(SOCKET_CALL_FAILS)
+        log = os.path.join(os.path.dirname(lib), "calls")
+        d, _ = self.spawn("port = 0", extra=listener, asan_options=":verify_asan_link_order=0",
+                          env={"LD_PRELOAD": lib, "SOCKET_CALL_LOG": log})
+        self.assertIsNone(d.proc.poll(), self.text(d.stderr_path))
+        self.assertTrue(stat.S_ISSOCK(os.lstat(path).st_mode))
+        self.assertEqual(self.text(log).split(), ["chmod"], "the socket calls of spawnd")
+
+    @unittest.skipUnless(LINUX, "Daemon.workers() reads /proc; the wrapper links libdl")
+    def test_exit_when_chmod_of_a_path_fails(self):
+        """chmod() of its own socket does not fail for spawnd here: SOCKET_CALL_FAILS makes it fail, as for chown()."""
+        lib = self.wrapper(SOCKET_CALL_FAILS)
+        path, listener = self.path_listener("mode = 0600")
+        # a gcc build: the wrapper comes before libasan
+        d, _ = self.spawn("port = 0", extra=listener, env={"LD_PRELOAD": lib, "SOCKET_CALL_FAILS": "chmod"},
+                          asan_options=":verify_asan_link_order=0", check=False)
+        self.assert_exit(d)
+        self.assertIn("chmod of %s failed: %s\n" % (path, os.strerror(errno.EPERM)), self.text(d.stderr_path))
+        self.assertFalse(os.path.lexists(path), "spawnd left the socket on the path")
+
+    @unittest.skipUnless(LINUX, "Daemon.workers() reads /proc")
+    def test_unix_peer_is_no_device(self):
+        """Without "haproxy", the peer of a Unix socket has no address: "::/0" does not match it, and tac_plus-ng rejects
+        it as an unknown host. Before, the zero address matched "::/0"."""
+        # a device that matches each address; with "haproxy auto-detect", before, it made the Unix peer a trusted proxy
+        for option, header in (("", b""), ("haproxy auto-detect = yes", proxy_v2("127.0.0.1", "127.0.0.1"))):
+            with self.subTest(option=option):
+                path, _ = self.path_listener()
+                d, _ = self.spawn("port = 0", extra='\tlisten { path = "%s" }\n' % path,
+                                  policy=POLICY + "\tdevice anyip { address = ::/0 key = tactest %s }\n" % option)
+                self.assertIsNone(d.proc.poll(), self.text(d.stderr_path))
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    s.connect(path)
+                    c = Connection(("127.0.0.1", 0), "tactest", sock=s, timeout=10.0)
+                    c.tls, c.key = False, b"tactest"  # sock= is for TLS sockets; this one is plain
+                    with self.assertRaises((Closed, ConnectionError)):  # a reject can come before the first write
+                        s.sendall(header)
+                        c.pap("alice", "alicepw")
+
+    def test_acl_with_a_path_listener(self):
+        """An ACL cannot match the peer of a Unix socket (no IP address): before, it permitted each such peer."""
+        path, listener = self.path_listener()
+        d, _ = self.spawn("port = 0", extra="\tdeny 0.0.0.0/0\n\tdeny ::/0\n" + listener, check=False)
+        try:
+            code = d.proc.wait(10)
+        except subprocess.TimeoutExpired:
+            self.answers(path)
+            self.fail("spawnd runs, and an ACL that denies each address does not apply to the path listener")
+        # the parse error goes to syslog; test_parse.PathListener.test_acl reads its text
+        self.assertEqual(code, os.EX_CONFIG, self.text(d.stderr_path))
+        self.assertFalse(os.path.lexists(path), "spawnd bound the path listener")
+
+    @unittest.skipUnless(LINUX, "Daemon.workers() reads /proc")
+    def test_path_listener_own_group(self):
+        """"groupid" with the group of spawnd: before, it went to the user id, and chown() failed where uid != gid."""
+        path, listener = self.path_listener("groupid = %d" % os.getegid())
+        d, _ = self.spawn("port = 0", extra=listener)
+        self.assertIsNone(d.proc.poll(), self.text(d.stderr_path))
+        st = os.lstat(path)
+        self.assertEqual((st.st_uid, st.st_gid), (os.geteuid(), os.getegid()))
+
+    @needs_syslog
+    @unittest.skipUnless(LINUX, "Daemon.workers() reads /proc")
+    def test_path_listener_without_reuse_port(self):
+        """"reuse-port" does not apply to a Unix socket: spawnd does not try SO_REUSEPORT on it (Linux 6.7 refuses it)."""
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            try:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+                self.skipTest("this kernel takes SO_REUSEPORT on a Unix socket: no error to look for")
+            except OSError:
+                pass
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        path, listener = self.path_listener()
+        d, _ = self.spawn("port = 0", extra="\treuse-port = yes\n" + listener)
+        self.assertIsNone(d.proc.poll(), self.text(d.stderr_path))
+        self.answers(path)
+        # the line of the bind comes after the setsockopt() call
+        wait_for(self, lambda: any(path.encode() in m for m in log.messages), lambda: "no line for %s in %r" % (path, log.messages))
+        self.assertEqual([m for m in log.messages if b"SO_REUSEPORT" in m], [])
+
+    def long_path_listener(self, options=""):
+        """A path of more than 45 bytes (INET6_ADDRSTRLEN) in a directory that does not exist yet, and its listener."""
+        path, _ = self.path_listener()
+        path = os.path.join(os.path.dirname(path), "d" * 40, "sock")
+        self.assertLess(len(path), 108)  # sun_path
+        return path, '\tlisten { path = "%s" haproxy = yes %s }\n' % (path, options)
+
+    def assert_once(self, log, line, start=0):
+        """line is in one message after message start."""
+        messages = log.messages[start:]
+        self.assertEqual(sum(line.encode() in m for m in messages), 1, "%r in %r" % (line, messages))
+
+    def assert_failed_once(self, log, path, start=0):
+        """One failed bind of path after message start: the line of the error and the line of the path."""
+        self.assert_once(log, "bind (", start)
+        self.assert_once(log, "bind to %s failed" % path, start)
+
+    def wait_syslog(self, log, line, start=0):
+        """Wait for the line after message start; after two more retries (bind retry delay = 1), still one line."""
+        wait_for(self, lambda: any(line.encode() in m for m in log.messages[start:]),
+                 lambda: "%r not in %r" % (line, log.messages[start:]))
+        select.select([], [], [], 2.5)
+        self.assert_once(log, line, start)
+
+    def wait_path_listening(self, d, path):
+        """The line of the bind comes before listen()."""
+        wait_for(self, lambda: path_sockets(d.pid, path), "spawnd does not listen on " + path)
+
+    @needs_syslog
+    @unittest.skipUnless(LINUX, "Daemon.workers() reads /proc")
+    def test_path_listener_logs_its_path(self):
+        """The bind lines of a path longer than INET6_ADDRSTRLEN give the path, not "[(null)]:0"."""
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        path, listener = self.long_path_listener("bind retry delay = 1")
+        d, _ = self.spawn("port = 0", extra=listener)
+        self.wait_syslog(log, "bind to %s failed. Will retry every 1 seconds." % path)
+        os.mkdir(os.path.dirname(path))
+        self.wait_syslog(log, "bind to [%s]:0 succeeded" % path)
+        self.assert_failed_once(log, path)  # the bind line comes after each line of a failed retry
+        self.wait_path_listening(d, path)
+        self.answers(path)
+        self.assertEqual([m for m in log.messages if b"(null)" in m], [])
+
+    @needs_syslog
+    @unittest.skipUnless(LINUX, "tcp_fds() reads /proc")
+    def test_a_bind_failure_after_a_bind_is_logged_again(self):
+        """A bind that fails after the listener was bound gets a line again ("overload = reset" binds it again).
+
+        Before, the "log once" flag of the first failure stayed set after the bind, and spawnd logged no later failure.
+        """
+        if syslog_outside(self):
+            return
+        log = Syslog(self)
+        path, listener = self.long_path_listener("bind retry delay = 1")
+        failed, bound = "bind to %s failed. Will retry every 1 seconds." % path, "bind to [%s]:0 succeeded" % path
+        d, _ = self.spawn("port = 0", extra="\toverload = reset\n\tspawn { users max = 1 }\n" + listener)
+        self.wait_syslog(log, failed)
+        os.mkdir(os.path.dirname(path))
+        self.wait_syslog(log, bound)
+        self.assert_failed_once(log, path)  # the bind line comes after each line of a failed retry
+        start = len(log.messages)
+        with d.connect() as c:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+            wait_for(self, lambda: (d.port, TCP_LISTEN) not in tcp_fds(d.pid), "spawnd did not close its listeners")
+            shutil.rmtree(os.path.dirname(path))
+        self.wait_syslog(log, failed, start)
+        os.mkdir(os.path.dirname(path))
+        self.wait_syslog(log, bound, start)
+        self.assert_failed_once(log, path, start)
+        self.wait_path_listening(d, path)  # no login: it would fill the user limit and close the listeners again
 
 
 SCM_DONE, SCM_KEEPALIVE, SCM_DYING, SCM_MAX = 0, 1, 3, 5  # enum scm_token in mavis/scm.h
@@ -2832,6 +3197,60 @@ pid_t fork(void)
         }
     }
     return pid;
+}
+"""
+
+# LD_PRELOAD: chmod(), or chown() and lchown() (SOCKET_CALL_FAILS = chmod or chown) of a socket fail with EPERM;
+# SOCKET_CALL_LOG gets the name of each such call of a socket
+SOCKET_CALL_FAILS = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static int fails(const char *call, const char *path)
+{
+    const char *which = getenv("SOCKET_CALL_FAILS"), *log = getenv("SOCKET_CALL_LOG");
+    struct stat st;
+    if (lstat(path, &st) || !S_ISSOCK(st.st_mode))
+        return 0;
+    if (log) {
+        FILE *f = fopen(log, "a");
+        if (f) {
+            fprintf(f, "%s\n", call);
+            fclose(f);
+        }
+    }
+    if (which && !strcmp(which, call)) {
+        errno = EPERM;
+        return 1;
+    }
+    return 0;
+}
+
+int chmod(const char *path, mode_t mode)
+{
+    if (fails("chmod", path))
+        return -1;
+    return ((int (*)(const char *, mode_t)) dlsym(RTLD_NEXT, "chmod"))(path, mode);
+}
+
+int lchown(const char *path, uid_t uid, gid_t gid)
+{
+    if (fails("chown", path))
+        return -1;
+    return ((int (*)(const char *, uid_t, gid_t)) dlsym(RTLD_NEXT, "lchown"))(path, uid, gid);
+}
+
+int chown(const char *path, uid_t uid, gid_t gid)
+{
+    if (fails("chown", path))
+        return -1;
+    return ((int (*)(const char *, uid_t, gid_t)) dlsym(RTLD_NEXT, "chown"))(path, uid, gid);
 }
 """
 

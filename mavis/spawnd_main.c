@@ -744,7 +744,7 @@ static void bind_error_to_stderr(struct spawnd_context *ctx, const char *call, i
 // an error on a listener, or an epoll change that failed for it: bind it again, as "overload = reset" does
 static void spawnd_listener_error(struct spawnd_context *ctx, int cur __attribute__((unused)))
 {
-    char buf[INET6_ADDRSTRLEN];
+    char name[256];
     if (!ctx->socktype) {	// the socket from inetd: spawnd cannot bind it again, inetd starts spawnd again
 	logmsg("listener from inetd failed. Exiting.");
 	spawnd_exit(EX_TEMPFAIL);
@@ -755,14 +755,13 @@ static void spawnd_listener_error(struct spawnd_context *ctx, int cur __attribut
     if (io_now.tv_sec - ctx->error_time < 2) {
 	ctx->error_time = io_now.tv_sec;
 	if (ctx->retry_delay) {
-	    logmsg("listener [%s]:%d failed again. Will retry in %d seconds.", su_ntoa(&ctx->sa, buf, (socklen_t) sizeof(buf)),
-		   su_get_port(&ctx->sa), ctx->retry_delay);
+	    logmsg("listener %s failed again. Will retry in %d seconds.", listener_name(ctx, name, sizeof(name)), ctx->retry_delay);
 	    io_sched_add(common_data.io, ctx, (void *) spawnd_bind_listener, (time_t) ctx->retry_delay, (suseconds_t) 0);
 	} else
-	    logmsg("listener [%s]:%d failed again.", su_ntoa(&ctx->sa, buf, (socklen_t) sizeof(buf)), su_get_port(&ctx->sa));
+	    logmsg("listener %s failed again.", listener_name(ctx, name, sizeof(name)));
     } else {
 	ctx->error_time = io_now.tv_sec;
-	logmsg("listener [%s]:%d failed, binding it again", su_ntoa(&ctx->sa, buf, (socklen_t) sizeof(buf)), su_get_port(&ctx->sa));
+	logmsg("listener %s failed, binding it again", listener_name(ctx, name, sizeof(name)));
 	spawnd_bind_listener(ctx, -1);
     }
     spawnd_exit_if_unbound();
@@ -780,13 +779,18 @@ void spawnd_bind_listener(struct spawnd_context *ctx, int cur)
 	    return;
 	}
 
-	cur = su_socket(ctx->sa.sa.sa_family, ctx->socktype, ctx->protocol);
+#ifdef AF_UNIX
+	int protocol = ctx->sa.sa.sa_family == AF_UNIX ? 0 : ctx->protocol;	// a Unix socket takes no IPPROTO_TCP
+#else
+	int protocol = ctx->protocol;
+#endif
+	cur = su_socket(ctx->sa.sa.sa_family, ctx->socktype, protocol);
 	if (ctx->socktype == SOCK_DGRAM)
 	    set_dgram_options(cur, ctx->sa.sa.sa_family);
 	fcntl(cur, F_SETFD, fcntl(cur, F_GETFD, 0) | FD_CLOEXEC);
 
 	if (cur < 0) {
-	    logerr("socket(%d, %d, %d) [%s:%d]", ctx->sa.sa.sa_family, ctx->socktype, ctx->protocol, __FILE__, __LINE__);
+	    logerr("socket(%d, %d, %d) [%s:%d]", ctx->sa.sa.sa_family, ctx->socktype, protocol, __FILE__, __LINE__);
 	    if (ctx->retry_delay)
 		io_sched_add(common_data.io, ctx, (void *) spawnd_bind_listener, (time_t) ctx->retry_delay, (suseconds_t) 0);
 	    DebugOut(DEBUG_NET);
@@ -800,7 +804,7 @@ void spawnd_bind_listener(struct spawnd_context *ctx, int cur)
 	// a listener that is not in its VRF takes the clients of the default VRF: it is not bound at all
 	int vrf_failed = spawnd_set_vrf(ctx, cur, !ctx->logged_retry);
 #ifdef SOCKOPT_REUSEPORT
-	if (spawnd_data.reuse_port && (ctx->protocol == IPPROTO_UDP || ctx->protocol == IPPROTO_TCP)) {
+	if (spawnd_data.reuse_port && (protocol == IPPROTO_UDP || protocol == IPPROTO_TCP)) {
 	    int one = 1;
 	    if (setsockopt(cur, SOL_SOCKET, SOCKOPT_REUSEPORT, &one, sizeof(one)))
 		logerr("setsockopt failed to set SO_REUSEPORT option [%s:%d]", __FILE__, __LINE__);
@@ -849,19 +853,32 @@ void spawnd_bind_listener(struct spawnd_context *ctx, int cur)
 
 #ifdef AF_UNIX
 	if (ctx->sa.sa.sa_family == AF_UNIX) {
-	    if (chown(ctx->sa.sun.sun_path, ctx->uid, ctx->gid))
-		logerr("chown(%s) (%s:%d)", ctx->sa.sun.sun_path, __FILE__, __LINE__);
-
-	    if (ctx->mode)
-		if (chmod(ctx->sa.sun.sun_path, ctx->mode)) {
-		    logerr("chmod(%s) (%s:%d)", ctx->sa.sun.sun_path, __FILE__, __LINE__);
-		}
+	    const char *call = NULL;
+	    // chmod() first: after lchown() to another user, it needs CAP_FOWNER
+	    if (ctx->mode && chmod(ctx->sa.sun.sun_path, ctx->mode))
+		call = "chmod";
+	    else if ((ctx->uid != (uid_t) -1 || ctx->gid != (gid_t) -1) && lchown(ctx->sa.sun.sun_path, ctx->uid, ctx->gid))
+		call = "chown";
+	    if (call) {		// as for a failed bind: a socket with other ids or another mode is not used
+		int e = errno;
+		logerr("%s(%s) (%s:%d)", call, ctx->sa.sun.sun_path, __FILE__, __LINE__);
+		if (bind_errors_to_stderr)
+		    to_stderr("%s of %s failed: %s\n", call, ctx->sa.sun.sun_path, strerror(e));
+		close(cur);
+		ctx->fn = -1;
+		unlink(ctx->sa.sun.sun_path);
+		if (ctx->retry_delay)
+		    io_sched_add(common_data.io, ctx, (void *) spawnd_bind_listener, (time_t) ctx->retry_delay, (suseconds_t) 0);
+		Debug((DEBUG_NET, "- %s (%s error)\n", __func__, call));
+		return;
+	    }
 	}
 #endif				/* AF_UNIX */
     }
 
     int inherited = ctx->inherited;
     ctx->inherited = 0;
+    ctx->logged_retry = 0;	// a later failed bind gets its lines again
 
     // at the limit of users (a retry or a listener error), as spawnd_accepted() does
     if (ctx->socktype != SOCK_DGRAM && listen(ctx->fn, spawnd_data.listeners_inactive ? ctx->overload_backlog : ctx->listen_backlog)) {

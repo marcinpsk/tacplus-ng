@@ -1636,7 +1636,8 @@ static u_int parse_id(struct sym *sym, char *what)
     return parse_uint(sym);
 }
 
-void parse_userid(struct sym *sym, uid_t *uid, gid_t *gid)
+// 1: a user name set the ids (gid too); 0: a number set the user id
+int parse_userid(struct sym *sym, uid_t *uid, gid_t *gid)
 {
     sym_get(sym);
     parse(sym, S_equal);
@@ -1650,7 +1651,9 @@ void parse_userid(struct sym *sym, uid_t *uid, gid_t *gid)
 	if (gid)
 	    *gid = pw->pw_gid;
 	sym_get(sym);
+	return 1;
     }
+    return 0;
 }
 
 void parse_groupid(struct sym *sym, gid_t *gid)
