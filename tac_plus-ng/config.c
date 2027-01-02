@@ -3053,7 +3053,7 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 			       S_anonenable, S_mschap, S_chap, S_endpoint,
 			       S_key, S_motd, S_welcome, S_reject, S_permit, S_bug, S_augmented_enable, S_singleconnection, S_context,
 			       S_script, S_message, S_session, S_maxrounds, S_host, S_device, S_syslog, S_proctitle, S_coredump, S_alias,
-			       S_script_order, S_skip, S_aaa_protocol_allowed, S_dscp, S_aggregate,
+			       S_script_order, S_skip, S_aaa_protocol_allowed, S_dscp, S_aggregate, S_radius_proxy,
 #ifdef WITH_PCRE2
 			       S_rewrite,
 #endif

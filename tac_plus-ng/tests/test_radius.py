@@ -2201,9 +2201,7 @@ class RadiusProxyDevice(DaemonTestCase):
     NAS_IP_ADDRESS = 4
     NAS_IPV6_ADDRESS = 95
     CONFIG = None
-    BODY = """
-	include = "%s"
-	%%s
+    POLICY = """
 	device other {
 		address = 192.0.2.50, 2001:db8::50
 	}
@@ -2221,46 +2219,60 @@ class RadiusProxyDevice(DaemonTestCase):
 	ruleset {
 		rule { script { profile = admin permit } }
 	}
-""" % DICTIONARY
+"""
     SENDER = """device radius-nas {
 		address = %s
 		key = tactest
 		radius.key = %s
 		%%s
 	}""" % (NAS, SECRET)
+    LOG = """
+	log nas {
+		destination = "$tmp/nas.log"
+		radius.access format = "RAD $${device.address}\\n"
+	}
+	radius.access log = nas
+"""
 
-    def devices(self, body, **kw):
+    def devices(self, body, listener=None, **kw):
         """The device for a NAS-IP-Address and for a NAS-IPv6-Address of device "other", sent from device radius-nas."""
-        d = self.start_daemon(self.BODY % body, udp=True, **kw)
+        d = self.start_daemon('\tinclude = "%s"\n\t%s' % (DICTIONARY, body), udp=True, **kw)
         found = []
         for attribute in ((self.NAS_IP_ADDRESS, bytes([192, 0, 2, 50])),
                           (self.NAS_IPV6_ADDRESS, bytes.fromhex("20010db8000000000000000000000050"))):
-            r = self.radius(SECRET, daemon=d, source=NAS).access_request("alice", "alicepw", attributes=[attribute],
-                                                                         message_authenticator=True)
+            c = self.radius(SECRET, daemon=d, listener=listener, source=NAS)
+            r = c.access_request("alice", "alicepw", attributes=[attribute], message_authenticator=True)
             self.assertEqual(r.code_name, "Access-Accept", r)
             found += r.get(radius.REPLY_MESSAGE)
         return d, found
 
     def test_default_keeps_the_sender(self):
-        d, found = self.devices(self.SENDER % "", debug=32)
+        """The attribute still gives ${device.address} in the log, as for an address of no device."""
+        d, found = self.devices(self.SENDER % "" + self.POLICY + self.LOG, debug=32)
         self.assertEqual(found, [b"radius-nas", b"radius-nas"])
         for address in ("192.0.2.50", "2001:db8::50"):
             self.wait_log("stderr", "device 'radius-nas' has no radius.proxy = yes: NAS address %s does not select a device" % address,
                           daemon=d)
+            self.wait_log("nas", "RAD %s\n" % address, daemon=d)
 
     def test_no_keeps_the_sender(self):
-        self.assertEqual(self.devices(self.SENDER % "radius.proxy = no")[1], [b"radius-nas", b"radius-nas"])
+        self.assertEqual(self.devices(self.SENDER % "radius.proxy = no" + self.POLICY)[1], [b"radius-nas", b"radius-nas"])
 
     def test_yes_selects_the_device(self):
-        self.assertEqual(self.devices(self.SENDER % "radius.proxy = yes")[1], [b"other", b"other"])
+        self.assertEqual(self.devices(self.SENDER % "radius.proxy = yes" + self.POLICY)[1], [b"other", b"other"])
 
     def test_child_device_inherits(self):
         parent = "device proxies {\n\t\tradius.proxy = yes\n\t\t%s\n\t}"
-        self.assertEqual(self.devices(parent % (self.SENDER % ""))[1], [b"other", b"other"])
-        self.assertEqual(self.devices(parent % (self.SENDER % "radius.proxy = no"))[1], [b"radius-nas", b"radius-nas"])
+        self.assertEqual(self.devices(parent % (self.SENDER % "") + self.POLICY)[1], [b"other", b"other"])
+        self.assertEqual(self.devices(parent % (self.SENDER % "radius.proxy = no") + self.POLICY)[1], [b"radius-nas", b"radius-nas"])
 
     def test_realm_default(self):
-        self.assertEqual(self.devices("radius.proxy = yes\n\t" + self.SENDER % "")[1], [b"other", b"other"])
+        self.assertEqual(self.devices("radius.proxy = yes\n\t" + self.SENDER % "" + self.POLICY)[1], [b"other", b"other"])
+
+    def test_child_realm_inherits(self):
+        body = "radius.proxy = yes\n\trealm radius {\n\t%s\n%s\t}\n" % (self.SENDER % "", self.POLICY)
+        found = self.devices(body, listener="udp", listen={"udp": "protocol = UDP realm = radius"})[1]
+        self.assertEqual(found, [b"other", b"other"])
 
 
 @needs_loopback_net
