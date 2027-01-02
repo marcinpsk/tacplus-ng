@@ -17,10 +17,11 @@ import sys
 import time
 import unittest
 
-from tactest import LINUX, DaemonTestCase, Stub, features, needs_loopback_net, radius, tacacs, tls
-from tactest.daemon import sigstop
+from tactest import LINUX, DaemonTestCase, Stub, features, needs_loopback_net, needs_udp_diag, radius, tacacs, tls
+from tactest.daemon import free_udp_port, prefix, sanitizer_env, sigstop, udp_sockets
 from tactest.failing_alloc import FailingAlloc
 from test_mavis import TEE_IDS
+from test_mavis_dtls import PSK, require_dtls
 from test_mavis_refused_answer import BACKEND, Peer, built
 from test_radius import DICTIONARY, SECRET
 from test_shadowmavis import sha512
@@ -523,6 +524,85 @@ class EchoBackend(PasswordCopiesCase):
     def test_tee_write_error(self):
         """The tee module erases the text also after a failed write (/dev/full)."""
         self.assert_login(f'\tmavis module = tee {{ path in = "/dev/full" {TEE_IDS} }}\n' + self.external("external"))
+
+
+MAVISD = os.path.join(prefix(), "sbin", "mavisd")
+
+
+@unittest.skipUnless(os.path.exists(MAVISD), "no installed mavisd")
+@needs_udp_diag
+class Mavisd(PasswordCopiesCase):
+    """mavisd with the echo back-end of EchoBackend; tac_plus-ng logs in through the remote module. The test scans mavisd."""
+
+    CONFIG = None
+
+    def mavisd(self, acl="", tls=""):
+        """Start mavisd on 127.0.0.1; give its process and its port."""
+        port = free_udp_port("127.0.0.1")
+        backend = self.scratch_file("backend.py", BACKEND)
+        answers = self.scratch_file("answers", "")
+        tmp = os.path.dirname(backend)
+        # the coredump directory keeps mavisd dumpable, so the test can read its memory
+        cfg = self.scratch_file("mavisd.cfg", f"""coredump directory = "{tmp}"
+id = mavisd {{
+{acl}	listen = {{ address = 127.0.0.1 port = {port} {tls} }}
+	mavis module = external {{
+		exec = "{sys.executable}" "{sys.executable}" "-u" "{backend}" "plain" "" "{answers}"
+	}}
+}}
+""")
+        with open(os.path.join(tmp, "mavisd.out"), "wb") as out:
+            p = subprocess.Popen([MAVISD, cfg], stdin=subprocess.DEVNULL, stdout=out, stderr=out, env=sanitizer_env(tmp))
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        self.assertTrue(wait_for(lambda: udp_sockets("127.0.0.1", port) or p.poll() is not None, 10), "mavisd did not bind")
+        self.assertIsNone(p.poll(), "mavisd exited")
+        return p, port
+
+    def login(self, port, password, tls=""):
+        d = self.start_daemon(f"""
+	mavis module = remote {{
+		timeout = 5
+		server {{ address = 127.0.0.1 port = {port} {tls} }}
+	}}
+""" + EchoBackend.POLICY)
+        with d.connect() as c:
+            self.assertEqual(c.pap("bob", password).status_name, "PASS")
+
+    def send_plain(self, source, port):
+        """A plain request with WRONG_PASSWORD after an attribute longer than the requests of a login, which so do not
+        overwrite it."""
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.bind((source, 0))
+            s.sendto(b"0 TACPLUS\n21 1\n4 carol\n17 %s\n8 %s\n" % (b"x" * 8000, WRONG_PASSWORD.encode()), ("127.0.0.1", port))
+
+    def assert_no_copies_in(self, pid, password):
+        deadline = time.monotonic() + SCAN_TIMEOUT
+        while (found := copies(pid, password)) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertEqual(found, [])
+
+    def test_request(self):
+        """The request datagram with the password stays in the receive buffer of client_io()."""
+        p, port = self.mavisd()
+        self.login(port, PASSWORD)
+        self.assert_no_copies_in(p.pid, PASSWORD)
+
+    @needs_loopback_net
+    def test_request_of_a_denied_client(self):
+        """mavisd ignores a request from 127.0.0.2; the login from 127.0.0.1 after it shows that mavisd read it."""
+        p, port = self.mavisd("\tdeny 127.0.0.2/32\n\tpermit 0.0.0.0/0\n")
+        self.send_plain("127.0.0.2", port)
+        self.login(port, PASSWORD)
+        self.assert_no_copies_in(p.pid, WRONG_PASSWORD)
+
+    def test_plain_request_to_a_dtls_listener(self):
+        """The DTLS listener drops a plain request; the DTLS login after it shows that mavisd read it."""
+        require_dtls(self)
+        p, port = self.mavisd(tls=PSK)
+        self.send_plain("127.0.0.1", port)
+        self.login(port, PASSWORD, PSK)
+        self.assert_no_copies_in(p.pid, WRONG_PASSWORD)
 
 
 class TlsRecordsCase(TlsTestCase, PasswordCopiesCase):

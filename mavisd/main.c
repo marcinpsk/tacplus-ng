@@ -292,6 +292,7 @@ void client_io(struct context *ctx, int cur)
 #ifdef AV_DTLS
     if (ctx->dtls) {
 	dtls_input(ctx, sa, (u_char *) buf, (size_t) buflen);
+	memwipe(buf, (size_t) buflen);
 	return;
     }
 #endif
@@ -307,10 +308,12 @@ void client_io(struct context *ctx, int cur)
     if (!res) {
 	char ibuf[INET6_ADDRSTRLEN];
 	logmsg("Ignoring query from %s", su_ntoa(&sa, ibuf, (socklen_t) sizeof(ibuf)));
+	memwipe(buf, (size_t) buflen);
 	return;
     }
 
     client_request(ctx, cur, sa, 0, buf);
+    memwipe(buf, (size_t) buflen);
 }
 
 void udp_error(struct context *ctx __attribute__((unused)), int cur)
