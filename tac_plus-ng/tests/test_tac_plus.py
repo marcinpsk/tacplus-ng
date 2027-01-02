@@ -25,6 +25,7 @@ from tactest.failing_alloc import FailingAlloc
 from tactest.tacacs import (ACCT_FLAG_STOP, AUTHEN_SVC_ENABLE, AUTHEN_SVC_PPP, AUTHEN_TYPE_ASCII, AUTHEN_TYPE_MSCHAP, AUTHEN_TYPE_MSCHAPV2,
                             VERSION_ONE, AuthenReply, Closed, Packet)
 from test_author import ReplyArgumentLimitTests, long_arg, many_sets
+from test_logging import LogFileModeTests
 import test_mavis
 from test_mavis import (COND_DEPTH_MAX, DEEP_CONDITIONS, NEST_DEPTH_MAX, REGEXES_AT_THE_LIMITS, REGEXES_OVER_THE_BUDGET,
                          worker_leaks)
@@ -103,6 +104,15 @@ class Smoke(TacPlusTestCase):
     def test_acct(self):
         self.assertTrue(self.connect().acct("alice", ["task_id=1", "service=shell"]).ok)
 
+
+class LogFileMode(LogFileModeTests, TacPlusTestCase):
+    BODY = """
+	user = alice {
+		pap = clear alicepw
+		service = shell { default command = permit }
+	}
+"""
+    UMASK = "\tumask = 0644\n"
 
 class ServiceCmd(TacPlusTestCase):
     """service=cmd is no command authorization: it fails as a request without a known service."""

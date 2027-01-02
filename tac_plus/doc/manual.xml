@@ -808,8 +808,9 @@ host = router.example.com {
               <literal>umask = </literal>
               <emphasis>mode</emphasis>
             </para>
-            <para>This sets the file creation mode mask. Example:</para>
-            <screen xml:space="preserve">umask = 0640</screen>
+            <para>This sets the file mode of new log files. It is a mode, not a mask: <literal>umask = 0644</literal> gives files with mode 0644. The process umask also applies. A directory that the daemon makes for a log file gets the same mode, plus search access where the mode gives read access. The mode applies only to new files: log files that exist keep their mode.</para>
+            <para>Default: <literal>0640</literal>. The owner can read and write the logs, the group can read them, and other local users cannot read them. A log reader that runs as a different user and is not in the group of the workers cannot read new log files. Add that user to the group of the workers, or set the old default mode:</para>
+            <screen xml:space="preserve">umask = 0644</screen>
           </listitem>
           <listitem>
             <para><literal>authorization log group =</literal> (

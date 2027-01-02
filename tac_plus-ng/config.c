@@ -6381,7 +6381,7 @@ void attr_add(tac_session *session, char ***v, int *i, char *attr, size_t attr_l
 
 void cfg_init(void)
 {
-    config.mask = 0644;
+    config.mask = 0640;
 
     struct utsname utsname = { 0 };
     if (uname(&utsname) || !*(utsname.nodename))

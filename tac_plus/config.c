@@ -4130,7 +4130,7 @@ void cfg_init(void)
     acltable = RB_tree_new(compare_acl, NULL);
     timespectable = init_timespec();
     config.realms = RB_tree_new(compare_realm, NULL);
-    config.mask = 0644;
+    config.mask = 0640;
     config.dns_caching_period = 8 * 3600 / 2;
     config.top_realm = get_realm(NULL);
     config.default_realm = config.top_realm;

@@ -314,5 +314,48 @@ class PipeReaderGoneAtOnce(DaemonTestCase):
         self.assertIn("respawning too fast", text)
 
 
+class LogFileModeTests:
+    """New log files get mode 0640 by default; the "umask" directive (a mode, not a mask) sets another mode."""
+
+    CONFIG = None
+    BODY = ""           # the user alice with PAP password alicepw
+    UMASK = ""          # the "umask = 0644" line in the syntax of the daemon
+    FILES = ("authentication.log", "accounting.log")
+    DIRS = ()           # directories that the daemon makes for a log file
+
+    def modes(self, body):
+        d = self.start_daemon(body, preexec_fn=lambda: os.umask(0o022))     # the result does not depend on the umask of the runner
+        c = self.connect(daemon=d)
+        self.assertTrue(c.pap("alice", "alicepw").ok)
+        self.assertTrue(c.acct("alice", ["task_id=1", "service=shell"]).ok)
+        for name in self.FILES:
+            d.wait_log(name[:-len(".log")], "alice")
+        return {name: oct(os.stat(os.path.join(d.tmp, name)).st_mode & 0o7777) for name in self.FILES + self.DIRS}
+
+    def test_new_log_files_get_mode_0640(self):
+        expected = {name: oct(0o640) for name in self.FILES}
+        expected.update((name, oct(0o750)) for name in self.DIRS)
+        self.assertEqual(self.modes(self.BODY), expected)
+
+    def test_umask_0644_gives_the_old_mode(self):
+        expected = {name: oct(0o644) for name in self.FILES}
+        expected.update((name, oct(0o755)) for name in self.DIRS)
+        self.assertEqual(self.modes(self.UMASK + self.BODY), expected)
+
+
+class LogFileMode(LogFileModeTests, DaemonTestCase):
+    BODY = """
+	log nested { destination = "$tmp/nested/dir/accounting.log" }
+	accounting log = nested
+	user alice { password pap = clear alicepw }
+	ruleset {
+		rule { script { permit } }
+	}
+"""
+    UMASK = "\tumask = 0644\n"
+    FILES = LogFileModeTests.FILES + ("nested/dir/accounting.log",)
+    DIRS = ("nested", "nested/dir")
+
+
 if __name__ == "__main__":
     unittest.main()
