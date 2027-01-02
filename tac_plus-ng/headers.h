@@ -1034,6 +1034,7 @@ int tac_exit(int) __attribute__((noreturn));
 void log_exec(tac_session *, struct context *, enum token, time_t);
 void log_add(struct sym *, rb_tree_t **, char *, tac_realm *);
 void logs_drain(void);
+void logs_probe_pipes(void);
 
 /* dump.c */
 char *summarise_outgoing_packet_type(tac_pak_hdr *);

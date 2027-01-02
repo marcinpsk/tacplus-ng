@@ -588,6 +588,16 @@ static int drain_wants(struct context_logfile *ctx)
     return !ctx->lf->flag_sync && ctx->fd > -1 && ctx->buf && !ctx->drain_errno;
 }
 
+// Try one write to each pipe with queued records: some kernels (OpenBSD) report no write event when the reader of a full pipe is gone.
+void logs_probe_pipes(void)
+{
+    for (struct context_logfile * ctx = live_first, *next; ctx; ctx = next) {
+	next = ctx->live_next;	// logwrite() can free ctx; a respawn keeps ctx in its place
+	if (ctx->lf->flag_pipe && drain_wants(ctx) && !ctx->logwrite_retry_scheduled)
+	    logwrite(ctx, ctx->fd);
+    }
+}
+
 // An earlier context of the same file still has bytes (also after its write error): the file lock of the process does not separate them.
 static struct context_logfile *drain_file_busy(struct context_logfile *ctx)
 {
