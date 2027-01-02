@@ -130,7 +130,7 @@ ifeq ($(WITH_DNS), 1)
 	LIBMAVISOBJS += io_dns_revmap.o
 endif
 
-$(LIBMAVISOBJS): mavis.h
+$(LIBMAVISOBJS) $(MAVIS_LIBS:.so=.o) mavistest.o pammavis.o pammavis-mt.o radmavis.o radmavis-mt.o ldapmavis-mt.o: mavis.h scm.h $(BASE)/misc/net.h
 ids.o libmavis_asciiftp.o libmavis_pam.o libmavis_system.o libmavis_tacauth_limit.o libmavis_tacinfo_cache.o libmavis_tee.o: ids.h
 syscred.o pammavis.o pammavis-mt.o libmavis_pam.o: syscred.h
 dtls.o: dtls.h

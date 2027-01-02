@@ -63,8 +63,8 @@
  *   slow-write-log: while it exists, each write() of more than 10 bytes to a regular file named connection.log or
  *       connection2.log writes 10 bytes and then waits 300 ms
  *   pause-report: the next text with "not written at exit" on stderr creates "report-paused" and waits up to 60 s
- *       for "report-go" (stdio does not call write() through the PLT: the hook takes the fprintf() family; it reads
- *       the text only while "drain-poll" exists)
+ *       for "report-go" (stdio does not call write() through the PLT: the hook takes the fprintf() family and
+ *       fputs(); it reads the text only while "drain-poll" exists)
  *   fail-read-count: while it exists, read() of a cache file "xx/<32 hex digits>" fails with EIO
  *   fail-read-count-once: the next read() of such a file fails with EIO
  *   go-on-lock-busy: the next lock request that fails because another process holds the lock creates "go"
@@ -743,20 +743,10 @@ static void stamp(const char *name, int keep)
 }
 
 // A stderr text of the tac_plus-ng report() path: time the first and the last loss report, hold one if the test asks.
-// Keeps errno for "%m".
-static void check_stderr(FILE *f, const char *fmt, va_list ap)
+static void check_stderr_text(const char *text)
 {
     static int reported;
-    char text[4096], path[4096];
-    va_list copy;
-    int e = errno;
-    if (f != stderr || !drain_armed()) {
-	errno = e;
-	return;
-    }
-    va_copy(copy, ap);
-    vsnprintf(text, sizeof(text), fmt, copy);
-    va_end(copy);
+    char path[4096];
     if (strstr(text, "not written at exit")) {
 	if (!reported) {
 	    reported = 1;
@@ -768,7 +758,34 @@ static void check_stderr(FILE *f, const char *fmt, va_list ap)
 	if (!unlink(path))
 	    wait_for_go(write_dir, "report-paused", "report-go");
     }
+}
+
+// Keeps errno for "%m".
+static void check_stderr(FILE *f, const char *fmt, va_list ap)
+{
+    char text[4096];
+    va_list copy;
+    int e = errno;
+    if (f == stderr && drain_armed()) {
+	va_copy(copy, ap);
+	vsnprintf(text, sizeof(text), fmt, copy);
+	va_end(copy);
+	check_stderr_text(text);
+    }
     errno = e;
+}
+
+// stderr_printf() of misc/memops.c writes the formatted text with fputs()
+int fputs(const char *text, FILE *f)
+{
+    static int (*real)(const char *, FILE *);
+    int e = errno;
+    if (!real)
+	real = (int (*)(const char *, FILE *)) dlsym(RTLD_NEXT, "fputs");
+    if (f == stderr && drain_armed())
+	check_stderr_text(text);
+    errno = e;
+    return real(text, f);
 }
 
 // Each entry forwards to its own libc function; the sanitizer runtimes call vfprintf() for the others

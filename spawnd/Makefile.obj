@@ -12,7 +12,7 @@ VPATH	= $(BASE)/$(PROG)
 
 all: $(PROG)$(EXEC_EXT) install_stage
 
-main.o: main.c $(BASE)/mavis/spawnd_headers.h
+main.o: main.c $(BASE)/mavis/spawnd_headers.h $(BASE)/mavis/mavis.h $(BASE)/mavis/scm.h $(BASE)/misc/net.h
 	$(CC) -c $(CPPFLAGS) $(BUILD_CPPFLAGS) $(CFLAGS_PIE) $(CFLAGS) $< -o $@
 
 OBJ +=	main.o

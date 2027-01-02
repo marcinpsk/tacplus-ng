@@ -30,6 +30,9 @@ void *XXrealloc(void *, size_t, char *, int);
  */
 int vsnprintf_buf(char **out, char *buf, size_t buf_len, const char *fmt, va_list ap);
 
+// fprintf() of a line (fmt ends with "\n") to stderr with one write(): glibc writes an unbuffered stream in pieces of 128 bytes
+void stderr_printf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
 // zero len bytes at p; volatile, so the compiler does not drop the stores before a free()
 static __inline__ void memwipe(void *p, size_t len)
 {

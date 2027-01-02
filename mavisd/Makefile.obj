@@ -18,6 +18,7 @@ main.o: main.c headers.h $(BASE)/misc/version.h
 	$(CC) -c $(CPPFLAGS) $(BUILD_CPPFLAGS) $(CFLAGS_PIE) $(CFLAGS) $< -o $@
 
 OBJS+=main.o conf.o signals.o
+$(OBJS): ../mavis/scm.h ../misc/net.h
 
 $(OBJS): ../mavis/mavis.h headers.h
 

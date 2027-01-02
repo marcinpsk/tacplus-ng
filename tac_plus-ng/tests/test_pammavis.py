@@ -232,12 +232,22 @@ def compile_library(test, tmp, name, source, *libs):
     return lib
 
 
-def preload_env(lib, **values):
-    """sanitizer_env() with lib in LD_PRELOAD and the values."""
-    env = sanitizer_env()
+def preload_env(lib, tmp=None, **values):
+    """sanitizer_env(tmp) with lib in LD_PRELOAD and the values."""
+    env = sanitizer_env(tmp)
     env.update(LD_PRELOAD=lib, **values,      # a gcc build: the wrapper comes before libasan
                ASAN_OPTIONS=":".join(filter(None, (env.get("ASAN_OPTIONS"), "verify_asan_link_order=0"))))
     return env
+
+
+def preload_setenv(lib):
+    """The setenv lines of a back-end with lib in LD_PRELOAD, with the sanitizer options of preload_env(), as setenv
+    lines replace its environment. The reports go to $tmp, where the crash detectors read them."""
+    mark = "\0tmp\0"
+    env = preload_env(lib, mark)
+    lines = "".join('\t\tsetenv %s = "%s"\n' % (name, env[name].replace("\\", "\\\\").replace('"', '\\"'))
+                    for name in ("LD_PRELOAD", "ASAN_OPTIONS", "UBSAN_OPTIONS"))
+    return lines.replace("$", "$$").replace(mark, "$tmp")     # an inherited option can have a "$"
 
 
 # three users with their own uid, gid, home, shell and one more group each; 4299 is no user
@@ -1585,9 +1595,7 @@ class PasswdLookupError(DaemonTestCase):
     CONFIG = f"""
 	mavis module = external-mt {{
 		exec = "{PAMMAVIS}" "pammavis-mt" "-s" "{SERVICE_OK}"
-		setenv LD_PRELOAD = "{SHIM}"
-		setenv ASAN_OPTIONS = "verify_asan_link_order=0"
-		setenv TACTEST_PW_USER = root
+{preload_setenv(SHIM)}		setenv TACTEST_PW_USER = root
 		setenv TACTEST_PW_MODE = eio
 	}}
 	user backend = mavis
@@ -1614,6 +1622,26 @@ class PasswdLookupError(DaemonTestCase):
             self.assertEqual(c.pap("root", "pw").status_name, "FAIL")
         with self.daemon.connect() as c:
             self.assertEqual(c.pap("rescue", "rescuepw").status_name, "PASS")
+
+    def test_backend_of_a_pap_login_gets_the_sanitizer_options(self):
+        """The setenv lines replace the environment of pammavis-mt: it still gets the sanitizer options, and writes its
+        reports into the scratch directory of the daemon, where the crash detectors read them."""
+        with self.daemon.connect() as c:
+            self.assertEqual(c.pap("root", "pw").status_name, "FAIL")
+        envs = []
+        for pid in self.daemon.descendants():
+            try:
+                with open(f"/proc/{pid}/cmdline", "rb") as f:
+                    if b"pammavis-mt" not in f.read().split(b"\0"):
+                        continue
+                with open(f"/proc/{pid}/environ", "rb") as f:
+                    envs.append(dict(v.decode().split("=", 1) for v in f.read().split(b"\0") if v))
+            except FileNotFoundError:
+                continue
+        self.assertTrue(envs, "no process of pammavis-mt")
+        expected = preload_env(self.SHIM, self.daemon.tmp)
+        for name in ("ASAN_OPTIONS", "UBSAN_OPTIONS"):
+            self.assertEqual(envs[0].get(name), expected[name])
 
 
 def load_tests(loader, tests, pattern):

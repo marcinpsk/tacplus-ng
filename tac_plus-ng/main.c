@@ -1280,7 +1280,11 @@ void fill_tls_data(mem_t *mem, struct tls_data *tls_data, X509 *cert, int san_to
 	str_set(&tls_data->tls_peer_serial, mem_strdup(mem, buf), 0);
     }
 
+#if OPENSSL_VERSION_NUMBER < 0x30000000L
+    X509_NAME *x;		// OpenSSL 1.1 X509_NAME_get_index_by_NID() takes a non-const name
+#else
     const X509_NAME *x;
+#endif
 
     if ((x = X509_get_subject_name(cert))) {
 	char *t = x509_name_oneline(mem, x);

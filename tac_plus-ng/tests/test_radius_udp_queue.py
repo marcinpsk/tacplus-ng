@@ -370,8 +370,10 @@ class SpawndHook:
                        stdin=subprocess.DEVNULL, capture_output=True)
 
     def start_daemon(self, *args, **kw):
-        env = {"LD_PRELOAD": self.lib, "TACTEST_SPAWND_HOOK": self.dir,      # a gcc build: the hook comes before libasan
-               "ASAN_OPTIONS": ":".join(filter(None, (os.environ.get("ASAN_OPTIONS"), "verify_asan_link_order=0")))}
+        # only spawnd gets the hook, not a helper process that the harness starts meanwhile (event_loop_waits())
+        kw["env"] = dict(kw.get("env") or {}, LD_PRELOAD=self.lib, TACTEST_SPAWND_HOOK=self.dir)
+        # sanitizer_env() of the daemon reads it; a gcc build: the hook comes before libasan
+        env = {"ASAN_OPTIONS": ":".join(filter(None, (os.environ.get("ASAN_OPTIONS"), "verify_asan_link_order=0")))}
         saved = {k: os.environ.get(k) for k in env}
         os.environ.update(env)
         try:

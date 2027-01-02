@@ -20,6 +20,8 @@ main.o: main.c $(BASE)/misc/version.h
 OBJ += acct.o authen.o author.o buffer.o config.o dump.o main.o mavis.o
 OBJ += packet.o report.o utils.o context.o
 
+$(OBJ): $(BASE)/mavis/mavis.h $(BASE)/mavis/scm.h $(BASE)/misc/net.h
+
 $(PROG)$(EXEC_EXT): $(OBJ)
 	$(CC) $(LDFLAGS) -o $@ $^ $(LIB)
 
