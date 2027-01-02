@@ -570,11 +570,13 @@ class RadiusTests(FailedLogin, NoCoreFiles):
         with a.connect() as c:
             self.assertEqual(c.pap("carol", "carolpw").status_name, "PASS")
 
-    def test_dictionary_without_the_password_attribute(self):
-        """radcli refuses the password when its dictionary has no attribute 2: a backend error, not a failed login,
-        so the fallback opens."""
+    def test_dictionary_with_another_type_for_the_password_attribute(self):
+        """radcli refuses the password when its dictionary gives attribute 2 the type ipv6addr (16 bytes only): a
+        backend error, not a failed login, so the fallback opens."""
+        # radcli 1.5 loads its built-in dictionary first: a file cannot remove attribute 2, but its definition wins
         with open(RADCLI_DICTIONARY) as f:
             lines = [line for line in f if not re.match(r"ATTRIBUTE\s+\S+\s+2\s", line)]
+        lines.append("ATTRIBUTE\tPassword\t\t2\tipv6addr\n")
         _, a = self.start_pair(dictionary=self.scratch_file("dictionary", "".join(lines)))
         with a.connect() as c:
             self.assertEqual(c.pap("alice", "alicepw").status_name, "FAIL")
