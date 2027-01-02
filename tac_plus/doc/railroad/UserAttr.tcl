@@ -22,12 +22,24 @@ set all_graphs {
       }
     }
     {line
-      'password '= PasswdExpr
+      'password
+      {optx
+        'acl
+        {optx
+          'not
+        }
+        aclName
+      }
+      '= PasswdExpr
     }
     {line
       'password
       {optx
-        Acl
+        'acl
+        {optx
+          'not
+        }
+        aclName
       }
       '{
       {or

@@ -2362,13 +2362,19 @@ login = clear Ci5c0</screen>
               required.</para>
             </listitem>
             <listitem>
-              <para><literal>password =</literal> (
+              <para><literal>password</literal> [ <literal>acl</literal> [
+              <literal>not</literal> ] <emphasis>acl</emphasis> ]
+              <literal>=</literal> (
               <literal>clear</literal><emphasis>password</emphasis> |
               <literal>permit</literal> | <literal>deny</literal> )</para>
               <para>This directive sets all <emphasis>previously
               undefined</emphasis> passwords to
               the given cleartext password. This directive is retained for
-              backwards compatibility only, and usage is deprecated.</para>
+              backwards compatibility only, and usage is deprecated.
+              With <literal>acl</literal>, the passwords apply only to
+              requests that match the ACL, as with
+              <literal>password acl</literal> <emphasis>acl</emphasis>
+              <literal>{</literal> ... <literal>}</literal>.</para>
             </listitem>
             <listitem>
               <para><literal>password</literal> [ <literal>acl</literal> [
