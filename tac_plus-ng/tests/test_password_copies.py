@@ -165,7 +165,10 @@ class LocalUser(PasswordCopiesCase):
                 self.assertEqual(c.sock.recv(1), b"")
             except ConnectionResetError:
                 pass
-        self.assert_no_copies()
+        # free_ended() erases the packet before the next poll of io_main(): a reply on a new connection comes after the erase
+        with self.connect() as c:
+            self.assertEqual(c.pap("", "x").status_name, "ERROR")
+        self.assert_no_copies(timeout=0)
 
     def test_ascii_login(self):
         """The password is in a CONTINUE packet; the first password is wrong."""
