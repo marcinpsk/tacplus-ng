@@ -47,6 +47,12 @@ while ($in = <>) {
 	}
 	my $max = 10;
 
+	# a "/" or NUL in the user name names a file in another directory
+	if ($V[AV_A_USER] =~ /[\/\0]/) {
+		$V[AV_A_USER_RESPONSE] = "MFA failed";
+		goto fail;
+	}
+
 	my $mfafile = "/tmp/mfa-$V[AV_A_USER]-succeeded";
 	for (my $i = 0; $i < $max; $i++) {
 		if (-f $mfafile) {

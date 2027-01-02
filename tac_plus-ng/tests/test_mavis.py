@@ -11039,6 +11039,54 @@ class ChapBackend(DaemonTestCase):
         self.assertNotIn("Challenge/Response not set.", self.daemon.read_log("authentication"))
 
 
+@unittest.skipUnless(shutil.which("perl"), "the backend is a Perl script")
+class MfaDemoBackend(DaemonTestCase):
+    """mavis_tacplus-ng-demo-mfa.pl accepts MFA when /tmp/mfa-<user>-succeeded exists, and removes that file."""
+
+    CONFIG = None
+
+    def login(self, user):
+        d = self.start_daemon("""
+	mavis module = external {
+		exec = "%s" "perl" "-I%s" "%s"
+	}
+	mavis mfa = yes
+	acl anyuser { permit }
+	mavis user filter = anyuser
+	user "%s" { password pap = clear pw }
+""" % (shutil.which("perl"), os.path.join(SOURCE, "mavis", "perl"),
+            os.path.join(SOURCE, "mavis", "perl", "mavis_tacplus-ng-demo-mfa.pl"), user) + PERMIT)
+        with d.connect() as c:
+            return c.pap(user, "pw").status_name
+
+    def marker_dir(self):
+        top = tempfile.mkdtemp(prefix="mfa-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, top)
+        return top
+
+    def test_marker_file_passes(self):
+        top = self.marker_dir()
+        marker = top + "-succeeded"
+        open(marker, "w").close()
+        self.addCleanup(lambda: os.path.exists(marker) and os.unlink(marker))
+        self.assertEqual(self.login(os.path.basename(top)[len("mfa-"):]), "PASS")
+        self.assertFalse(os.path.exists(marker))
+
+    def test_user_name_with_a_slash_stays_in_tmp(self):
+        """A "/" in the user name named a file in a directory other than /tmp, which the backend accepted and removed.
+
+        The default "mavis user filter" refuses a "/": the test sets a filter that permits all names.
+        """
+        top = self.marker_dir()
+        os.mkdir(os.path.join(top, "sub"))
+        name = os.path.basename(top)[len("mfa-"):]
+        for user in (name + "/b", name + "/sub/../b"):
+            with self.subTest(user=user):
+                marker = os.path.join(top, "b-succeeded")
+                open(marker, "w").close()
+                self.assertEqual(self.login(user), "FAIL")
+                self.assertTrue(os.path.exists(marker))
+
 
 class UncachedReplyProfile(DaemonTestCase):
     """Without a cache period, the account dates of the final CHAP or MS-CHAP reply apply to the INFO user of the session."""
