@@ -2082,6 +2082,28 @@ class LdapTests(LdapHarness):
         self.assertEqual([(e["in_result"], e["in_user_response"]) for e in stub.requests() if e["type"] == "AUTH"],
                          [("NFD", None)])
 
+    def test_password_change_of_a_user_of_the_next_module(self):
+        """A password change of a user that only the next module knows: the next module gets CHPW with NFD and no
+        message of this back-end, and its change passes; with "prefetch" the INFO request comes first."""
+        for prefetch in (False, True):
+            with self.subTest(prefetch=prefetch):
+                slapd = self.slapd()
+                env = {"LDAP_USER": READER, "LDAP_PASSWD": "readerpw", "LDAP_SKIP_STARTTLS": "1"}
+                module = self.module(slapd.url, setenv(env)) + Stub.module(childs=(1, 1))
+                body = POLICY.substitute(module=module, staff=STAFF, base=BASE, last=WIDE - 1)
+                if prefetch:
+                    body = body.replace("login backend = mavis chpass", "login backend = mavis prefetch chpass")
+                d = self.start_daemon(body)
+                stub = Stub(d)
+                stub.set(users={"zed": {"password": "zedpw", "new_password": "newpw"}})
+                with d.connect() as c:
+                    r = c.ascii_login("zed", "", data=["zedpw", "newpw", "newpw"])
+                self.assertEqual(r.statuses[-1], "PASS", r)
+                self.assertEqual([(e["in_result"], e["in_user_response"]) for e in stub.requests("CHPW")],
+                                 [("NFD", None)])
+                if prefetch:
+                    self.assertEqual((stub.requests()[0]["type"], stub.requests()[0]["in_result"]), ("INFO", "NFD"))
+
     def test_unknown_user_with_action_not_found_reject(self):
         """"action not-found = reject": the login of an unknown user fails with the message of a wrong password, and
         the next module does not get the request."""
@@ -2115,6 +2137,15 @@ class LdapTests(LdapHarness):
                 self.assertIn("banned", bans[0])
                 self.assertEqual(bans[1], bans[0])
 
+    def test_user_search_error(self):
+        """The user search fails (the server is busy): a backend error (ERR), not an unknown user (NFD)."""
+        peer = AdPeer()
+        self.addCleanup(peer.stop)
+        peer.down = False
+        peer.answers = {b"zed": ((), b"\x33")}
+        (answer,) = self.ask(types.SimpleNamespace(url=peer.url), ({"4": "zed", "8": "x", "49": "AUTH"},))
+        self.assertEqual(answer.get("6"), "ERR", answer)
+
     def test_limit_counts_an_unknown_user(self):
         """The limit module before the back-end: a failed login of an unknown user blacklists the client address, as
         a wrong password does."""
@@ -2123,6 +2154,18 @@ class LdapTests(LdapHarness):
                 _, d = self.start_chain(before="\tmavis module = limit {\n\t\tblacklist count = 1\n\t}\n")
                 with d.connect() as c:
                     self.assertEqual(c.pap(user, "wrong").status_name, "FAIL")
+                with d.connect() as c:
+                    self.assertEqual(c.pap("carol", "carolpw").status_name, "FAIL", "the address is not blacklisted")
+
+    def test_limit_counts_a_password_change_of_an_unknown_user(self):
+        """The limit module before the back-end: a password change of an unknown user blacklists the client address,
+        as a password change with a wrong old password does."""
+        for user in ("carol", "mallory"):
+            with self.subTest(user=user):
+                _, d = self.start_chain(before="\tmavis module = limit {\n\t\tblacklist count = 1\n\t}\n")
+                with d.connect() as c:
+                    r = c.ascii_login(user, "", data=["wrong", "newpw", "newpw"])
+                self.assertEqual(r.statuses[-1], "FAIL", r)
                 with d.connect() as c:
                     self.assertEqual(c.pap("carol", "carolpw").status_name, "FAIL", "the address is not blacklisted")
 
@@ -2160,6 +2203,7 @@ class LdapTests(LdapHarness):
     def test_ad_unknown_user_gets_the_answer_of_a_wrong_password(self):
         """AD: an unknown user gets the status and message of a wrong password (data 52e): TACACS+ PAP, a password
         change with a wrong old password, and RADIUS PAP. The client does not get the text of the server."""
+        log = self.capture_stderr("ad-chpw")
         peer = AdPeer()
         self.addCleanup(peer.stop)
         peer.down = False
@@ -2172,8 +2216,12 @@ class LdapTests(LdapHarness):
         known = self.wrong_password_answers(d, "alice")
         self.assertEqual(known[0][0], "FAIL", known)
         self.assertIn("Invalid credentials.", known[0][1])
+        self.assertIn("Invalid credentials.", known[1][1])
         self.assertNotIn("DSID", known[1][1])
         self.assertEqual(self.wrong_password_answers(d, "mallory"), known)
+        if isinstance(self, LdapPerl):  # the text of the server goes to stderr
+            with open(log, errors="replace") as f:
+                self.assertRegex(f.read(), r"chpw bind for .*data 52e")
 
     def assert_connections_closed(self, slapd, d, logins=10):
         """logins of unknown users through d leave no connection to slapd open."""
@@ -3500,8 +3548,8 @@ class LdapMt(LdapPasswordStateTests, SameServerPasswordChangeTests, LdapComplete
     # StartTLS is mandatory by default; None keeps the LDAP_SKIP_STARTTLS=1 of start() away
     STARTTLS: ClassVar = {"LDAP_SKIP_STARTTLS": None}
 
-    def test_user_search_error(self):
-        """The bind of LDAP_USER succeeds and the user search fails (no such base): a backend error, not FAIL."""
+    def test_user_search_without_the_base(self):
+        """The bind of LDAP_USER succeeds and the user search fails (no such base): a backend error."""
         slapd = self.slapd()
         (answer,) = self.ask(slapd, ({"4": "carol", "8": "carolpw", "49": "AUTH"},), LDAP_BASE=f"ou=nothing,{BASE}")
         self.assertEqual(answer.get("6"), "ERR", answer)
@@ -4739,6 +4787,38 @@ class LdapPerl(ExternalAsk, LdapPasswordStateTests, SameServerPasswordChangeTest
     SECOND_CONNECTION_AFTER = READER
     REFUSED_BIND_MESSAGE = "Invalid credentials\n"
     FIXED_CHILDS = FIXED_CHILDS
+
+    def test_user_search_without_the_base(self):
+        """No such base: the search finds no user (NFD), as in mavis_tacplus_ldap.py."""
+        slapd = self.slapd()
+        (answer,) = self.ask(slapd, ({"4": "carol", "8": "carolpw", "49": "AUTH"},), LDAP_BASE=f"ou=nothing,{BASE}")
+        self.assertEqual(answer.get("6"), "NFD", answer)
+
+    @needs_loopback_net
+    def test_ad_password_change_gets_the_text_of_the_data_code(self):
+        """AD password change, refused old password: the client gets the text of the data code, also at the end of the
+        server text and in upper case; a code without a text gives the LDAP description."""
+        log = self.capture_stderr("ad-codes")
+        peer = AdPeer()
+        self.addCleanup(peer.stop)
+        peer.down = False
+        module = re.sub(r"\t\tsetenv LDAP_FILTER = .*\n", "", self.module(peer.url, setenv(
+            {"LDAP_USER": READER, "LDAP_PASSWD": "readerpw", "LDAP_SKIP_STARTTLS": "1"})))
+        d = self.start_daemon(RADIUS_DEVICE + POLICY.substitute(module=module, staff=STAFF, base=BASE, last=WIDE - 1))
+        head = AdPeer.MUST_CHANGE.split(b", data ")[0]
+        for data, text in ((b", data 52e", "Invalid credentials."), (b", data 52E", "Invalid credentials."),
+                           (b", data 775, v4563", "User account locked."),
+                           (b", data 999, v4563", "Invalid credentials"), (b"\0, data 52e", "Invalid credentials."),
+                           (b", data 52ex", "Invalid credentials")):
+            with self.subTest(data=data):
+                peer.bind_errors = {b"wrong": head + data}
+                with d.connect(timeout=15.0) as c:
+                    r = c.ascii_login("alice", "", data=["wrong", "newpw", "newpw"])
+                self.assertTrue(r.server_msg.rstrip("\n").endswith(text), r.server_msg)
+                self.assertNotIn("DSID", r.server_msg)
+        # the text of the server, without a NUL that ends a log line
+        with open(log, errors="replace") as f:
+            self.assertIn("AcceptSecurityContext error\\x00, data 52e (", f.read())
 
     def test_password_change_after_the_server_refuses_new_connections(self):
         """The server of the first connection refuses the user connection of a password change: ERROR, and the next

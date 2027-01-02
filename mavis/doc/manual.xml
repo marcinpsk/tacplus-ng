@@ -1094,10 +1094,10 @@ expire FTP = 0</screen>
               the same client IP address will be rejected. This is disabled by
               default.</para>
               <para>An answer with the result <literal>NAK</literal> counts as a failed authentication. An answer
-              with the result <literal>NFD</literal> counts only for a password check (<literal>AUTH</literal>).
-              Thus a login of a user that no module knows counts as a login with a wrong password. A lookup
-              (<literal>INFO</literal>) of an unknown user does not count. An answer without a result counts as
-              <literal>NFD</literal>.</para>
+              with the result <literal>NFD</literal> counts only for a password check (<literal>AUTH</literal>) and
+              a password change (<literal>CHPW</literal>). Thus a login or a password change of a user that no
+              module knows counts as a login with a wrong password. An answer to a lookup (<literal>INFO</literal>)
+              does not count. An answer without a result counts as <literal>NFD</literal>.</para>
             </listitem>
             <listitem>
               <para>

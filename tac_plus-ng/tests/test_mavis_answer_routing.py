@@ -205,6 +205,19 @@ class AnswerRouting(DaemonTestCase):
                     self.assertEqual(self.counts(), [])
                 self.assertEqual(requests, ["AUTH", "AUTH"])
 
+    def test_one_count_for_a_final_nfd_of_remote_then_nak(self):
+        """A final NFD of remote, then the NAK of the next module: one count."""
+        module, _ = self.remote("NFD")
+        d, _ = self.start([self.tacauth_limit(count=5), module, NAK])
+        self.assertEqual(self.login(d, "mallory", "x").status_name, "FAIL")
+        self.assertEqual(self.counts(), ["count = 1\n"])
+
+    def test_answer_without_result_counts(self):
+        """An answer without RESULT at the end of the chain counts as NFD: a failed login."""
+        d, _ = self.start([self.tacauth_limit(count=5), "@STUB@"], result={"mallory": "DOWN"})
+        self.assertEqual(self.login(d, "mallory", "x").status_name, "FAIL")
+        self.assertEqual(self.counts(), ["count = 1\n"])
+
     def test_next_module_answers_later_too(self):
         """A final NFD goes to a next module that answers later (remote): its ACK goes up once."""
         tee, path = self.tee("out")
@@ -236,14 +249,14 @@ class AnswerRouting(DaemonTestCase):
         self.assertEqual(len(stub.requests("AUTH")), 1)
 
     def test_answer_without_result_is_nfd(self):
-        """A4: an answer that ends the chain without RESULT: the limit module handles it as an NFD."""
+        """A4: an answer that ends the chain without RESULT: the limit module handles it as an NFD (a failed AUTH)."""
         blacklisted = []
         for result in ("DOWN", "NOTFOUND"):
             with self.subTest(result=result):
                 d, _ = self.start([self.limit(), "@STUB@"], result={"mallory": result})
                 self.assertEqual(self.login(d, "mallory", "x").status_name, "FAIL")
                 blacklisted.append(self.login(d, "bob", "bobpw").status_name)
-        self.assertEqual(blacklisted, ["PASS", "PASS"])
+        self.assertEqual(blacklisted, ["FAIL", "FAIL"])
 
     def test_script_interim_of_a_module_without_recv_out(self):
         """"script interim" of a module above gets the answer at the end of the chain, at once and later."""
