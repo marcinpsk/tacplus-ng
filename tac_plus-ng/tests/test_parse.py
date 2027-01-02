@@ -39,6 +39,7 @@ show that a configuration -P accepts is also the one that runs.
 """
 
 import base64
+import ctypes
 import glob
 import os
 import pty
@@ -1235,6 +1236,19 @@ def nested(inner, levels, ops):
     return inner
 
 
+def regcomp_accepts(regex):
+    """True if regcomp() of the C library (the POSIX engine of the daemon) compiles regex as an extended regex."""
+    libc = ctypes.CDLL(None)
+    compiled = ctypes.create_string_buffer(4096)     # more than sizeof(regex_t)
+    error = libc.regcomp(compiled, regex.encode(), 1)     # REG_EXTENDED is 1 in glibc, musl and the BSDs
+    if error == 12:     # REG_ESPACE in glibc, musl and the BSDs: no answer
+        raise AssertionError("regcomp() of %r: out of memory" % regex)
+    if error:
+        return False
+    libc.regfree(compiled)
+    return True
+
+
 class PosixRegexSize(unittest.TestCase):
     """A POSIX regex over the size limit of parse_regcomp() is a parse error at its line.
 
@@ -1318,6 +1332,9 @@ class PosixRegexSize(unittest.TestCase):
     def test_accepted(self):
         for name, regexes in [(n, [r]) for n, r in self.ACCEPTED.items()] + [("no budget", ["(a{0,250}){0,4}"] * 8)]:
             with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                # \b and \B are GNU extensions: the regcomp() of FreeBSD refuses them
+                if any(re.search(r"\\[bB]", r) for r in regexes) and not regcomp_accepts(r"\b\B"):
+                    self.skipTest("the regcomp() of the C library has no \\b")
                 path = os.path.join(tmp, "main.cfg")
                 with open(path, "w") as f:
                     f.write(self.script(regexes))
