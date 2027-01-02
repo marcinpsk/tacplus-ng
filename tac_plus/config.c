@@ -4440,7 +4440,7 @@ static int cfg_get_access_nac_func(tac_user * u)
 		   C.session->username,
 		   C.session->ctx->nas_address_ascii, (u_int) (*r)->line, C.session->nac_address_ascii, (*r)->string, match ? "" : "no ");
 	    if (match)
-		return !(*r)->negate;
+		return (*r)->negate ? -1 : 0;
 	    r = &(*r)->next;
 	}
     }

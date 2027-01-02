@@ -2452,18 +2452,34 @@ user = marc {
     client = deny customer3</screen>
                 <para>If the <literal>regex</literal> keyword is used,
                 <emphasis>string</emphasis> is expected to be a valid regular
-                expression. Regular expression search is expensive and only
-                used if the NAC address sent by the NAS ist
-                <emphasis>not</emphasis> an IP address. Example for regular
+                expression. A <literal>client regex</literal> directive
+                takes one regular expression, not a list: use one directive
+                for each regular expression. The regular expression applies
+                to the NAC address as the NAS sends it, also to an IP
+                address.
+                Regular expression search is expensive. Example for regular
                 expression client matching:</para>
                 <screen xml:space="preserve">    # if compiled with PCRE:
-    client = deny /^async$/
+    client regex = deny /^async$/
     client regex = /^console$/
 
     # without PCRE:
-    client = deny "^async$"
+    client regex = deny "^async$"
     client regex = "^console$"
 </screen>
+                <para>tac_plus checks the address ranges of a user or group
+                first, and only for a NAC address that is an IP address. If
+                the most specific address range that matches is a
+                <literal>permit</literal> entry, the NAC address is accepted.
+                Else tac_plus checks the regular expressions in the order
+                you defined them. If the first one that matches is a
+                <literal>permit</literal> entry, the NAC address is accepted.
+                If no entry accepts the NAC address, tac_plus continues with
+                the groups of the user. The NAC address is refused if no
+                group accepts it and at least one of the checked users and
+                groups has entries that apply to the NAC address. Thus a user or group with only address
+                ranges does not restrict a NAC address that is not an IP
+                address.</para>
                 <note>
                   <title>Evaluation Order</title>
                   <para>Please keep in mind that ACLs are checked
