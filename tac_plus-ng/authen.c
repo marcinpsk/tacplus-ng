@@ -582,12 +582,20 @@ static enum token lookup_and_set_user(tac_session *session, char *info)
     return res;
 }
 
+// after a prefetch that the backends answered with NFD, the AUTH request goes to the backend as without prefetch (a limit
+// module counts it); not after NAK, an error or no answer
+static int prefetch_found_nothing(tac_session *session, int prefetch)
+{
+    return prefetch != TRISTATE_YES || (session->flag_mavis_info && session->mavis_info_notfound);
+}
+
 static int query_mavis_auth_login(tac_session *session, void (*f)(tac_session *), enum pw_ix pw_ix)
 {
     // A profile that denies the login needs no backend answer, also in a challenge dialog.
     int deny = session->user && pw_ix != PW_MAVIS && session->user->passwd[pw_ix]->type == S_deny;
     int res = !session->flag_mavis_auth
-	&& ((!session->user && (session->ctx->realm->mavis_login == TRISTATE_YES) && (session->ctx->realm->mavis_login_prefetch != TRISTATE_YES))
+	&& ((!session->user && (session->ctx->realm->mavis_login == TRISTATE_YES)
+	     && prefetch_found_nothing(session, session->ctx->realm->mavis_login_prefetch))
 	    || ((session->challenge || session->passwd_oneshot) && !deny)
 	    || (session->user && (pw_ix == PW_MAVIS || session->user->passwd[pw_ix]->type == S_mavis)));
     session->flag_mavis_auth = 1;
@@ -710,7 +718,7 @@ int query_mavis_mab(tac_session *session, void (*f)(tac_session *), enum pw_ix p
 static int query_mavis_auth_pap(tac_session *session, void (*f)(tac_session *), enum pw_ix pw_ix)
 {
     int res = !session->flag_mavis_auth &&
-	((!session->user && (session->ctx->realm->mavis_pap == TRISTATE_YES) && (session->ctx->realm->mavis_pap_prefetch != TRISTATE_YES))
+	((!session->user && (session->ctx->realm->mavis_pap == TRISTATE_YES) && prefetch_found_nothing(session, session->ctx->realm->mavis_pap_prefetch))
 	 || (session->user && (pw_ix == PW_MAVIS || session->user->passwd[pw_ix]->type == S_mavis)));
     session->flag_mavis_auth = 1;
     if (res)
@@ -1478,6 +1486,7 @@ static void session_new_username(tac_session *session, char *txt, size_t len)
     session->want_mfa = BISTATE_NO;
     session->mavisauth_res = S_unknown;
     session->mavis_noanswer = BISTATE_NO;
+    session->mavis_info_notfound = BISTATE_NO;
     session->mavis_latency = 0;
     session->bad_backend_data = BISTATE_NO;
     for (size_t i = 0; i < sizeof(session->mavis_custom_attr) / sizeof(session->mavis_custom_attr[0]); i++)
@@ -1609,7 +1618,7 @@ static void do_chpass(tac_session *session)
     int mavis_cached = session->user && pwdat != &passwd_deny_dflt && pwdat == session->user->passwd[PW_MAVIS];
     int mavis_mustchange = session->user && session->user_is_session_specific && session->passwd_mustchange;
     if (!session->flag_mavis_auth
-	&& (((session->ctx->realm->mavis_login_prefetch != TRISTATE_YES) && !session->user)
+	&& ((prefetch_found_nothing(session, session->ctx->realm->mavis_login_prefetch) && !session->user)
 	    || (session->user && pw_ix == PW_MAVIS) || mavis_cached || mavis_mustchange)) {
 	session->flag_mavis_auth = 1;
 	// only the answer to this request counts, see the S_deny after set_pwdat()

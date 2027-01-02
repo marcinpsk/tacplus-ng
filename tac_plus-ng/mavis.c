@@ -417,6 +417,8 @@ void mavis_lookup(tac_session *session, void (*f)(tac_session *), const char *co
     session->mavis_data->mcx = mcx;
     session->mavis_data->mavisfn = f;
     session->mavis_data->mavistype = type;
+    if (!strcmp(type, AV_V_TACTYPE_INFO))	// only the answer to this lookup can say that the user is unknown
+	session->mavis_info_notfound = BISTATE_NO;
     session->mavis_data->pw_ix = pw_ix;
     session->mavis_data->start = io_now;
     session->mavis_data->stale = 0;
@@ -650,6 +652,8 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
     int is_mfa = !strcmp(type, AV_V_TACTYPE_MFA);
     int is_mab = !strcmp(type, AV_V_TACTYPE_MAB);
     int is_crl = !strcmp(type, AV_V_TACTYPE_CRL);
+    if (is_info)
+	session->mavis_info_notfound = result && !strcmp(result, AV_V_RESULT_NOTFOUND);
     // crl backend = mavis: only an OK answer to the CRL request approves the certificate; the answer does not change the user
     if (is_crl) {
 	mavis_cert_check_answer(&session->cert_check, result);

@@ -250,7 +250,7 @@ $LDAP_DEBUG_TIME	= $ENV{'LDAP_DEBUG_TIME'} if exists $ENV{'LDAP_DEBUG_TIME'};
 
 # IO::Socket::SSL counts the handshake timeout in whole seconds; this must come before it loads
 { package IO::Socket::SSL; use Time::HiRes qw(time); }
-use Net::LDAP qw(LDAP_INVALID_CREDENTIALS LDAP_CONSTRAINT_VIOLATION LDAP_SIZELIMIT_EXCEEDED LDAP_NO_SUCH_OBJECT);
+use Net::LDAP qw(LDAP_INVALID_CREDENTIALS LDAP_CONSTRAINT_VIOLATION LDAP_SIZELIMIT_EXCEEDED LDAP_NO_SUCH_OBJECT LDAP_REFERRAL);
 use Net::LDAP::Constant qw(LDAP_EXTENSION_PASSWORD_MODIFY LDAP_CAP_ACTIVE_DIRECTORY);
 use Net::LDAP::Extension::SetPassword;
 use Net::LDAP::Extra qw(AD);
@@ -287,6 +287,13 @@ my %ad_error_codes = (
 # the message of a refused user bind before a password change; one line number, as an unknown user gets it too
 sub chpw_bind_refused($) {
 	return $_[0] . " (" . __LINE__ . ")";
+}
+
+# AD: the text of a refused user bind before a password change, from the data code; an unknown user gets data 52e
+sub ad_bind_refused($) {
+	my $mesg = shift;
+	return $ad_error_codes{lc $1} if $mesg->error =~ /, data ([0-9A-Fa-f]+)(?:[, ]|$)/ && exists $ad_error_codes{lc $1};
+	return ldap_error_desc($mesg->code);
 }
 
 # an error of a group search or of the bind before them: the answer has no groups, also not the GIDS of the posixGroup
@@ -746,6 +753,11 @@ retry_once:
 		attrs => ['shadowExpire','memberOf','dn', 'uidNumber', 'gidNumber', 'loginShell', 'homeDirectory', 'sshPublicKey',
 			  'krbPasswordExpiration', 'uid', $LDAP_TACMEMBER]);
 	debug_timer_stop;
+	# a failed user search is a backend error, not an unknown user; no such base and a referral have no entries
+	if ($mesg->code && $mesg->code != LDAP_NO_SUCH_OBJECT && $mesg->code != LDAP_REFERRAL) {
+		print STDERR "user search: ", printable($mesg->error), " (" , __LINE__ , ")", "\n";
+		goto fatal;
+	}
 	if ($mesg->count() == 1) {
 		my $entry = $mesg->entry(0);
 
@@ -904,7 +916,9 @@ retry_once:
 				# the old password: a bind, or the AD error of a correct password that must change (532, 773)
 				$mesg = $user_ldap->bind($authdn, password => $V[AV_A_PASSWORD]);
 				if ($mesg->code && !($mesg->code == LDAP_INVALID_CREDENTIALS && $mesg->error =~ /DSID-.*, data (532|773)[, ]/)) {
-					$V[AV_A_USER_RESPONSE] = $mesg->error . " (" . __LINE__ . ")";
+					# the client gets a fixed text, as an unknown user; the text of the server goes to the log
+					print STDERR "chpw bind for ", printable($authdn), ": ", printable($mesg->error), " (" , __LINE__ , ")", "\n";
+					$V[AV_A_USER_RESPONSE] = ad_bind_refused($mesg);
 					goto fail if ($mesg->code == LDAP_INVALID_CREDENTIALS || $mesg->code == LDAP_CONSTRAINT_VIOLATION);
 					goto fatal;
 				}
@@ -957,7 +971,8 @@ retry_once:
 			$wrong_password = $LDAP_SERVER_TYPE eq 'microsoft' ? $ad_error_codes{"52e"} : ldap_error_desc(LDAP_INVALID_CREDENTIALS);
 		} elsif ($tactype eq AV_V_TACTYPE_CHPW) {
 			# a generic server without the password modify extension refuses the change before the user bind
-			$wrong_password = $LDAP_SERVER_TYPE ne 'microsoft' && !$has_extension_password_modify ? "Password change is unsupported."
+			$wrong_password = $LDAP_SERVER_TYPE eq 'microsoft' ? $ad_error_codes{"52e"}
+				: !$has_extension_password_modify ? "Password change is unsupported."
 				: chpw_bind_refused(ldap_error_desc(LDAP_INVALID_CREDENTIALS));
 		}
 		$V[AV_A_USER_RESPONSE] = $wrong_password if defined $wrong_password;

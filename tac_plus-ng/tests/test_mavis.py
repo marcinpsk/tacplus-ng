@@ -88,6 +88,11 @@ def cache_entries(cache):
     return [f for f in glob.glob(os.path.join(cache, "*", "*")) if not f.endswith(".t") and os.path.isfile(f)]
 
 
+def ban_text(message):
+    """The ban message of tacauth_limit without the remaining seconds and the id of the count file."""
+    return re.sub(r"another \d+ seconds\) \[id: [^]]*\]", "another N seconds) [id: ID]", message)
+
+
 PERMIT = """
 	ruleset {
 		rule { script { permit } }
@@ -8136,6 +8141,7 @@ class TacauthLimitScope(DaemonTestCase):
 		blacklist count = 1
 	}
 ''' % directory + Stub.module(childs=(1, 1)) + BACKEND + top + PERMIT, **kw)
+        self.directory = directory
         return d, Stub(d)
 
     def test_chap_and_mschap_are_not_counted_or_refused(self):
@@ -8157,6 +8163,56 @@ class TacauthLimitScope(DaemonTestCase):
         self.assertEqual([(e["type"], e["result"]) for e in stub.requests() if e["type"] != "INFO"],
                          [(tactype, "NAK") for tactype, _ in logins] * 2
                          + [("AUTH", "ACK"), ("AUTH", "NAK"), ("CHAP", "ACK")])
+
+    def test_unknown_user_is_counted(self):
+        """An NFD answer (no module knows the user) is a failed login: the same ban as after a wrong password."""
+        d, stub = self.limited()
+        stub.set(users={"bob": {"password": "pw"}})
+        bans = []
+        for user in ("bob", "mallory"):
+            with d.connect() as c:
+                self.assertEqual(c.pap(user, "wrong").status_name, "FAIL", user)
+            with d.connect() as c:
+                r = c.pap(user, "pw")
+            self.assertEqual(r.status_name, "FAIL", user)
+            bans.append(ban_text(r.server_msg))
+        self.assertIn("banned", bans[0])
+        self.assertEqual(bans[1], bans[0])
+        self.assertEqual([(e["user"], e["result"]) for e in stub.requests("AUTH")],
+                         [("bob", "NAK"), ("mallory", "NOTFOUND")])
+
+    def test_unknown_user_is_counted_with_prefetch(self):
+        """With "prefetch", the INFO answer of an unknown user does not end the login: the AUTH request follows, as
+        without "prefetch", so the module counts the login as after a wrong password."""
+        d, stub = self.limited("\tpap backend = mavis prefetch\n")
+        stub.set(users={"bob": {"password": "pw"}})
+        bans = []
+        for user in ("bob", "mallory"):
+            with d.connect() as c:
+                self.assertEqual(c.pap(user, "wrong").status_name, "FAIL", user)
+            with d.connect() as c:
+                r = c.pap(user, "pw")
+            self.assertEqual(r.status_name, "FAIL", user)
+            bans.append(ban_text(r.server_msg))
+        self.assertIn("banned", bans[0])
+        self.assertEqual(bans[1], bans[0])
+        self.assertEqual([(e["user"], e["result"]) for e in stub.requests("AUTH")],
+                         [("bob", "NAK"), ("mallory", "NOTFOUND")])
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests() if e["user"] == "mallory"][:2],
+                         [("INFO", "NOTFOUND"), ("AUTH", "NOTFOUND")])
+
+    def test_unknown_user_gets_an_auth_request_with_login_prefetch(self):
+        """"login backend = mavis prefetch": an unknown user gets the AUTH request after the INFO request, as a known
+        user does, so the module counts both."""
+        d, stub = self.limited("\tlogin backend = mavis prefetch\n")
+        stub.set(users={"bob": {"password": "pw"}})
+        for user in ("bob", "mallory"):
+            with d.connect() as c:
+                self.assertEqual(c.ascii_login(user, "wrong").status_name, "FAIL", user)
+        self.assertEqual([(e["type"], e["user"], e["result"]) for e in stub.requests()],
+                         [("INFO", "bob", "ACK"), ("AUTH", "bob", "NAK"),
+                          ("INFO", "mallory", "NOTFOUND"), ("AUTH", "mallory", "NOTFOUND")])
+        self.assertEqual(len(glob.glob(os.path.join(glob.escape(self.directory), "*", "*"))), 2)
 
     def test_the_address_separates_counters_only_if_it_is_an_ip_address(self):
         d, stub = self.limited()
@@ -8183,6 +8239,71 @@ class TacauthLimitScope(DaemonTestCase):
                                            message_authenticator=True)
             self.assertEqual(reply.code_name, "Access-Reject", "the address separates the counters")
         self.assertEqual([(e["type"], e["result"]) for e in stub.requests() if e["type"] != "INFO"], [("AUTH", "NAK")])
+
+
+class PrefetchOutcome(DaemonTestCase):
+    """With "prefetch", only an INFO answer NFD lets the AUTH request follow: not NAK, not an error, and not a lookup
+    without an answer."""
+
+    CONFIG = None
+
+    def start(self, top, **state):
+        d = self.start_daemon(Stub.module(childs=(1, 1)) + BACKEND + top + PERMIT)
+        stub = Stub(d)
+        stub.set(users={"bob": {"password": "pw"}}, **state)
+        return d, stub
+
+    def test_refused_or_failed_lookup_ends_the_login(self):
+        for backend, login in (("pap backend = mavis prefetch", lambda c: c.pap("bob", "pw")),
+                               ("login backend = mavis prefetch", lambda c: c.ascii_login("bob", "pw"))):
+            for answer in ("NAK", "ERROR"):
+                with self.subTest(backend=backend, info=answer):
+                    d, stub = self.start(f"\t{backend}\n", result={"bob:INFO": answer})
+                    with d.connect() as c:
+                        self.assertNotEqual(login(c).status_name, "PASS")
+                    self.assertEqual([e["type"] for e in stub.requests()], ["INFO"])
+
+    def test_limit_does_not_count_a_refused_lookup(self):
+        """The limit module does not count an INFO answer NAK: the next login from the address passes."""
+        d = self.start_daemon("\tmavis module = limit {\n\t\tblacklist count = 1\n\t}\n" + Stub.module(childs=(1, 1))
+                              + BACKEND + "\tpap backend = mavis prefetch\n" + PERMIT)
+        stub = Stub(d)
+        stub.set(users={"bob": {"password": "pw"}}, result={"bob:INFO": "NAK"})
+        with d.connect() as c:
+            self.assertEqual(c.pap("bob", "pw").status_name, "FAIL")
+        stub.set(users={"bob": {"password": "pw"}})
+        with d.connect() as c:
+            self.assertEqual(c.pap("bob", "pw").status_name, "PASS")
+
+    def test_lookup_error_before_a_challenge_ends_the_login(self):
+        """"chalresp": an INFO error, then an NFD answer to the CHAL request: no AUTH request."""
+        d, stub = self.start("\tlogin backend = mavis prefetch chalresp\n",
+                             result={"bob:INFO": "ERROR", "bob:CHAL": "NOTFOUND"})
+        with d.connect() as c:
+            s = c.session()
+            self.assertEqual(s.start(user="bob").status_name, "GETPASS")
+            self.assertNotEqual(s.cont("pw").status_name, "PASS")
+        self.assertEqual([e["type"] for e in stub.requests()], ["INFO", "CHAL"])
+
+    def test_lookup_without_answer_ends_the_login(self):
+        """A remote peer that does not answer: the INFO request times out, and no AUTH request follows."""
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(sock.close)
+        sock.bind(("127.0.0.1", 0))
+        module = (f"\tmavis module = remote {{\n\t\tserver {{ address = 127.0.0.1 port = {sock.getsockname()[1]} }}\n"
+                  "\t\ttimeout = 1\n\t\ttries = 1\n\t}\n")
+        d = self.start_daemon(module + BACKEND + "\tpap backend = mavis prefetch\n" + PERMIT)
+        with d.connect(timeout=10.0) as c:
+            self.assertNotEqual(c.pap("bob", "pw").status_name, "PASS")
+        sock.setblocking(False)
+        types = []
+        while True:
+            try:
+                data = sock.recv(65536)
+            except BlockingIOError:
+                break
+            types.append(dict(line.split(b" ", 1) for line in data.split(b"\n") if b" " in line)[b"49"].decode())
+        self.assertEqual(types, ["INFO"])
 
 
 class TacauthLimitLongFile(DaemonTestCase):

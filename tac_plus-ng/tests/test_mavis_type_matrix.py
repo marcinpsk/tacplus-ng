@@ -114,6 +114,8 @@ class Backend:
     expired: a user whose account the back-end refuses before it gives a
     request on, so the next module is not asked. unknown_result: the result that the back-end gives on for a user
     that it does not know ("NFD": user not found; None: it gives the request on before it looks for the user).
+    unknown_lookup_result: the result that the back-end gives on for an INFO lookup of a user that it does not know, if
+    it differs from unknown_result.
     host_key: the device key of the HOST answer of the back-end. wait: how long a client waits for an answer (None:
     the default of the tests).
     problem(): why the row cannot run here, or None.
@@ -136,6 +138,7 @@ class Backend:
     bad_name_lookup_result: str | None = None
     expired: str | None = None
     unknown_result: str | None = None
+    unknown_lookup_result: str | None = None
     host_key: str | None = None
     wait: float | None = None
     required: Callable[[], bool] = lambda: False
@@ -282,17 +285,18 @@ NONE = frozenset()
 
 BACKENDS = (
     Backend("ldapmavis-mt", ldap_module("external-mt", lambda case: f'"{test_ldapmavis.LDAPMAVIS}" "ldapmavis-mt"'),
-            AUTH_CHPW, INFO, user="carol", password="carolpw", gives_on={"AUTH": "NAK"}, unknown_nak=True,
+            AUTH_CHPW, INFO, user="carol", password="carolpw", gives_on={"AUTH": "NAK"}, unknown_lookup_result="NFD",
             problem=ldap_problem((lambda: os.path.exists(test_ldapmavis.LDAPMAVIS), "the build has no ldapmavis-mt"))),
     Backend("mavis_tacplus-ng_ldap.pl", perl_module(test_ldapmavis.LDAP_PERL),
-            AUTH_CHPW, INFO, user="carol", password="carolpw", problem=ldap_problem(PERL_LDAP)),
+            AUTH_CHPW, INFO, user="carol", password="carolpw", unknown_lookup_result="NFD",
+            problem=ldap_problem(PERL_LDAP)),
     Backend("mavis_tacplus_ldap.pl", perl_module(test_ldapmavis.LDAP_PERL_OLD, '\t\tsetenv LDAP_SERVER_TYPE = "generic"\n'),
             frozenset({"AUTH"}), INFO_CHAL, refuses=CHPW_REFUSED, user="carol", password="carolpw",
             expired="heidi", unknown_result="NFD", bad_name_result="NFD", problem=ldap_problem(PERL_LDAP)),
     Backend("mavis_tacplus_ldap.py",
             ldap_module("external", lambda case: f'"{test_ldapmavis.PYTHON}" "python3" "{test_ldapmavis.LDAP_PYTHON}"',
                         entries=test_ldapmavis.LdapPythonServerName.ENTRY),
-            AUTH_CHPW, INFO_CHAL, user="ivan", password="ivanpw",
+            AUTH_CHPW, INFO_CHAL, user="ivan", password="ivanpw", unknown_lookup_result="NFD",
             problem=ldap_problem((test_ldapmavis.python_ldap3, f"no ldap3 module for {test_ldapmavis.PYTHON}"))),
     Backend("mavis_ldap_authonly.pl", perl_module(test_ldapmavis.LDAP_PERL_AUTHONLY), frozenset({"AUTH"}), NONE,
             user="carol", password="carolpw", bad_name_lookup_result="NFD", problem=ldap_problem(PERL_LDAP)),
@@ -518,8 +522,14 @@ class Matrix:
                 self.assertEqual(entries, [], "the next module got INFO")
                 return
             user = UNKNOWN if tactype == "INFO" else self.user
-            ((_, r, _),) = self.send(tactype, [user], WRONG)
+            ((_, r, entries),) = self.send(tactype, [user], WRONG)
             self.assertEqual(r.status_name, "FAIL", r)
+            unknown = self.row.unknown_lookup_result or self.row.unknown_result
+            if tactype == "INFO" and unknown:  # the next module gets the lookup without a message
+                self.assertEqual([(e["in_result"], e["in_user_response"]) for e in entries], [(unknown, None)],
+                                 "INFO of an unknown user")
+                ((_, r, _),) = self.send(tactype, [user], WRONG, answer="ACK")
+                self.assertEqual(r.status_name, "PASS_ADD", r)
             if tactype == "INFO":  # its own user, with no module after it: the ACK comes from the back-end
                 ((_, r, _),) = self.send(tactype, [self.user], WRONG, stub=False)
                 self.assertEqual(r.status_name, "PASS_ADD", r)
