@@ -1785,7 +1785,7 @@ static void rad_set_fields(tac_session *session)
 	u32[1] = 0;
 	u32[2] = 0xffff;
 	u32[3] = ntohl(u32[3]);
-    } else if (!rad_get(session->radius_data->pak_in, session->mem, -1, RADIUS_A_NAS_IPV6_ADDRESS, S_ipv4addr, &session->radius_data->device_addr, NULL)) {
+    } else if (!rad_get(session->radius_data->pak_in, session->mem, -1, RADIUS_A_NAS_IPV6_ADDRESS, S_ipv6addr, &session->radius_data->device_addr, NULL)) {
 	uint32_t *u32 = (uint32_t *) & session->radius_data->device_addr;
 	for (int i = 0; i < 4; i++)
 	    u32[i] = ntohl(u32[i]);
