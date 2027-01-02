@@ -600,6 +600,7 @@ struct tac_session {
      BISTATE(flag_chalresp);
      BISTATE(mavis_pending);
      BISTATE(mavis_answer_refused);	/* libmavis refused the answer (a malformed list): not an unknown user */
+     BISTATE(mavis_noanswer);	/* the last MAVIS request timed out: an unknown user is not known to be absent */
      BISTATE(revmap_pending);
      BISTATE(revmap_timedout);
      BISTATE(enable_getuser);
@@ -776,6 +777,7 @@ void tac_write(struct context *, int);
 void cleanup_session(tac_session *, int);
 
 void mavis_lookup(tac_session *, void (*)(tac_session *), char *, enum pw_ix);
+int mavis_user_unresolved(tac_session *);
 tac_user *lookup_user(rb_tree_t *, char *);
 
 #define LOG_ACCESS 0x80000000

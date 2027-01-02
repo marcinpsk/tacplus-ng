@@ -1022,8 +1022,9 @@ static void do_enable(tac_session *session)
 	return;
     }
 
-    if ((!session->username[0] || (S_permit == eval_tac_acl(session, NULL, session->ctx->aaa_realm->enable_user_acl)))
-	&& !session->enable_getuser && (session->ctx->anon_enable == TRISTATE_NO)) {
+    // a placeholder user name (enable user acl) stands for no user; after getuser the name is the user's (the ACL result is cached)
+    int placeholder = !session->enable_getuser && session->username[0] && S_permit == eval_tac_acl(session, NULL, session->ctx->aaa_realm->enable_user_acl);
+    if ((!session->username[0] || placeholder) && !session->enable_getuser && (session->ctx->anon_enable == TRISTATE_NO)) {
 	session->enable_getuser = 1;
 	session->username[0] = 0;
 	session->authen_data->authfn = do_enable_getuser;
@@ -1034,6 +1035,18 @@ static void do_enable(tac_session *session)
     lookup_and_set_user(session);
     if (query_mavis_info(session, do_enable, PW_LOGIN))
 	return;
+
+    snprintf(buf, sizeof(buf), "enable %d", session->priv_lvl);
+
+    // not "user not found": the host enable password does not apply; without a user name, or with a placeholder name, there is no user to find
+    if (session->username[0] && !placeholder && mavis_user_unresolved(session)) {
+	// a backend error is an error only with authentication fallback, as in check_access()
+	if (session->mavisauth_res == TAC_PLUS_AUTHEN_STATUS_ERROR && session->ctx->authfallback == TRISTATE_YES)
+	    res = TAC_PLUS_AUTHEN_STATUS_ERROR;
+	report_auth(session, buf, hint_backend_error);
+	send_authen_reply(session, res, "Permission denied.", 0, NULL, 0, 0);
+	return;
+    }
 
     set_taglist(session);
 
@@ -1061,8 +1074,6 @@ static void do_enable(tac_session *session)
 	if (session->enable)
 	    res = compare_pwdat(session->enable, session->authen_data->msg, &hint, &follow);
     }
-
-    snprintf(buf, sizeof(buf), "enable %d", session->priv_lvl);
 
     report_auth(session, buf, hint);
 

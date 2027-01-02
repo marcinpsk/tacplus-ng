@@ -586,14 +586,15 @@ static void do_author(tac_session * session)
 	    return;
     }
 
-    if (session->mavisauth_res == TAC_PLUS_AUTHEN_STATUS_ERROR) {
-	report(session, LOG_DEBUG, DEBUG_AUTHOR_FLAG, "user '%s': backend failure", session->username);
-	send_author_reply(session, TAC_PLUS_AUTHOR_STATUS_ERROR, NULL, NULL, 0, NULL);
-	return;
-    }
-
-    if (session->mavis_answer_refused) {
-	report(session, LOG_DEBUG, DEBUG_AUTHOR_FLAG, "user '%s': backend answer refused, denied", session->username);
+    // not "user not found": "permit if-authenticated" does not apply
+    if (mavis_user_unresolved(session)) {
+	if (session->mavisauth_res == TAC_PLUS_AUTHEN_STATUS_ERROR) {
+	    report(session, LOG_DEBUG, DEBUG_AUTHOR_FLAG, "user '%s': backend failure", session->username);
+	    send_author_reply(session, TAC_PLUS_AUTHOR_STATUS_ERROR, NULL, NULL, 0, NULL);
+	    return;
+	}
+	report(session, LOG_DEBUG, DEBUG_AUTHOR_FLAG, "user '%s': %s, denied", session->username,
+	       session->mavis_answer_refused ? "backend answer refused" : "no MAVIS answer");
 	send_author_reply(session, TAC_PLUS_AUTHOR_STATUS_FAIL, NULL, NULL, 0, NULL);
 	return;
     }

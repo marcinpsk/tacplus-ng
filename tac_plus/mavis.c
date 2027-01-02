@@ -49,6 +49,12 @@ struct mavis_data {
 
 static void mavis_lookup_final(tac_session *, av_ctx *);
 
+// no user, and the lookup did not show that the user is absent: the rules for an unknown user do not apply
+int mavis_user_unresolved(tac_session * session)
+{
+    return !session->user && (session->mavisauth_res == TAC_PLUS_AUTHEN_STATUS_ERROR || session->mavis_answer_refused || session->mavis_noanswer);
+}
+
 static void mavis_switch(tac_session * session, av_ctx * avc, int result)
 {
     if (!session->user_is_session_specific)
@@ -57,6 +63,7 @@ static void mavis_switch(tac_session * session, av_ctx * avc, int result)
     switch (result) {
     case MAVIS_FINAL:
 	session->mavis_pending = 0;
+	session->mavis_noanswer = 0;
 	mavis_lookup_final(session, avc);
 	if (!session->user_msg) {
 	    char *comment = av_get(avc, AV_A_USER_RESPONSE);
@@ -75,6 +82,7 @@ static void mavis_switch(tac_session * session, av_ctx * avc, int result)
 	report(session, LOG_INFO, ~0, "auth_mavis: giving up (%s)", session->username);
 	io_sched_pop(session->ctx->io, session);
 	session->mavis_pending = 0;
+	session->mavis_noanswer = 1;
 	av_free(avc);
 	session->mavis_data->mavisfn(session);
 	break;
@@ -84,6 +92,7 @@ static void mavis_switch(tac_session * session, av_ctx * avc, int result)
 	break;
     default:
 	session->mavis_pending = 0;
+	session->mavis_noanswer = 0;
 	av_free(avc);
 	session->mavis_data->mavisfn(session);
     }
@@ -208,6 +217,7 @@ static void mavis_lookup_final(tac_session * session, av_ctx * avc)
 
     // only an ACK permits an AUTH request: the cached password of another login type must not decide it
     session->mavisauth_res = strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_AUTH) ? 0 : TAC_PLUS_AUTHEN_STATUS_FAIL;
+    session->mavis_answer_refused = 0;
 
     if ((t = av_get(avc, AV_A_TYPE)) && !strcmp(t, AV_V_TYPE_TACPLUS) &&
 	(t = av_get(avc, AV_A_USER)) && !strcmp(t, session->username) &&

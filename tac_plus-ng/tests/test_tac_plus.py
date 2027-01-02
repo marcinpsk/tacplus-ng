@@ -29,6 +29,7 @@ import test_mavis
 from test_mavis import (COND_DEPTH_MAX, DEEP_CONDITIONS, NEST_DEPTH_MAX, REGEXES_AT_THE_LIMITS, REGEXES_OVER_THE_BUDGET,
                          worker_leaks)
 from test_process import DoneMessagesWaitForSpawnd, RetiringWorkerTests
+from test_mavis_refused_answer import Peer
 from test_mavis_wire import MALFORMED_BACKEND
 
 TAC_PLUS = os.access(os.path.join(prefix(), "sbin", "tac_plus"), os.X_OK)
@@ -835,6 +836,203 @@ class RefusedAnswerOnTrustingHost(TacPlusTestCase):
 	}}
 """ + self.TRUSTING)
         self.assertEqual(self.author(d, "alice"), "FAIL")
+
+
+class LookupTimeoutOnTrustingHost(TacPlusTestCase):
+    """A user lookup that times out is no unknown user: "permit if-authenticated" and the host enable password do not apply."""
+
+    CONFIG = None
+    # the script answers for nak and nfd at once; the server of the module gets the other requests and does not answer
+    SCRIPT = """\t\tscript in {
+			if ($$USER == nak) { set $$RESULT = NAK return }
+			if ($$USER == nfd) { set $$RESULT = NFD return }
+		}
+"""
+    TRUSTING = """
+	host = trusting {
+		address = 127.0.0.1/32
+		key = tactest
+		permit if-authenticated = yes
+		enable 15 = clear devicepw
+	}
+	user backend = mavis
+	login backend = mavis
+	pap backend = mavis
+	user = known {
+		login = clear pw
+		service = shell { default command = permit }
+	}
+	# a placeholder name that the default "mavis user acl" sends to the back-end; it does not send $$enab15$$
+	acl script = placeholder { if (user =~ ^demo$$) permit deny }
+	enable user acl = placeholder
+"""
+
+    def setUp(self):
+        super().setUp()
+        self.peer = Peer(self, answer=False)
+        self.d = self.start_daemon(self.peer.module(self.SCRIPT) + self.TRUSTING)
+
+    def author(self, user):
+        # authen_method LOCAL (5): the device authenticated the user itself
+        return self.connect(self.d).author(user, ["service=shell", "cmd="], authen_method=5).status_name
+
+    def enable(self, user, password="devicepw"):
+        return self.connect(self.d).enable(password, user=user).status_name
+
+    def sent(self):
+        """(TACTYPE, USER) of the requests that the server got."""
+        return [(r.get(b"49"), r.get(b"4")) for r in self.peer.requests]
+
+    def test_authorization(self):
+        self.assertEqual(self.author("alice"), "FAIL")
+        self.assertEqual(self.sent(), [(b"INFO", b"alice")] * 2)
+
+    def test_authorization_of_an_unknown_user(self):
+        """The control: an answer that does not know the user gives PASS_ADD, as documented."""
+        self.assertEqual(self.author("nak"), "PASS_ADD")
+        self.assertEqual(self.author("nfd"), "PASS_ADD")
+        self.assertEqual(self.author("known"), "PASS_ADD")
+        self.assertEqual(self.sent(), [])
+
+    def test_enable(self):
+        self.assertEqual(self.enable("alice"), "FAIL")
+        self.assertEqual(self.sent(), [(b"INFO", b"alice")] * 2)
+
+    def test_enable_of_an_unknown_user(self):
+        """The control: the host enable password applies to a user that the answer does not know."""
+        self.assertEqual(self.enable("nak"), "PASS")
+        self.assertEqual(self.enable("nfd"), "PASS")
+        self.assertEqual(self.enable("nfd", "wrong"), "FAIL")
+        self.assertEqual(self.sent(), [])
+
+    def test_enable_without_a_user(self):
+        """No user name, or a placeholder name: there is no user to find, so the host enable password decides."""
+        self.assertEqual(self.enable(""), "PASS")
+        self.assertEqual(self.enable("demo"), "PASS")
+        self.assertEqual(self.sent(), [(b"INFO", b"")] * 2 + [(b"INFO", b"demo")] * 2)
+        self.assertEqual(self.enable("demo", "wrong"), "FAIL")
+
+
+class EnableAfterTheCachePeriod(TacPlusTestCase):
+    """The cached user expires before the enable password comes: the result of the last MAVIS request decides.
+
+    main.c makes a cache timeout below 11 s 0, so each enable dialog waits 13 s.
+    """
+
+    CONFIG = None
+    HOST = """
+	host = enabler {
+		address = 127.0.0.1/32
+		key = tactest
+		enable 15 = clear devicepw
+		anonymous-enable = deny
+	}
+	user backend = mavis
+	cache timeout = 11
+"""
+
+    def enable(self, d, user, start_user=""):
+        """The getuser dialog up to the enable password; the reply to that password after the cache period."""
+        s = self.connect(d).session()
+        self.assertEqual(s.start(user=start_user, authen_type=AUTHEN_TYPE_ASCII, service=AUTHEN_SVC_ENABLE, priv_lvl=15).status_name,
+                         "GETUSER")
+        self.assertEqual(s.cont(user).status_name, "GETPASS")
+        self.assertEqual(s.cont("pw").status_name, "GETPASS")
+        time.sleep(13)
+        return s.cont("devicepw").status_name
+
+    def test_timeout_then_answer(self):
+        """The CHAL request times out, the AUTH request gets an answer: the timeout does not count."""
+        peer = Peer(self, answer=False)
+        d = self.start_daemon(peer.module("""\t\tscript in {
+			if ($$TACTYPE == AUTH && $$USER == alice) { set $$RESULT = ACK return }
+		}
+""") + self.HOST + "\tlogin backend = mavis chalresp\n")
+        self.assertEqual(self.enable(d, "alice"), "PASS")
+        self.assertEqual([(r.get(b"49"), r.get(b"4")) for r in peer.requests], [(b"CHAL", b"alice")] * 2)
+
+    def test_refused_answer_then_answer(self):
+        """The CHAL answer has a malformed list, the AUTH request gets an answer: the refused answer does not count."""
+        d = self.start_daemon("\tmavis module = groups {\n\t\tgroups filter = /^guest$$/\n\t}\n" + Stub.module(childs=(1, 1)) + self.HOST
+                              + "\tlogin backend = mavis chalresp\n")
+        stub = Stub(d)
+        stub.set(result={"alice:CHAL": "NAK"},
+                 users={"alice": {"password": "pw", "non_ack": {"member": '"guest",\n"blocked"'}}})
+        self.assertEqual(self.enable(d, "alice"), "PASS")
+        self.assertEqual([(e["type"], e["result"]) for e in stub.requests(user="alice")], [("CHAL", "NAK"), ("AUTH", "ACK")])
+
+    def test_placeholder_start_then_timeout(self):
+        """START with a placeholder name, then the AUTH request of the user times out: as for an empty name in START.
+
+        A PAP login caches the password, and the ASCII login of getuser still sends AUTH; the cached password decides.
+        """
+        peer = Peer(self, answer=False)
+        d = self.start_daemon(peer.module("""\t\tscript in {
+			if ($$TACTYPE == AUTH && $$IPADDR == "10.1.1.1") { set $$RESULT = ACK return }
+		}
+""") + self.HOST + "\tlogin backend = mavis\n\tpap backend = mavis\n")
+        for start_user in ("", "$enab15$"):
+            with self.subTest(start_user=start_user):
+                self.assertEqual(self.connect(d).pap("alice", "pw", rem_addr="10.1.1.1").status_name, "PASS")
+                self.assertEqual(self.enable(d, "alice", start_user), "FAIL")
+        self.assertEqual([(r.get(b"49"), r.get(b"4")) for r in peer.requests], [(b"AUTH", b"alice")] * 4)
+
+
+class UnusableAnswerOnEnable(TacPlusTestCase):
+    """The answers that do_author() does not take as "user not found" do not give the host enable password either."""
+
+    CONFIG = """
+	mavis module = groups {
+		groups filter = /^guest$$/
+	}
+""" + Stub.module(childs=(1, 1)) + """
+	host = fallback {
+		address = 127.0.0.1/32
+		key = tactest
+		enable 15 = clear devicepw
+	}
+	host = nofallback {
+		address = 127.0.0.2/32
+		key = tactest
+		enable 15 = clear devicepw
+		authentication fallback = deny
+	}
+	user backend = mavis
+	login backend = mavis
+	group = guest {
+		service = shell { default command = permit }
+	}
+"""
+
+    def setUp(self):
+        super().setUp()
+        Stub(self.daemon).set(result={"err": "ERROR"},
+                              users={"badprofile": {"password": "pw", "profile": "{ service = "},
+                                     "refused": {"password": "pw", "member": '"guest",\n"blocked"'},
+                                     "carol": {"password": "pw", "member": '"guest"'}})
+
+    def enable(self, user, source="127.0.0.1", password="devicepw"):
+        return self.connect(source=source).enable(password, user=user).status_name
+
+    def test_backend_error(self):
+        """RESULT=ERR: an error with authentication fallback (the default), else FAIL."""
+        self.assertEqual(self.enable("err"), "ERROR")
+        self.assertEqual(self.enable("err", source="127.0.0.2"), "FAIL")
+
+    def test_profile_that_does_not_parse(self):
+        self.assertEqual(self.enable("badprofile"), "ERROR")
+        self.assertEqual(self.enable("badprofile", source="127.0.0.2"), "FAIL")
+
+    def test_malformed_member_list(self):
+        """The groups filter refuses the answer."""
+        self.assertEqual(self.enable("refused"), "FAIL")
+        self.assertEqual(self.enable("refused", source="127.0.0.2"), "FAIL")
+
+    def test_controls(self):
+        """A user that the back-end does not know, and a known user without enable rules, get the host enable password."""
+        self.assertEqual(self.enable("nobody"), "PASS")
+        self.assertEqual(self.enable("carol"), "PASS")
+        self.assertEqual(self.enable("nobody", password="wrong"), "FAIL")
 
 
 class GroupsFilterOnMalformedList(TacPlusTestCase):
