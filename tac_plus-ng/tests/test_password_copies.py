@@ -281,6 +281,13 @@ class MavisUser(PasswordCopiesCase):
         """The DEBUG_ACL output of the "set" escapes the value into one more buffer."""
         self.assert_script_set(DEBUG_ACL)
 
+    def test_script_match(self):
+        """A regex match in a MAVIS script keeps a copy of the value for $N; the script erases it at its end."""
+        d = self.start(script='\t\tscript out { eval ($$PASSWORD =~ /^(.*)$$/) }')
+        with d.connect() as c:
+            self.assertEqual(c.pap("bob", PASSWORD).status_name, "PASS")
+        self.assert_no_copies(d)
+
     def test_ascii_login_of_an_unknown_user(self):
         """The back-end does not know the user. The reject erases the password before the dialog asks again."""
         d = self.start("\tpassword max-attempts = 2\n")

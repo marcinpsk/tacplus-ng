@@ -2596,7 +2596,17 @@ static pcre2_match_data *match_data = NULL;
 static PCRE2_SIZE *ovector = NULL;
 static uint32_t ovector_count = 0;
 static int pcre_res = 0;
-static PCRE2_SPTR8 pcre_arg = NULL;
+static char *pcre_arg = NULL;	// a copy of the value that the latest regex matched: a set or unset can release the value
+
+static void pcre_arg_drop(void)
+{
+    if (pcre_arg) {
+	// the value can be a password
+	memwipe(pcre_arg, strlen(pcre_arg));
+	free(pcre_arg);
+	pcre_arg = NULL;
+    }
+}
 #endif
 static int cond_match_error = 0;	// a regex of the condition stopped with an error: the script cannot decide
 
@@ -2684,8 +2694,8 @@ static int mavis_cond_eval(mavis_ctx *mcx, av_ctx *ac, struct mavis_cond *m)
 	    match_data = NULL;
 	}
 	match_data = pcre2_match_data_create_from_pattern((pcre2_code *) m->s.rhs, NULL);
-	pcre_arg = (PCRE2_SPTR8) v;
-	pcre_res = mypcre2_match((pcre2_code *) m->s.rhs, pcre_arg, (PCRE2_SIZE) strlen(v), 0, 0, match_data, NULL);
+	pcre_arg_drop();
+	pcre_res = mypcre2_match((pcre2_code *) m->s.rhs, (PCRE2_SPTR8) v, (PCRE2_SIZE) strlen(v), 0, 0, match_data, NULL);
 	if (pcre_res < 0 && pcre_res != PCRE2_ERROR_NOMATCH) {
 	    PCRE2_UCHAR buffer[256];
 	    pcre2_get_error_message(pcre_res, buffer, sizeof(buffer));
@@ -2694,6 +2704,9 @@ static int mavis_cond_eval(mavis_ctx *mcx, av_ctx *ac, struct mavis_cond *m)
 	ovector = pcre2_get_ovector_pointer(match_data);
 	ovector_count = pcre2_get_ovector_count(match_data);
 	res = -1 < pcre_res;
+	// $N gives substrings of a match only: pcre2_match() does not set ovector when the regex does not match
+	if (res)
+	    pcre_arg = Xstrdup(v);
 	return mavis_cond_eval_res(mcx, m, res);
 #else
 	report_cfg_error(LOG_INFO, ~0, "You're using PCRE2 syntax, but this binary wasn't compiled with PCRE2 support.");
@@ -2839,7 +2852,7 @@ static enum token mavis_script_eval_r(mavis_ctx *mcx, av_ctx *ac, struct mavis_a
 #ifdef WITH_PCRE2
 		    if (pcre_arg && ovector && i < ovector_count && ovector[2 * i] < ovector[2 * i + 1]) {
 			size_t l = ovector[2 * i + 1] - ovector[2 * i];
-			strncpy(t, (char *) pcre_arg + ovector[2 * i], l);
+			strncpy(t, pcre_arg + ovector[2 * i], l);
 			t += l;
 		    }
 #else
@@ -3052,10 +3065,14 @@ enum token mavis_script_eval(mavis_ctx *mcx, av_ctx *ac, struct mavis_action *m)
     }
 #ifdef WITH_PCRE2
     pcre_res = 0;
-    pcre_arg = NULL;
 #endif
     cond_match_error = 0;
-    return mavis_script_eval_r(mcx, ac, m);
+    enum token r = mavis_script_eval_r(mcx, ac, m);
+#ifdef WITH_PCRE2
+    // the next script gets no substrings of this one
+    pcre_arg_drop();
+#endif
+    return r;
 }
 
 static int dow2n(char *t)
