@@ -474,8 +474,7 @@ int su_addrinfo(char *address, char *port, int protocol, int family, int count, 
 
     if (!su_pton(&su, address)) {
 	su_set_port(&su, p);
-	func(&su, data);
-	return 0;
+	return func(&su, data) ? -1 : 0;
     }
 #ifdef AF_INET6
     struct addrinfo hints = {.ai_flags = AI_PASSIVE,.ai_protocol = protocol,.ai_family = family };
@@ -488,11 +487,13 @@ int su_addrinfo(char *address, char *port, int protocol, int family, int count, 
 	    memset(&su, 0, sizeof(su));
 	    memcpy(&su, r->ai_addr, r->ai_addrlen < sizeof(su) ? r->ai_addrlen : sizeof(su));
 	    su_set_port(&su, p);
-	    if (!func(&su, data))
-		break;
+	    if (!func(&su, data)) {
+		freeaddrinfo(res);
+		return 0;
+	    }
 	}
 	freeaddrinfo(res);
-	return 0;
+	return -1;
     }
 #else				/* AF_INET6 */
 #ifdef AF_INET
@@ -505,9 +506,9 @@ int su_addrinfo(char *address, char *port, int protocol, int family, int count, 
 	    for (i = 0; *a && (!count || count > i); a++, i++) {
 		su.sin.sin_addr.s_addr = **a;
 		if (!(func(&su, data)))
-		    break;
+		    return 0;
 	    }
-	    return 0;
+	    return -1;
 	}
     }
 #endif				/* AF_INET */

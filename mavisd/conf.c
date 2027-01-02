@@ -10,6 +10,7 @@
 #include "misc/memops.h"
 #include "misc/radix.h"
 #include "misc/sysconf.h"
+#include <sysexits.h>
 
 static const char rcsid[] __attribute__((used)) = "$Id$";
 
@@ -37,6 +38,7 @@ static int init_rcvr(sockaddr_union * su, void *data)
 
     if ((c->sock = su_socket(c->sa.sa.sa_family, SOCK_DGRAM, 0)) < 0) {
 	logerr("socket");
+	free(c);
 	return (-1);
     }
     fcntl(c->sock, F_SETFD, fcntl(c->sock, F_GETFD, 0) | FD_CLOEXEC);
@@ -49,6 +51,10 @@ static int init_rcvr(sockaddr_union * su, void *data)
 
     if (c->sock && (su_bind(c->sock, &c->sa) < 0)) {
 	logerr("bind");
+	int e = errno;
+	close(c->sock);
+	free(c);
+	errno = e;
 	return -1;
     }
 #ifdef AF_UNIX
@@ -223,8 +229,12 @@ static void parse_listen(struct sym *sym)
 	}
     }
     parse(sym, S_closebra);
-    if (su_addrinfo(address ? address : "0.0.0.0", port, SOCK_STREAM, PF_UNSPEC, 0, &si, init_rcvr))
-	logerr("FATAL: \"bind to %s:%s\" failed", address ? address : "(NULL)", port ? port : "(NULL)");
+    if (!common_data.parse_only && su_addrinfo(address ? address : "0.0.0.0", port, SOCK_STREAM, PF_UNSPEC, 0, &si, init_rcvr)) {
+	logerr("FATAL: \"bind to %s:%s\" failed", address ? address : "0.0.0.0", port ? port : "(NULL)");
+	signal(SIGPIPE, SIG_IGN);	// a closed stderr pipe must not end mavisd before exit()
+	fprintf(stderr, "FATAL: \"bind to %s:%s\" failed. Exiting.\n", address ? address : "0.0.0.0", port ? port : "(NULL)");
+	exit(EX_TEMPFAIL);
+    }
 }
 
 
