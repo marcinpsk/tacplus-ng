@@ -30,6 +30,9 @@ void *XXrealloc(void *, size_t, char *, int);
  */
 int vsnprintf_buf(char **out, char *buf, size_t buf_len, const char *fmt, va_list ap);
 
+// a line of fd with its LF, at *line (*size bytes); a longer line moves to a larger buffer, and the old one is erased
+ssize_t read_line_wiped(int fd, char **line, size_t *size);
+
 // zero len bytes at p; volatile, so the compiler does not drop the stores before a free()
 static __inline__ void memwipe(void *p, size_t len)
 {

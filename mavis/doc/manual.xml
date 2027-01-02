@@ -788,6 +788,9 @@ expire FTP = 0</screen>
         before they finish their first request. A backend that the module stops because it does not answer in time
         does not count. Its other backends continue to answer requests: only a request that needs a new backend gets a
         backend error.</para>
+        <para>The <emphasis>external</emphasis> module sends no request that is longer than 66532 bytes to a backend.
+        Such a request gets <literal>RESULT</literal> <literal>NAK</literal>, because the long values are client
+        input (a user name and passwords). This is not a backend error, so no fallback applies.</para>
         <section>
           <title>Configuration directives</title>
           <para>The following configuration directives are available:</para>

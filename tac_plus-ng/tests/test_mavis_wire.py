@@ -842,6 +842,7 @@ class ExternalThrottled(ExternalRequests):
     """
 
     ERROR = ("ERROR", "Authentication backend failure.")
+    FAIL = ("FAIL", "Password incorrect.\n")
     RESPAWN_LIMIT = 30
 
     def start(self, script=THROTTLED_BACKEND):
@@ -891,7 +892,7 @@ class ExternalThrottled(ExternalRequests):
         exits at its next request, the respawn throttle counts that exit."""
         self.start()
         self.release_children()
-        self.assertEqual(self.long_login(), self.ERROR)
+        self.assertEqual(self.long_login(), self.FAIL)
         self.assertEqual(self.login("first"), self.ERROR)
         self.assertEqual(self.started(), self.RESPAWN_LIMIT)
         self.forget_children()
@@ -1103,9 +1104,10 @@ class ExternalHeld(ExternalRequests):
         self.assertEqual(leaked_xcallocs(worker_leaks(self, self.d, worker), self.read("maps")), [])
 
     def test_too_long_request(self):
-        """A request too long for the buffer of a child gets a backend error, and the child stays free."""
+        """A request too long for the buffer of a child fails (the long values are client input, no backend error),
+        and the child stays free."""
         self.start(1)
-        self.assertEqual(self.long_login(), ("ERROR", "Authentication backend failure."))
+        self.assertEqual(self.long_login(), ("FAIL", "Password incorrect.\n"))
         self.release("after")
         self.assertEqual(self.login("after"), self.PASS)
 
@@ -1126,7 +1128,7 @@ class ExternalHeld(ExternalRequests):
                 self.wait_requests("first", "queued")
                 self.release("first", "queued")
                 r = tacacs.AuthenReply(s.recv())
-            self.assertEqual((r.status_name, r.server_msg), ("ERROR", "Authentication backend failure."))
+            self.assertEqual((r.status_name, r.server_msg), ("FAIL", "Password incorrect.\n"))
             self.assertEqual(first.result(), self.PASS)
             self.assertEqual(queued.result(), self.PASS)
 
@@ -1276,8 +1278,8 @@ class ExternalWithoutEventLoop(unittest.TestCase):
         self.assert_result("pw", "ACK")
 
     def test_too_long_request(self):
-        """A request too long for the buffer of the child is a backend error, not a wait without end."""
-        self.assert_result("p" * 70000, "ERR")
+        """A request too long for the buffer of the child fails, with no wait without end and no backend error."""
+        self.assert_result("p" * 70000, "NAK")
 
     @unittest.skipUnless(LINUX and os.path.exists(os.path.join(prefix(), "bin", "mavistest")) and "address" in sanitizers("bin/mavistest"),
                          "LeakSanitizer needs an AddressSanitizer build on Linux")

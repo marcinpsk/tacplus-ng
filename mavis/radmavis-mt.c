@@ -144,16 +144,18 @@ static void *run_thread(void *arg)
     int service = PW_AUTHENTICATE_ONLY;
     VALUE_PAIR *send = NULL, *received = NULL;
     rc_avpair_add(rh, &send, PW_SERVICE_TYPE, &service, -1, 0);
-    rc_avpair_add(rh, &send, PW_USER_NAME, av_get(ac, AV_A_USER), -1, 0);
 
     char *tactype = av_get(ac, AV_A_TACTYPE);
     int mfa = 0;
     if (tactype && !strcmp(tactype, AV_V_TACTYPE_MFA))
 	mfa = -1;
     // MFA: the RADIUS server asks the user for the second factor; a refused reply keeps the password of the request
-    rc_avpair_add(rh, &send, PW_USER_PASSWORD, mfa ? "push" : av_get(ac, AV_A_PASSWORD), -1, 0);
-
-    int result = rc_auth(rh, 0, send, &received, buf);
+    char *user = av_get(ac, AV_A_USER), *pass = mfa ? "push" : av_get(ac, AV_A_PASSWORD);
+    // a missing value, or one longer than a RADIUS attribute, fails the login; a refused add is a backend error
+    int result = REJECT_RC;
+    if (user && pass && strlen(user) <= AUTH_STRING_LEN && strlen(pass) <= AUTH_STRING_LEN)
+	result = (rc_avpair_add(rh, &send, PW_USER_NAME, user, -1, 0) && rc_avpair_add(rh, &send, PW_USER_PASSWORD, pass, -1, 0))
+	    ? rc_auth(rh, 0, send, &received, buf) : ERROR_RC;
 #ifndef WITH_RADCLI
     if (!strcmp(buf, "-"))
 	*buf = 0;

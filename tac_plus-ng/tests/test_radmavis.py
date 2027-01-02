@@ -420,6 +420,17 @@ class FailedLogin:
         with a.connect() as c:
             self.assertEqual(c.pap("rescue", "rescuepw").status_name, "FAIL")
 
+    def test_user_name_longer_than_an_attribute(self):
+        """A user name that a RADIUS attribute cannot hold (over 253 bytes) is a failed login: the backend sends no
+        Access-Request without the user name, so a server that does not answer it gives no backend error."""
+        r = self.responder()
+        a = self.start_client(r.port)
+        with a.connect(timeout=10.0) as c:
+            self.assertEqual(c.pap("u" * 254, "pw").status_name, "FAIL")
+        with a.connect() as c:
+            self.assertEqual(c.pap("rescue", "rescuepw").status_name, "FAIL")
+        self.assertEqual(r.requests, 0)
+
 
 class NoCoreFiles:
     """The backend with each RADIUS client library."""
@@ -558,6 +569,19 @@ class RadiusTests(FailedLogin, NoCoreFiles):
         _, a = self.start_pair(dictionary=self.scratch_file("dictionary", "".join(lines)))
         with a.connect() as c:
             self.assertEqual(c.pap("carol", "carolpw").status_name, "PASS")
+
+    def test_dictionary_with_another_type_for_the_password_attribute(self):
+        """radcli refuses the password when its dictionary gives attribute 2 the type ipv6addr (16 bytes only): a
+        backend error, not a failed login, so the fallback opens."""
+        # radcli 1.5 loads its built-in dictionary first: a file cannot remove attribute 2, but its definition wins
+        with open(RADCLI_DICTIONARY) as f:
+            lines = [line for line in f if not re.match(r"ATTRIBUTE\s+\S+\s+2\s", line)]
+        lines.append("ATTRIBUTE\tPassword\t\t2\tipv6addr\n")
+        _, a = self.start_pair(dictionary=self.scratch_file("dictionary", "".join(lines)))
+        with a.connect() as c:
+            self.assertEqual(c.pap("alice", "alicepw").status_name, "FAIL")
+        with a.connect() as c:
+            self.assertEqual(c.pap("rescue", "rescuepw").status_name, "PASS")
 
     def test_pap_over_tcp(self):
         """RADIUS/TCP (RFC 6613) on the TACACS+ port of B. radcli sends no Message-Authenticator here either."""
