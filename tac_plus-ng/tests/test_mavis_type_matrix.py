@@ -62,6 +62,7 @@ import string
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from collections.abc import Callable
@@ -237,6 +238,8 @@ def radius_problem(path):
 def demo_perl_module(name):
     """A Perl demo back-end, run from the source tree (most are not installed); the database profiles need the dictionary."""
     def module(case, script):
+        if name == "mavis_tacplus-ng-demo-mfa.pl":
+            script = f'\t\tsetenv MFA_DIR = "{case.mfa_dir()}"\n' + script
         return (f'\tinclude = "{test_radmavis.DICTIONARY}"\n\tmavis module = external {{\n{script}'
                 f'\t\texec = "{test_ldapmavis.PERL}" "perl" "-I{os.path.join(SOURCE, "mavis", "perl")}" "-MMavis" '
                 f'"{os.path.join(SOURCE, "mavis", "perl", name)}"\n\t}}\n')
@@ -270,8 +273,8 @@ def system_user_problem():
 
 
 CHPW_REFUSED = {"CHPW": "Password change is not supported."}
-# mavis_tacplus-ng-demo-mfa.pl accepts the second factor of user U once /tmp/mfa-U-succeeded is there (it waits up to
-# 10 s for it), and removes the file; a random part keeps a file of an earlier run with the same PID from a match
+# mavis_tacplus-ng-demo-mfa.pl accepts the second factor of user U once MFA_DIR/mfa-U-succeeded is there (it waits up
+# to 10 s for it), and removes the file (Matrix.mfa_dir())
 MFA_DEMO_USER = f"mfademo{os.getpid()}x{secrets.token_hex(4)}"
 PAM_MT = pam_module("pammavis-mt", "external-mt")
 PAM = pam_module("pammavis", "external")
@@ -412,6 +415,13 @@ class Matrix:
         super().setUp()
         self.row = self.ROW
         self.user = self.ROW.user or system_user()
+
+    def mfa_dir(self):
+        """MFA_DIR of mavis_tacplus-ng-demo-mfa.pl for this test: a directory with mode 0700."""
+        if not getattr(self, "_mfa_dir", None):
+            self._mfa_dir = tempfile.mkdtemp(prefix="tactest-mfa-", dir=os.environ.get("TACTEST_WORKDIR"))
+            self.addCleanup(shutil.rmtree, self._mfa_dir, True)
+        return self._mfa_dir
 
     def start(self, body, stub=True, script="", rule="permit", before=""):
         """stub: the stub back-end is the next module (True), the module before the back-end ("before"), or none.
@@ -622,9 +632,7 @@ class Matrix:
         if self.row.checks and "AUTH" not in self.row.checks:
             (tactype,) = self.row.checks
             if tactype == "MFA":
-                path = f"/tmp/mfa-{self.user}-succeeded"
-                open(path, "w").close()
-                self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
+                open(os.path.join(self.mfa_dir(), f"mfa-{self.user}-succeeded"), "w").close()
             ((_, r, _),) = self.send(tactype, [self.user], self.row.password, stub=False)
             self.assertEqual(r.status_name, "PASS", r)
             return
