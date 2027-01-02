@@ -848,7 +848,16 @@ def udp_sockets(address, port):
     if LINUX:
         return sock_diag(address, port, socket.IPPROTO_UDP)
     if sys.platform.startswith("freebsd"):
-        return netstat_udp(command_rows(["netstat", "-an", "-W", "-p", "udp"]), address, port)
+        for _ in range(10):
+            p = subprocess.run(["netstat", "-an", "-W", "-p", "udp"], capture_output=True, check=True)
+            err = p.stderr.decode("utf-8", "replace")
+            if not err:
+                return netstat_udp([line.split() for line in p.stdout.decode("utf-8", "replace").splitlines()],
+                                   address, port)
+            # new sockets between the size query and the read of the sysctl: netstat warns, shows none and exits 0
+            if not all("pcblist" in line and os.strerror(errno.ENOMEM) in line for line in err.splitlines()):
+                break
+        raise DaemonError("netstat -p udp: " + err.strip())
     raise DaemonError("no way to list the UDP sockets of a port on %s" % sys.platform)
 
 
