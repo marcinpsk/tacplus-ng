@@ -1993,6 +1993,31 @@ Username:</emphasis></screen>
               dialog with a new TACACS+ session or to close the
               (Telnet/SSH/...) session to the user if TACACS+ authentication
               fails.</para>
+            <para>Each new <literal>Password:</literal> prompt starts a new
+              attempt. An attempt starts with the values that the session had
+              before the first password. It does not get the values that an
+              earlier attempt set: the user name that a script rewrote, the
+              profile, the label, the MOTD banner,
+              <literal>custom_0</literal> to <literal>custom_3</literal>, the
+              context, and the answer of the back-end for the password (the
+              user data, the message, and the information that the password
+              must change). The device script, the password ACL,
+              <literal>mavis user filter</literal>, the ruleset and the profile
+              script run again for each attempt.</para>
+            <para>The cache of the realm
+              (<literal>mavis cache timeout</literal>) is not a value of the
+              session. If the cache has the user and the password of an
+              earlier answer, the next attempt uses them, as a new session
+              does.</para>
+            <para>The daemon does some steps only one time for the user name,
+              before the first password: <literal>mavis backend acl</literal>,
+              the user lookup of <literal>prefetch</literal>, the challenge
+              request, and the ruleset pass for
+              <literal>message PASSWORD</literal>. The results of these steps,
+              and the values that their scripts set, stay for all attempts. If
+              the cache does not have the user of <literal>prefetch</literal>
+              any more at a new attempt, the daemon does the user lookup
+              again.</para>
             <para>This directive can be used at device level, too.</para>
             <para>After a failed TACACS+ authentication, the daemon sends
               the next reply of the session later. The delay is 1 second
